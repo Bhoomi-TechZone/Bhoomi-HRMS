@@ -3,6 +3,7 @@ import { getBreakScheduleInfo, getBreakWindowStatus, calculateActiveBreakStatus,
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
 import api from '../api/axios';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 import './Dashboard.css';
 import './AdminDasboard.css';
 import {
@@ -383,6 +384,8 @@ function Dashboard() {
   const [isCheckingIn, setIsCheckingIn] = useState(false);
   const [isCheckingOut, setIsCheckingOut] = useState(false);
   const [isUploadingSelfie, setIsUploadingSelfie] = useState(false);
+  const [isStartingBreak, setIsStartingBreak] = useState(false);
+  const [isEndingBreak, setIsEndingBreak] = useState(false);
   const [cachedLocation, setCachedLocation] = useState(null);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -994,7 +997,7 @@ function Dashboard() {
               setLateReasonInput('');
               setShowLateReasonModal(true);
             } else {
-              alert(msg || 'Failed to check in. Please try again.');
+              alert(getAttendanceErrorMessage(err, 'Failed to check in. Please try again.'));
             }
           });
       };
@@ -1017,7 +1020,7 @@ function Dashboard() {
             checkInIntervalRef.current = null;
             setCheckInTimer(0);
             setIsCheckingIn(false);
-            alert('Please give permission for location to check in.');
+            alert('Please enable location access in your browser to complete check-in.');
           },
           { timeout: 8000, enableHighAccuracy: true, maximumAge: 0 }
         );
@@ -1081,7 +1084,7 @@ function Dashboard() {
             if (msg.toLowerCase().includes('away') || msg.toLowerCase().includes('office')) {
               alert('You can only check out inside the office.');
             } else {
-              alert(msg || 'Failed to check out. Please try again.');
+              alert(getAttendanceErrorMessage(err, 'Failed to check out. Please try again.'));
             }
           });
       };
@@ -1101,7 +1104,7 @@ function Dashboard() {
           (error) => {
             console.error('Geolocation error:', error);
             setIsCheckingOut(false);
-            alert('Please give permission for location to check out.');
+            alert('Please enable location access in your browser to complete check-out.');
           },
           { timeout: 8000, enableHighAccuracy: true, maximumAge: 0 }
         );
@@ -1133,13 +1136,17 @@ function Dashboard() {
     setShowBreakModal(true);
   };
 
+  const getAttendanceErrorMessage = (err, fallback) => getProfessionalErrorMessage(err, fallback);
+
   const handleBreakStart = async (e) => {
     setHideBreakScreen(false);
     e.preventDefault();
+    if (isStartingBreak) return;
     if ((breakForm.type === 'Briefing/Meeting' || breakForm.type === 'Breifing/Meeting' || breakForm.type === 'Other') && !breakForm.reason.trim()) {
       alert('Please enter a reason for the Briefing/Meeting.');
       return;
     }
+    setIsStartingBreak(true);
     try {
       const response = await api.post('/attendance/break/start', {
         breakType: breakForm.type,
@@ -1153,15 +1160,18 @@ function Dashboard() {
       }
     } catch (error) {
       console.error('Error starting break:', error);
-      const msg = error.response?.data?.message || '';
-      alert(msg || 'Failed to start break. Please try again.');
+      alert(getAttendanceErrorMessage(error, 'Unable to start your break right now. Please try again.'));
       if (error.response?.status === 400) {
         setShowBreakModal(false);
       }
+    } finally {
+      setIsStartingBreak(false);
     }
   };
 
   const handleBreakEnd = async () => {
+    if (isEndingBreak) return;
+    setIsEndingBreak(true);
     try {
       const response = await api.post('/attendance/break/end');
       if (response.data) {
@@ -1180,7 +1190,9 @@ function Dashboard() {
       }
     } catch (error) {
       console.error('Error ending break:', error);
-      alert(error.response?.data?.message || 'Failed to end break. Please try again.');
+      alert(getAttendanceErrorMessage(error, 'Unable to end your break right now. Please try again.'));
+    } finally {
+      setIsEndingBreak(false);
     }
   };
 
@@ -2361,6 +2373,7 @@ function Dashboard() {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '14px', flexWrap: 'wrap' }}>
             <button
               type="button"
+              disabled={isEndingBreak}
               onClick={handleBreakEnd}
               style={{
                 height: '46px',
@@ -2371,7 +2384,8 @@ function Dashboard() {
                 borderRadius: '999px',
                 fontSize: '14.5px',
                 fontWeight: 600,
-                cursor: 'pointer',
+                cursor: isEndingBreak ? 'not-allowed' : 'pointer',
+                opacity: isEndingBreak ? 0.7 : 1,
                 boxShadow: '0 6px 18px -3px rgba(239, 68, 68, 0.38)',
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -2737,7 +2751,7 @@ function Dashboard() {
               const ws = getBreakWindowStatus(breakForm.type, shiftConfig);
               const isMeeting = breakForm.type === 'Briefing/Meeting' || breakForm.type === 'Breifing/Meeting' || (typeof breakForm.type === 'string' && (breakForm.type.toLowerCase().includes('meeting') || breakForm.type.toLowerCase().includes('briefing')));
               const isReasonMissing = isMeeting && !breakForm.reason?.trim();
-              const isDisabled = (ws && !ws.canStart) || isReasonMissing;
+              const isDisabled = (ws && !ws.canStart) || isReasonMissing || isStartingBreak;
               return (
                 <button
                   onClick={handleBreakStart}
@@ -3548,10 +3562,11 @@ const getTotalBreakDurationString = () => {
                             </div>
                             <button
                               type="button"
+                              disabled={isEndingBreak}
                               onClick={handleBreakEnd}
                               className="employee-topbar-btn employee-topbar-btn-stopbreak"
                             >
-                              Stop Break
+                              {isEndingBreak ? 'Ending...' : 'Stop Break'}
                             </button>
                           </div>
                         ) : (
@@ -3705,7 +3720,7 @@ const getTotalBreakDurationString = () => {
                                     })
                                     .catch(err => {
                                       console.error('Error uploading selfie:', err);
-                                      alert(err.response?.data?.message || 'Failed to upload selfie to database. Please try again.');
+                                      alert(getAttendanceErrorMessage(err, 'Unable to upload your selfie right now. Please try again.'));
                                       setIsUploadingSelfie(false);
                                     });
                                 }}
@@ -3816,7 +3831,7 @@ const getTotalBreakDurationString = () => {
                                     })
                                     .catch(err => {
                                       console.error('Error uploading selfie:', err);
-                                      alert(err.response?.data?.message || 'Failed to upload selfie to database. Please try again.');
+                                      alert(getAttendanceErrorMessage(err, 'Unable to upload your selfie right now. Please try again.'));
                                       setIsUploadingSelfie(false);
                                     });
                                 }}

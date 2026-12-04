@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import api from '../api/axios';
 import NotificationBell from './NotificationBell';
 import { useAuth } from '../context/AuthContext';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CRISP PROFESSIONAL SVG ICONS
@@ -1098,7 +1099,7 @@ export default function AiSensyCampaign({ embedded = true, isAdmin: propIsAdmin 
       }
     } catch (err) {
       console.error('Failed to send message:', err);
-      const errDetail = err.response?.data?.message || err.response?.data?.errorMessage || err.message || 'AiSensy dispatch failed';
+      const errDetail = getProfessionalErrorMessage(err, 'Unable to send this WhatsApp message right now. Please try again.');
       setChatError(errDetail);
       setChatMessages((prev) =>
         prev.map((m) => (m._id === optimisticMsg._id ? { ...m, status: 'failed', error: errDetail } : m))
@@ -1156,7 +1157,7 @@ export default function AiSensyCampaign({ embedded = true, isAdmin: propIsAdmin 
       }
     } catch (err) {
       console.error('Failed to send template message:', err);
-      const errDetail = err.response?.data?.message || err.response?.data?.errorMessage || err.message || 'Template dispatch failed';
+      const errDetail = getProfessionalErrorMessage(err, 'Unable to send this WhatsApp template right now. Please try again.');
       setChatError(errDetail);
       setChatMessages((prev) =>
         prev.map((m) => (m._id === optimisticMsg._id ? { ...m, status: 'failed', error: errDetail } : m))
@@ -1751,160 +1752,160 @@ export default function AiSensyCampaign({ embedded = true, isAdmin: propIsAdmin 
                 </span>
               </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowNewNumberModal(true)}
+              <button
+                type="button"
+                onClick={() => setShowNewNumberModal(true)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '4px 9px',
+                  borderRadius: 6,
+                  background: '#10b981',
+                  color: '#ffffff',
+                  border: 'none',
+                  fontSize: '11px',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                <PlusIcon size={12} color="#fff" />
+                <span>New Chat</span>
+              </button>
+            </div>
+
+            {/* Search Box */}
+            <div style={{ padding: '8px 12px', borderBottom: '1px solid #f1f5f9', flexShrink: 0 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  background: '#f8fafc',
+                  borderRadius: 6,
+                  padding: '5px 9px',
+                  border: '1px solid #e2e8f0'
+                }}
+              >
+                <SearchIcon size={13} color="#94a3b8" />
+                <input
+                  type="text"
+                  placeholder="Search numbers or names..."
+                  value={searchNumber}
+                  onChange={(e) => setSearchNumber(e.target.value)}
                   style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    padding: '4px 9px',
-                    borderRadius: 6,
-                    background: '#10b981',
-                    color: '#ffffff',
                     border: 'none',
-                    fontSize: '11px',
-                    fontWeight: 600,
+                    background: 'transparent',
+                    outline: 'none',
+                    fontSize: '11.5px',
+                    width: '100%',
+                    color: '#0f172a'
+                  }}
+                />
+                {searchNumber && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchNumber('')}
+                    style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8', fontSize: '11px', padding: 0 }}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+
+              {/* Filter Chips */}
+              <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
+                {[
+                  { id: 'ALL', label: 'All' },
+                  { id: 'CRM', label: 'CRM Leads' },
+                  { id: 'CAMPAIGN', label: 'Campaigns' }
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setFilterCategory(f.id)}
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: 4,
+                      fontSize: '10.5px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: 'none',
+                      background: filterCategory === f.id ? '#0f172a' : '#f1f5f9',
+                      color: filterCategory === f.id ? '#ffffff' : '#64748b'
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Campaign Filter Dropdown in Messages Tab */}
+              <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ fontSize: '10px', color: '#64748b', fontWeight: 600, whiteSpace: 'nowrap' }}>Campaign:</span>
+                <select
+                  value={messagesCampaignFilter}
+                  onChange={(e) => setMessagesCampaignFilter(e.target.value)}
+                  style={{
+                    flex: 1,
+                    padding: '2px 6px',
+                    borderRadius: 4,
+                    border: '1px solid #cbd5e1',
+                    fontSize: '10.5px',
+                    background: '#ffffff',
+                    color: '#0f172a',
                     cursor: 'pointer'
                   }}
                 >
-                  <PlusIcon size={12} color="#fff" />
-                  <span>New Chat</span>
-                </button>
-              </div>
-
-              {/* Search Box */}
-              <div style={{ padding: '8px 12px', borderBottom: '1px solid #f1f5f9', flexShrink: 0 }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 7,
-                    background: '#f8fafc',
-                    borderRadius: 6,
-                    padding: '5px 9px',
-                    border: '1px solid #e2e8f0'
-                  }}
-                >
-                  <SearchIcon size={13} color="#94a3b8" />
-                  <input
-                    type="text"
-                    placeholder="Search numbers or names..."
-                    value={searchNumber}
-                    onChange={(e) => setSearchNumber(e.target.value)}
-                    style={{
-                      border: 'none',
-                      background: 'transparent',
-                      outline: 'none',
-                      fontSize: '11.5px',
-                      width: '100%',
-                      color: '#0f172a'
-                    }}
-                  />
-                  {searchNumber && (
-                    <button
-                      type="button"
-                      onClick={() => setSearchNumber('')}
-                      style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8', fontSize: '11px', padding: 0 }}
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
-
-                {/* Filter Chips */}
-                <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
-                  {[
-                    { id: 'ALL', label: 'All' },
-                    { id: 'CRM', label: 'CRM Leads' },
-                    { id: 'CAMPAIGN', label: 'Campaigns' }
-                  ].map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setFilterCategory(f.id)}
-                      style={{
-                        padding: '2px 7px',
-                        borderRadius: 4,
-                        fontSize: '10.5px',
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                        border: 'none',
-                        background: filterCategory === f.id ? '#0f172a' : '#f1f5f9',
-                        color: filterCategory === f.id ? '#ffffff' : '#64748b'
-                      }}
-                    >
-                      {f.label}
-                    </button>
+                  <option value="ALL">All Campaigns</option>
+                  {availableCampaigns.map((c) => (
+                    <option key={c.campaignName} value={c.campaignName}>
+                      {c.campaignName}
+                    </option>
                   ))}
-                </div>
+                </select>
+              </div>
+            </div>
 
-                {/* Campaign Filter Dropdown in Messages Tab */}
-                <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <span style={{ fontSize: '10px', color: '#64748b', fontWeight: 600, whiteSpace: 'nowrap' }}>Campaign:</span>
-                  <select
-                    value={messagesCampaignFilter}
-                    onChange={(e) => setMessagesCampaignFilter(e.target.value)}
+            {/* Conversations Scrollable List */}
+            <div
+              style={{
+                flex: 1,
+                minHeight: 0,
+                overflowY: 'auto'
+              }}
+            >
+              {convLoading ? (
+                <div style={{ textAlign: 'center', padding: '36px 16px', color: '#94a3b8', fontSize: '12px' }}>
+                  <RefreshIcon size={16} className="spin" />
+                  <div style={{ marginTop: 6 }}>Loading conversations...</div>
+                </div>
+              ) : filteredConversations.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: '40px 16px', color: '#64748b' }}>
+                  <div
                     style={{
-                      flex: 1,
-                      padding: '2px 6px',
-                      borderRadius: 4,
-                      border: '1px solid #cbd5e1',
-                      fontSize: '10.5px',
-                      background: '#ffffff',
-                      color: '#0f172a',
-                      cursor: 'pointer'
+                      width: 44,
+                      height: 44,
+                      borderRadius: '50%',
+                      background: '#f1f5f9',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      margin: '0 auto 10px',
+                      color: '#94a3b8'
                     }}
                   >
-                    <option value="ALL">All Campaigns</option>
-                    {availableCampaigns.map((c) => (
-                      <option key={c.campaignName} value={c.campaignName}>
-                        {c.campaignName}
-                      </option>
-                    ))}
-                  </select>
+                    <MessagesTabIcon size={20} />
+                  </div>
+                  <p style={{ fontSize: '13px', fontWeight: 600, color: '#334155', margin: '0 0 4px' }}>
+                    No chats yet
+                  </p>
+                  <p style={{ fontSize: '11.5px', color: '#94a3b8', margin: 0, lineHeight: 1.5 }}>
+                    Dispatched template messages to your audience will appear here.
+                  </p>
                 </div>
-              </div>
-
-              {/* Conversations Scrollable List */}
-              <div
-                style={{
-                  flex: 1,
-                  minHeight: 0,
-                  overflowY: 'auto'
-                }}
-              >
-                {convLoading ? (
-                  <div style={{ textAlign: 'center', padding: '36px 16px', color: '#94a3b8', fontSize: '12px' }}>
-                    <RefreshIcon size={16} className="spin" />
-                    <div style={{ marginTop: 6 }}>Loading conversations...</div>
-                  </div>
-                ) : filteredConversations.length === 0 ? (
-                  <div style={{ textAlign: 'center', padding: '40px 16px', color: '#64748b' }}>
-                    <div
-                      style={{
-                        width: 44,
-                        height: 44,
-                        borderRadius: '50%',
-                        background: '#f1f5f9',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        margin: '0 auto 10px',
-                        color: '#94a3b8'
-                      }}
-                    >
-                      <MessagesTabIcon size={20} />
-                    </div>
-                    <p style={{ fontSize: '13px', fontWeight: 600, color: '#334155', margin: '0 0 4px' }}>
-                      No chats yet
-                    </p>
-                    <p style={{ fontSize: '11.5px', color: '#94a3b8', margin: 0, lineHeight: 1.5 }}>
-                      Dispatched template messages to your audience will appear here.
-                    </p>
-                  </div>
-                ) : (
-                  filteredConversations.map((c) => {
+              ) : (
+                filteredConversations.map((c) => {
                   const isSelected = c.destination === selectedDest;
                   const avatarBg = getAvatarColor(c.name || c.destination);
                   return (
@@ -2007,630 +2008,630 @@ export default function AiSensyCampaign({ embedded = true, isAdmin: propIsAdmin 
                   );
                 })
               )}
-              </div>
             </div>
+          </div>
 
-            {/* ── Right Pane: Active WhatsApp Chat Window (Independent Scroll) ── */}
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                background: '#f8fafc',
-                height: '100%',
-                minHeight: 0,
-                overflow: 'hidden',
-                position: 'relative'
-              }}
-            >
-              {!selectedDest ? (
-                <div
-                  style={{
-                    flex: 1,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    padding: '40px 24px',
-                    textAlign: 'center'
-                  }}
-                >
-                  <div
-                    style={{
-                      width: 56,
-                      height: 56,
-                      borderRadius: '50%',
-                      background: '#f1f5f9',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      marginBottom: 14,
-                      color: '#94a3b8'
-                    }}
-                  >
-                    <MessagesTabIcon size={26} />
-                  </div>
-                  <h4 style={{ fontSize: '15px', fontWeight: 700, color: '#1e293b', margin: '0 0 6px' }}>
-                    No Conversation Selected
-                  </h4>
-                  <p style={{ fontSize: '12.5px', color: '#64748b', maxWidth: 360, margin: 0, lineHeight: 1.5 }}>
-                    Select a conversation from the left or use the <strong>Audience</strong> tab to dispatch approved templates to your contact groups.
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {/* Chat Header (Fixed at top) */}
-                  <div
-                    style={{
-                      padding: '10px 16px',
-                  background: '#ffffff',
-                  borderBottom: '1px solid #e2e8f0',
+          {/* ── Right Pane: Active WhatsApp Chat Window (Independent Scroll) ── */}
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              background: '#f8fafc',
+              height: '100%',
+              minHeight: 0,
+              overflow: 'hidden',
+              position: 'relative'
+            }}
+          >
+            {!selectedDest ? (
+              <div
+                style={{
+                  flex: 1,
                   display: 'flex',
+                  flexDirection: 'column',
                   alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexShrink: 0
+                  justifyContent: 'center',
+                  padding: '40px 24px',
+                  textAlign: 'center'
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: '50%',
-                      background: getAvatarColor(activeContact.name),
-                      color: '#ffffff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      fontWeight: 700,
-                      fontSize: '13.5px'
-                    }}
-                  >
-                    {activeContact.name ? activeContact.name.charAt(0).toUpperCase() : 'W'}
-                  </div>
-
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
-                        {activeContact.name || 'WhatsApp Contact'}
-                      </span>
-                      <span style={{ fontSize: '11.5px', fontFamily: 'monospace', color: '#059669', fontWeight: 600 }}>
-                        {formatPhone(selectedDest)}
-                      </span>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 1 }}>
-                      <span style={{ width: 5, height: 5, borderRadius: '50%', background: '#10b981' }} />
-                      <span style={{ fontSize: '10.5px', color: '#16a34a', fontWeight: 500 }}>
-                        AiSensy WhatsApp Cloud Connected
-                      </span>
-                    </div>
-                  </div>
+                <div
+                  style={{
+                    width: 56,
+                    height: 56,
+                    borderRadius: '50%',
+                    background: '#f1f5f9',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    marginBottom: 14,
+                    color: '#94a3b8'
+                  }}
+                >
+                  <MessagesTabIcon size={26} />
                 </div>
+                <h4 style={{ fontSize: '15px', fontWeight: 700, color: '#1e293b', margin: '0 0 6px' }}>
+                  No Conversation Selected
+                </h4>
+                <p style={{ fontSize: '12.5px', color: '#64748b', maxWidth: 360, margin: 0, lineHeight: 1.5 }}>
+                  Select a conversation from the left or use the <strong>Audience</strong> tab to dispatch approved templates to your contact groups.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Chat Header (Fixed at top) */}
+                <div
+                  style={{
+                    padding: '10px 16px',
+                    background: '#ffffff',
+                    borderBottom: '1px solid #e2e8f0',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexShrink: 0
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <div
+                      style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: '50%',
+                        background: getAvatarColor(activeContact.name),
+                        color: '#ffffff',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontWeight: 700,
+                        fontSize: '13.5px'
+                      }}
+                    >
+                      {activeContact.name ? activeContact.name.charAt(0).toUpperCase() : 'W'}
+                    </div>
 
-                {/* Action Buttons */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {/* Campaign Template Quick Selector & Dropdown */}
-                  <div style={{ position: 'relative' }}>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                          {activeContact.name || 'WhatsApp Contact'}
+                        </span>
+                        <span style={{ fontSize: '11.5px', fontFamily: 'monospace', color: '#059669', fontWeight: 600 }}>
+                          {formatPhone(selectedDest)}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 1 }}>
+                        <span style={{ width: 5, height: 5, borderRadius: '50%', background: '#10b981' }} />
+                        <span style={{ fontSize: '10.5px', color: '#16a34a', fontWeight: 500 }}>
+                          AiSensy WhatsApp Cloud Connected
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Action Buttons */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {/* Campaign Template Quick Selector & Dropdown */}
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowTemplateDropdown(!showTemplateDropdown)}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          background: '#f0fdf4',
+                          border: '1px solid #bbf7d0',
+                          color: '#166534',
+                          padding: '4px 10px',
+                          borderRadius: 6,
+                          fontSize: '11px',
+                          fontWeight: 700,
+                          cursor: 'pointer'
+                        }}
+                        title="Select WhatsApp Template"
+                      >
+                        <TemplateIcon size={12} color="#166534" />
+                        <span style={{ maxWidth: '140px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {selectedTemplate ? selectedTemplate.name : 'Select Template'}
+                        </span>
+                        <span style={{ fontSize: '9px', marginLeft: 2 }}>▾</span>
+                      </button>
+
+                      {/* Template Dropdown Menu */}
+                      {showTemplateDropdown && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: '100%',
+                            right: 0,
+                            marginTop: 4,
+                            width: '290px',
+                            background: '#ffffff',
+                            border: '1px solid #e2e8f0',
+                            borderRadius: 8,
+                            boxShadow: '0 10px 25px -5px rgba(0,0,0,0.12)',
+                            zIndex: 100,
+                            overflow: 'hidden'
+                          }}
+                        >
+                          <div style={{ padding: '8px 10px', background: '#f8fafc', borderBottom: '1px solid #f1f5f9', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span style={{ fontSize: '11px', fontWeight: 700, color: '#334155' }}>Approved Templates</span>
+                            <span style={{ fontSize: '9px', fontWeight: 700, color: '#16a34a', background: '#dcfce7', padding: '1px 5px', borderRadius: 4 }}>
+                              ✓ Meta Live
+                            </span>
+                          </div>
+
+                          <div style={{ maxHeight: '210px', overflowY: 'auto' }}>
+                            {templates.map((tpl) => (
+                              <div
+                                key={tpl._id}
+                                onClick={() => {
+                                  setSelectedTemplate(tpl);
+                                  setChatCampaignName(tpl.campaignName || 'CRM');
+                                  setShowTemplatePreviewBar(true);
+                                  setShowTemplateDropdown(false);
+                                }}
+                                style={{
+                                  padding: '8px 10px',
+                                  borderBottom: '1px solid #f8fafc',
+                                  cursor: 'pointer',
+                                  background: selectedTemplate?._id === tpl._id ? '#ecfdf5' : '#ffffff',
+                                  transition: 'background 0.15s'
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <span style={{ fontSize: '11.5px', fontWeight: 600, color: selectedTemplate?._id === tpl._id ? '#047857' : '#0f172a' }}>
+                                    {tpl.name}
+                                  </span>
+                                  <span style={{ fontSize: '9px', padding: '1px 4px', borderRadius: 3, background: '#f1f5f9', color: '#64748b' }}>
+                                    {tpl.campaignName}
+                                  </span>
+                                </div>
+                                <div style={{ fontSize: '10px', color: '#64748b', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {tpl.body.slice(0, 45)}...
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div style={{ padding: '7px 10px', background: '#f8fafc', borderTop: '1px solid #f1f5f9', textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowTemplateDropdown(false);
+                                setTemplateModalMode('list');
+                                setShowTemplateModal(true);
+                              }}
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                color: '#059669',
+                                fontSize: '11px',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4
+                              }}
+                            >
+                              <TemplateIcon size={12} color="#059669" />
+                              <span>View Approved Templates</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => setShowTemplateDropdown(!showTemplateDropdown)}
+                      onClick={() => {
+                        setTemplateModalMode('list');
+                        setShowTemplateModal(true);
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '4px 9px',
+                        borderRadius: 6,
+                        background: '#ffffff',
+                        color: '#334155',
+                        border: '1px solid #cbd5e1',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        cursor: 'pointer'
+                      }}
+                      title="Open Template Manager"
+                    >
+                      <TemplateIcon size={12} color="#64748b" />
+                      <span>Templates</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleJumpToCampaign(selectedDest)}
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: 5,
-                        background: '#f0fdf4',
-                        border: '1px solid #bbf7d0',
-                        color: '#166534',
-                        padding: '4px 10px',
+                        padding: '5px 10px',
                         borderRadius: 6,
+                        background: '#ecfdf5',
+                        color: '#059669',
+                        border: '1px solid #a7f3d0',
                         fontSize: '11px',
-                        fontWeight: 700,
+                        fontWeight: 600,
                         cursor: 'pointer'
                       }}
-                      title="Select WhatsApp Template"
                     >
-                      <TemplateIcon size={12} color="#166534" />
-                      <span style={{ maxWidth: '140px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {selectedTemplate ? selectedTemplate.name : 'Select Template'}
-                      </span>
-                      <span style={{ fontSize: '9px', marginLeft: 2 }}>▾</span>
+                      <CampaignsTabIcon size={12} />
+                      <span>Send Campaign</span>
                     </button>
 
-                    {/* Template Dropdown Menu */}
-                    {showTemplateDropdown && (
-                      <div
-                        style={{
-                          position: 'absolute',
-                          top: '100%',
-                          right: 0,
-                          marginTop: 4,
-                          width: '290px',
-                          background: '#ffffff',
-                          border: '1px solid #e2e8f0',
-                          borderRadius: 8,
-                          boxShadow: '0 10px 25px -5px rgba(0,0,0,0.12)',
-                          zIndex: 100,
-                          overflow: 'hidden'
-                        }}
-                      >
-                        <div style={{ padding: '8px 10px', background: '#f8fafc', borderBottom: '1px solid #f1f5f9', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span style={{ fontSize: '11px', fontWeight: 700, color: '#334155' }}>Approved Templates</span>
-                          <span style={{ fontSize: '9px', fontWeight: 700, color: '#16a34a', background: '#dcfce7', padding: '1px 5px', borderRadius: 4 }}>
-                            ✓ Meta Live
-                          </span>
-                        </div>
-
-                        <div style={{ maxHeight: '210px', overflowY: 'auto' }}>
-                          {templates.map((tpl) => (
-                            <div
-                              key={tpl._id}
-                              onClick={() => {
-                                setSelectedTemplate(tpl);
-                                setChatCampaignName(tpl.campaignName || 'CRM');
-                                setShowTemplatePreviewBar(true);
-                                setShowTemplateDropdown(false);
-                              }}
-                              style={{
-                                padding: '8px 10px',
-                                borderBottom: '1px solid #f8fafc',
-                                cursor: 'pointer',
-                                background: selectedTemplate?._id === tpl._id ? '#ecfdf5' : '#ffffff',
-                                transition: 'background 0.15s'
-                              }}
-                            >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ fontSize: '11.5px', fontWeight: 600, color: selectedTemplate?._id === tpl._id ? '#047857' : '#0f172a' }}>
-                                  {tpl.name}
-                                </span>
-                                <span style={{ fontSize: '9px', padding: '1px 4px', borderRadius: 3, background: '#f1f5f9', color: '#64748b' }}>
-                                  {tpl.campaignName}
-                                </span>
-                              </div>
-                              <div style={{ fontSize: '10px', color: '#64748b', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                {tpl.body.slice(0, 45)}...
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-
-                        <div style={{ padding: '7px 10px', background: '#f8fafc', borderTop: '1px solid #f1f5f9', textAlign: 'center' }}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowTemplateDropdown(false);
-                              setTemplateModalMode('list');
-                              setShowTemplateModal(true);
-                            }}
-                            style={{
-                              border: 'none',
-                              background: 'transparent',
-                              color: '#059669',
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              cursor: 'pointer',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 4
-                            }}
-                          >
-                            <TemplateIcon size={12} color="#059669" />
-                            <span>View Approved Templates</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                    <a
+                      href={`https://wa.me/${selectedDest}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        padding: '5px 10px',
+                        borderRadius: 6,
+                        background: '#ffffff',
+                        color: '#0f172a',
+                        border: '1px solid #e2e8f0',
+                        textDecoration: 'none',
+                        fontSize: '11px',
+                        fontWeight: 600
+                      }}
+                    >
+                      <WhatsAppIcon size={12} />
+                      <span>WhatsApp Web</span>
+                      <ExternalLinkIcon size={10} />
+                    </a>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTemplateModalMode('list');
-                      setShowTemplateModal(true);
-                    }}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      padding: '4px 9px',
-                      borderRadius: 6,
-                      background: '#ffffff',
-                      color: '#334155',
-                      border: '1px solid #cbd5e1',
-                      fontSize: '11px',
-                      fontWeight: 600,
-                      cursor: 'pointer'
-                    }}
-                    title="Open Template Manager"
-                  >
-                    <TemplateIcon size={12} color="#64748b" />
-                    <span>Templates</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleJumpToCampaign(selectedDest)}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      padding: '5px 10px',
-                      borderRadius: 6,
-                      background: '#ecfdf5',
-                      color: '#059669',
-                      border: '1px solid #a7f3d0',
-                      fontSize: '11px',
-                      fontWeight: 600,
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <CampaignsTabIcon size={12} />
-                    <span>Send Campaign</span>
-                  </button>
-
-                  <a
-                    href={`https://wa.me/${selectedDest}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      padding: '5px 10px',
-                      borderRadius: 6,
-                      background: '#ffffff',
-                      color: '#0f172a',
-                      border: '1px solid #e2e8f0',
-                      textDecoration: 'none',
-                      fontSize: '11px',
-                      fontWeight: 600
-                    }}
-                  >
-                    <WhatsAppIcon size={12} />
-                    <span>WhatsApp Web</span>
-                    <ExternalLinkIcon size={10} />
-                  </a>
                 </div>
-              </div>
 
-              {/* AiSensy Error Banner if last dispatch had an issue */}
-              {chatError && (
+                {/* AiSensy Error Banner if last dispatch had an issue */}
+                {chatError && (
+                  <div
+                    style={{
+                      padding: '7px 14px',
+                      background: '#fef2f2',
+                      borderBottom: '1px solid #fecaca',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      color: '#991b1b',
+                      fontSize: '11px',
+                      flexShrink: 0
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                      <span style={{ fontSize: '13px' }}>⚠️</span>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <strong>AiSensy WhatsApp API Notice:</strong> {chatError}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setChatError(null)}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        cursor: 'pointer',
+                        color: '#991b1b',
+                        fontWeight: 700,
+                        padding: '0 4px',
+                        fontSize: '12px'
+                      }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
+
+                {/* Chat Messages Body (SEPARATELY SCROLLABLE!) */}
                 <div
                   style={{
-                    padding: '7px 14px',
-                    background: '#fef2f2',
-                    borderBottom: '1px solid #fecaca',
+                    flex: 1,
+                    minHeight: 0,
+                    overflowY: 'auto',
+                    padding: '16px 20px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 9,
+                    background: '#f8fafc'
+                  }}
+                >
+                  {/* Date divider */}
+                  <div style={{ textAlign: 'center', margin: '2px 0 6px' }}>
+                    <span
+                      style={{
+                        fontSize: '10px',
+                        fontWeight: 600,
+                        color: '#64748b',
+                        background: '#f1f5f9',
+                        padding: '2px 9px',
+                        borderRadius: 10
+                      }}
+                    >
+                      Today • Official WhatsApp API Communication
+                    </span>
+                  </div>
+
+                  {chatLoading ? (
+                    <div style={{ textAlign: 'center', padding: '24px', color: '#94a3b8', fontSize: '12px' }}>
+                      <RefreshIcon size={15} className="spin" />
+                      <span style={{ marginLeft: 6 }}>Loading messages...</span>
+                    </div>
+                  ) : chatMessages.length === 0 ? (
+                    <div style={{ textAlign: 'center', padding: '48px 16px', color: '#94a3b8' }}>
+                      <p style={{ fontSize: '13px', fontWeight: 600, color: '#475569', marginBottom: 4 }}>
+                        No messages exchanged yet
+                      </p>
+                      <p style={{ fontSize: '12px', color: '#94a3b8', margin: 0 }}>
+                        Send an approved template below to start the conversation with {activeContact.name || formatPhone(selectedDest)}.
+                      </p>
+                    </div>
+                  ) : (
+                    chatMessages.map((msg, index) => {
+                      const isOutbound = msg.direction === 'outbound';
+                      return (
+                        <div
+                          key={msg._id || index}
+                          style={{
+                            alignSelf: isOutbound ? 'flex-end' : 'flex-start',
+                            maxWidth: '68%',
+                            background: isOutbound ? '#dcfce7' : '#ffffff',
+                            border: isOutbound ? '1px solid #bbf7d0' : '1px solid #e2e8f0',
+                            borderRadius: isOutbound ? '10px 10px 2px 10px' : '10px 10px 10px 2px',
+                            padding: '8px 12px',
+                            boxShadow: '0 1px 2px rgba(0,0,0,0.03)'
+                          }}
+                        >
+                          {/* Campaign Tag */}
+                          {msg.messageType === 'campaign' && (
+                            <div
+                              style={{
+                                fontSize: '9.5px',
+                                fontWeight: 700,
+                                color: '#047857',
+                                background: '#ecfdf5',
+                                padding: '1px 6px',
+                                borderRadius: 4,
+                                marginBottom: 5,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 3
+                              }}
+                            >
+                              <CampaignsTabIcon size={10} />
+                              <span>Campaign: {msg.campaignName || 'CRM'}</span>
+                            </div>
+                          )}
+
+                          {/* Media image */}
+                          {msg.mediaUrl && (
+                            <div style={{ marginBottom: 6, borderRadius: 6, overflow: 'hidden', border: '1px solid rgba(0,0,0,0.05)' }}>
+                              <img
+                                src={msg.mediaUrl}
+                                alt="Attachment"
+                                style={{ width: '100%', maxHeight: '160px', objectFit: 'cover', display: 'block' }}
+                              />
+                            </div>
+                          )}
+
+                          {/* Message text */}
+                          <div style={{ fontSize: '12px', color: '#0f172a', lineHeight: 1.45, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                            {msg.text}
+                          </div>
+
+                          {/* Time & tick */}
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 3, marginTop: 3 }}>
+                            <span style={{ fontSize: '9.5px', color: '#64748b' }}>
+                              {formatTime(msg.createdAt)}
+                            </span>
+                            {isOutbound && (
+                              msg.status === 'failed' ? (
+                                <span
+                                  title={msg.error || 'AiSensy delivery error'}
+                                  style={{
+                                    fontSize: '9px',
+                                    fontWeight: 700,
+                                    color: '#ef4444',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 2,
+                                    background: '#fef2f2',
+                                    padding: '1px 4px',
+                                    borderRadius: 3
+                                  }}
+                                >
+                                  ⚠️ Not delivered
+                                </span>
+                              ) : msg.status === 'sending' ? (
+                                <span style={{ fontSize: '9.5px', color: '#94a3b8' }}>⏳</span>
+                              ) : (
+                                <DoubleCheckIcon size={12} blue={msg.status === 'read' || msg.status === 'delivered'} />
+                              )
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                {/* Pinned Bottom Action Bar: Approved Template Sender (Chat input not needed) */}
+                <div
+                  style={{
+                    padding: '12px 16px',
+                    background: '#ffffff',
+                    borderTop: '1px solid #e2e8f0',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    color: '#991b1b',
-                    fontSize: '11px',
-                    flexShrink: 0
+                    gap: 12,
+                    flexShrink: 0,
+                    boxShadow: '0 -2px 10px rgba(0,0,0,0.02)'
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
-                    <span style={{ fontSize: '13px' }}>⚠️</span>
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      <strong>AiSensy WhatsApp API Notice:</strong> {chatError}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setChatError(null)}
-                    style={{
-                      border: 'none',
-                      background: 'transparent',
-                      cursor: 'pointer',
-                      color: '#991b1b',
-                      fontWeight: 700,
-                      padding: '0 4px',
-                      fontSize: '12px'
-                    }}
-                  >
-                    ✕
-                  </button>
-                </div>
-              )}
-
-              {/* Chat Messages Body (SEPARATELY SCROLLABLE!) */}
-              <div
-                style={{
-                  flex: 1,
-                  minHeight: 0,
-                  overflowY: 'auto',
-                  padding: '16px 20px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 9,
-                  background: '#f8fafc'
-                }}
-              >
-                {/* Date divider */}
-                <div style={{ textAlign: 'center', margin: '2px 0 6px' }}>
-                  <span
-                    style={{
-                      fontSize: '10px',
-                      fontWeight: 600,
-                      color: '#64748b',
-                      background: '#f1f5f9',
-                      padding: '2px 9px',
-                      borderRadius: 10
-                    }}
-                  >
-                    Today • Official WhatsApp API Communication
-                  </span>
-                </div>
-
-                {chatLoading ? (
-                  <div style={{ textAlign: 'center', padding: '24px', color: '#94a3b8', fontSize: '12px' }}>
-                    <RefreshIcon size={15} className="spin" />
-                    <span style={{ marginLeft: 6 }}>Loading messages...</span>
-                  </div>
-                ) : chatMessages.length === 0 ? (
-                  <div style={{ textAlign: 'center', padding: '48px 16px', color: '#94a3b8' }}>
-                    <p style={{ fontSize: '13px', fontWeight: 600, color: '#475569', marginBottom: 4 }}>
-                      No messages exchanged yet
-                    </p>
-                    <p style={{ fontSize: '12px', color: '#94a3b8', margin: 0 }}>
-                      Send an approved template below to start the conversation with {activeContact.name || formatPhone(selectedDest)}.
-                    </p>
-                  </div>
-                ) : (
-                  chatMessages.map((msg, index) => {
-                    const isOutbound = msg.direction === 'outbound';
-                    return (
-                      <div
-                        key={msg._id || index}
-                        style={{
-                          alignSelf: isOutbound ? 'flex-end' : 'flex-start',
-                          maxWidth: '68%',
-                          background: isOutbound ? '#dcfce7' : '#ffffff',
-                          border: isOutbound ? '1px solid #bbf7d0' : '1px solid #e2e8f0',
-                          borderRadius: isOutbound ? '10px 10px 2px 10px' : '10px 10px 10px 2px',
-                          padding: '8px 12px',
-                          boxShadow: '0 1px 2px rgba(0,0,0,0.03)'
-                        }}
-                      >
-                        {/* Campaign Tag */}
-                        {msg.messageType === 'campaign' && (
-                          <div
+                  {selectedTemplate ? (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
+                        {selectedTemplate.headerMediaUrl && (
+                          <img
+                            src={selectedTemplate.headerMediaUrl}
+                            alt="Template Media"
                             style={{
-                              fontSize: '9.5px',
-                              fontWeight: 700,
-                              color: '#047857',
-                              background: '#ecfdf5',
-                              padding: '1px 6px',
-                              borderRadius: 4,
-                              marginBottom: 5,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 3
+                              width: 44,
+                              height: 44,
+                              borderRadius: 6,
+                              objectFit: 'cover',
+                              border: '1px solid #86efac',
+                              flexShrink: 0
                             }}
-                          >
-                            <CampaignsTabIcon size={10} />
-                            <span>Campaign: {msg.campaignName || 'CRM'}</span>
-                          </div>
+                          />
                         )}
-
-                        {/* Media image */}
-                        {msg.mediaUrl && (
-                          <div style={{ marginBottom: 6, borderRadius: 6, overflow: 'hidden', border: '1px solid rgba(0,0,0,0.05)' }}>
-                            <img
-                              src={msg.mediaUrl}
-                              alt="Attachment"
-                              style={{ width: '100%', maxHeight: '160px', objectFit: 'cover', display: 'block' }}
-                            />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span style={{ fontSize: '12px', fontWeight: 700, color: '#166534' }}>
+                              {selectedTemplate.name}
+                            </span>
+                            <span style={{ fontSize: '9.5px', fontWeight: 600, background: '#dcfce7', color: '#15803d', padding: '1px 6px', borderRadius: 4 }}>
+                              ✓ Approved Live Campaign: {selectedTemplate.campaignName}
+                            </span>
                           </div>
-                        )}
-
-                        {/* Message text */}
-                        <div style={{ fontSize: '12px', color: '#0f172a', lineHeight: 1.45, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                          {msg.text}
-                        </div>
-
-                        {/* Time & tick */}
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 3, marginTop: 3 }}>
-                          <span style={{ fontSize: '9.5px', color: '#64748b' }}>
-                            {formatTime(msg.createdAt)}
-                          </span>
-                          {isOutbound && (
-                            msg.status === 'failed' ? (
-                              <span
-                                title={msg.error || 'AiSensy delivery error'}
-                                style={{
-                                  fontSize: '9px',
-                                  fontWeight: 700,
-                                  color: '#ef4444',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 2,
-                                  background: '#fef2f2',
-                                  padding: '1px 4px',
-                                  borderRadius: 3
-                                }}
-                              >
-                                ⚠️ Not delivered
-                              </span>
-                            ) : msg.status === 'sending' ? (
-                              <span style={{ fontSize: '9.5px', color: '#94a3b8' }}>⏳</span>
-                            ) : (
-                              <DoubleCheckIcon size={12} blue={msg.status === 'read' || msg.status === 'delivered'} />
-                            )
-                          )}
+                          <div style={{ fontSize: '11px', color: '#475569', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
+                            {(selectedTemplate.body || '').replace(/\{FirstName\}|\$FirstName|\{\{1\}\}/g, activeContact.name || 'Client')}
+                          </div>
                         </div>
                       </div>
-                    );
-                  })
-                )}
-                <div ref={messagesEndRef} />
-              </div>
 
-              {/* Pinned Bottom Action Bar: Approved Template Sender (Chat input not needed) */}
-              <div
-                style={{
-                  padding: '12px 16px',
-                  background: '#ffffff',
-                  borderTop: '1px solid #e2e8f0',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  flexShrink: 0,
-                  boxShadow: '0 -2px 10px rgba(0,0,0,0.02)'
-                }}
-              >
-                {selectedTemplate ? (
-                  <>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
-                      {selectedTemplate.headerMediaUrl && (
-                        <img
-                          src={selectedTemplate.headerMediaUrl}
-                          alt="Template Media"
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          onClick={() => setShowTemplateModal(true)}
                           style={{
-                            width: 44,
-                            height: 44,
+                            padding: '6px 12px',
                             borderRadius: 6,
-                            objectFit: 'cover',
-                            border: '1px solid #86efac',
-                            flexShrink: 0
+                            background: '#f8fafc',
+                            border: '1px solid #cbd5e1',
+                            color: '#475569',
+                            fontSize: '11.5px',
+                            fontWeight: 600,
+                            cursor: 'pointer'
                           }}
-                        />
-                      )}
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontSize: '12px', fontWeight: 700, color: '#166534' }}>
-                            {selectedTemplate.name}
-                          </span>
-                          <span style={{ fontSize: '9.5px', fontWeight: 600, background: '#dcfce7', color: '#15803d', padding: '1px 6px', borderRadius: 4 }}>
-                            ✓ Approved Live Campaign: {selectedTemplate.campaignName}
-                          </span>
-                        </div>
-                        <div style={{ fontSize: '11px', color: '#475569', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
-                          {(selectedTemplate.body || '').replace(/\{FirstName\}|\$FirstName|\{\{1\}\}/g, activeContact.name || 'Client')}
-                        </div>
+                          title="View all approved templates"
+                        >
+                          Change Template
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={sendingChat}
+                          onClick={() => handleSendTemplate(selectedTemplate)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            padding: '7px 18px',
+                            borderRadius: 6,
+                            background: sendingChat ? '#6ee7b7' : '#10b981',
+                            color: '#ffffff',
+                            border: 'none',
+                            fontSize: '12px',
+                            fontWeight: 700,
+                            cursor: sendingChat ? 'not-allowed' : 'pointer',
+                            boxShadow: '0 2px 4px rgba(16,185,129,0.3)'
+                          }}
+                          title="Dispatch this approved template to client's WhatsApp"
+                        >
+                          <SendIcon size={13} color="#ffffff" />
+                          <span>{sendingChat ? 'Sending...' : `Send Template to ${activeContact.name || 'Lead'}`}</span>
+                        </button>
+
+                        <a
+                          href={`https://web.whatsapp.com/send?phone=${selectedDest}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          title="Open in WhatsApp Web for live 1-on-1 chatting"
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            width: 32,
+                            height: 32,
+                            borderRadius: 6,
+                            background: '#f0fdf4',
+                            border: '1px solid #bbf7d0',
+                            color: '#16a34a',
+                            textDecoration: 'none'
+                          }}
+                        >
+                          <WhatsAppIcon size={16} color="#16a34a" />
+                        </a>
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <TemplateIcon size={16} color="#059669" />
+                        <span style={{ fontSize: '12px', color: '#475569' }}>
+                          Select an approved WhatsApp template to dispatch directly to <strong>{activeContact.name || selectedDest}</strong>
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <button
+                          type="button"
+                          onClick={() => setShowTemplateModal(true)}
+                          style={{
+                            padding: '6px 14px',
+                            borderRadius: 6,
+                            background: '#10b981',
+                            color: '#ffffff',
+                            border: 'none',
+                            fontSize: '11.5px',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          Choose Template
+                        </button>
+                        <a
+                          href={`https://web.whatsapp.com/send?phone=${selectedDest}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          title="Open in WhatsApp Web"
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            padding: '6px 12px',
+                            borderRadius: 6,
+                            background: '#f0fdf4',
+                            border: '1px solid #bbf7d0',
+                            color: '#16a34a',
+                            textDecoration: 'none',
+                            fontSize: '11.5px',
+                            fontWeight: 600,
+                            gap: 4
+                          }}
+                        >
+                          <WhatsAppIcon size={14} color="#16a34a" />
+                          <span>WhatsApp Web</span>
+                        </a>
                       </div>
                     </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        onClick={() => setShowTemplateModal(true)}
-                        style={{
-                          padding: '6px 12px',
-                          borderRadius: 6,
-                          background: '#f8fafc',
-                          border: '1px solid #cbd5e1',
-                          color: '#475569',
-                          fontSize: '11.5px',
-                          fontWeight: 600,
-                          cursor: 'pointer'
-                        }}
-                        title="View all approved templates"
-                      >
-                        Change Template
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={sendingChat}
-                        onClick={() => handleSendTemplate(selectedTemplate)}
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          padding: '7px 18px',
-                          borderRadius: 6,
-                          background: sendingChat ? '#6ee7b7' : '#10b981',
-                          color: '#ffffff',
-                          border: 'none',
-                          fontSize: '12px',
-                          fontWeight: 700,
-                          cursor: sendingChat ? 'not-allowed' : 'pointer',
-                          boxShadow: '0 2px 4px rgba(16,185,129,0.3)'
-                        }}
-                        title="Dispatch this approved template to client's WhatsApp"
-                      >
-                        <SendIcon size={13} color="#ffffff" />
-                        <span>{sendingChat ? 'Sending...' : `Send Template to ${activeContact.name || 'Lead'}`}</span>
-                      </button>
-
-                      <a
-                        href={`https://web.whatsapp.com/send?phone=${selectedDest}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="Open in WhatsApp Web for live 1-on-1 chatting"
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          width: 32,
-                          height: 32,
-                          borderRadius: 6,
-                          background: '#f0fdf4',
-                          border: '1px solid #bbf7d0',
-                          color: '#16a34a',
-                          textDecoration: 'none'
-                        }}
-                      >
-                        <WhatsAppIcon size={16} color="#16a34a" />
-                      </a>
-                    </div>
-                  </>
-                ) : (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <TemplateIcon size={16} color="#059669" />
-                      <span style={{ fontSize: '12px', color: '#475569' }}>
-                        Select an approved WhatsApp template to dispatch directly to <strong>{activeContact.name || selectedDest}</strong>
-                      </span>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <button
-                        type="button"
-                        onClick={() => setShowTemplateModal(true)}
-                        style={{
-                          padding: '6px 14px',
-                          borderRadius: 6,
-                          background: '#10b981',
-                          color: '#ffffff',
-                          border: 'none',
-                          fontSize: '11.5px',
-                          fontWeight: 700,
-                          cursor: 'pointer'
-                        }}
-                      >
-                        Choose Template
-                      </button>
-                      <a
-                        href={`https://web.whatsapp.com/send?phone=${selectedDest}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="Open in WhatsApp Web"
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          padding: '6px 12px',
-                          borderRadius: 6,
-                          background: '#f0fdf4',
-                          border: '1px solid #bbf7d0',
-                          color: '#16a34a',
-                          textDecoration: 'none',
-                          fontSize: '11.5px',
-                          fontWeight: 600,
-                          gap: 4
-                        }}
-                      >
-                        <WhatsAppIcon size={14} color="#16a34a" />
-                        <span>WhatsApp Web</span>
-                      </a>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
-      </div>
-    )}
+      )}
 
       {/* ────────────────────────────────────────────────────────────────────────── */}
       {/* TAB 1.5: AUDIENCE (PRIVATE GROUPS, IMPORT & CONTACT MANAGEMENT)            */}

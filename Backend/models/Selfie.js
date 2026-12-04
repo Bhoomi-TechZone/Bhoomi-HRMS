@@ -13,7 +13,8 @@ const selfieSchema = new mongoose.Schema({
   },
   image: {
     type: String,
-    required: true
+    required: false,
+    default: ''
   },
   checkOutImage: {
     type: String,

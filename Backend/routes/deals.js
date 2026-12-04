@@ -10,6 +10,7 @@ const auth = require('../middleware/auth');
 const { sendCrmNotification } = require('../utils/crmNotifier');
 const { notifyFollowUpScheduled, parseFollowUpDateTime } = require('../services/followupNotificationService');
 const { getModuleViewScope, getTeamUserIds } = require('../utils/roleAccess');
+const { sendErrorResponse } = require('../utils/errorResponse');
 
 // Helper to safely parse dates (supports DD-MM-YYYY, ISO strings, timestamps)
 function parseDate(val) {
@@ -302,7 +303,7 @@ router.get('/', auth, async (req, res) => {
     }
   } catch (error) {
     console.error('Get deals error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to load deals');
   }
 });
 
@@ -356,7 +357,7 @@ router.get('/:id', auth, async (req, res) => {
     res.json(deal);
   } catch (error) {
     console.error('Get deal error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to load deal details');
   }
 });
 
@@ -468,7 +469,7 @@ router.post('/', auth, async (req, res) => {
     }
   } catch (error) {
     console.error('Create deal error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to create deal');
   }
 });
 
@@ -663,7 +664,7 @@ router.put('/:id', auth, async (req, res) => {
     }
   } catch (error) {
     console.error('Update deal error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to update deal');
   }
 });
 
@@ -740,7 +741,7 @@ router.post('/bulk-delete', auth, async (req, res) => {
     res.json({ success: true, count: result.deletedCount });
   } catch (error) {
     console.error('Bulk delete deals error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to delete selected deals');
   }
 });
 
@@ -817,7 +818,7 @@ router.post('/bulk-assign-owner', auth, async (req, res) => {
     res.json({ success: true, count: result.modifiedCount, salesOwner: trimmedOwner });
   } catch (error) {
     console.error('Bulk assign deal owner error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to reassign deal owner');
   }
 });
 
@@ -871,7 +872,7 @@ router.delete('/:id', auth, async (req, res) => {
     res.json({ message: 'Deal deleted successfully' });
   } catch (error) {
     console.error('Delete deal error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to delete deal');
   }
 });
 
@@ -966,7 +967,7 @@ router.post('/:id/activities', auth, async (req, res) => {
     res.status(201).json(savedActivity);
   } catch (error) {
     console.error('Add deal activity error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to log deal activity');
   }
 });
 
@@ -1059,7 +1060,7 @@ router.patch('/:id/activities/:activityId', auth, async (req, res) => {
     res.json(activity);
   } catch (error) {
     console.error('Update deal activity error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to update deal activity');
   }
 });
 
@@ -1096,7 +1097,7 @@ router.delete('/:id/activities/:activityId', auth, async (req, res) => {
     res.json({ message: 'Activity deleted successfully' });
   } catch (error) {
     console.error('Delete deal activity error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to delete deal activity');
   }
 });
 
@@ -1164,7 +1165,7 @@ router.get('/stats/overview', auth, async (req, res) => {
     });
   } catch (error) {
     console.error('Get stats error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to load deal statistics');
   }
 });
 

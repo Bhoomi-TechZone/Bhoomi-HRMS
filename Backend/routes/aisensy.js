@@ -1,9 +1,11 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const axios = require('axios');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { sendErrorResponse } = require('../utils/errorResponse');
 const AiSensyLog = require('../models/AiSensyLog');
 const AiSensyMessage = require('../models/AiSensyMessage');
 const Lead = require('../models/Lead');
@@ -341,7 +343,7 @@ router.get('/config', auth, requireAdmin, async (req, res) => {
     });
   } catch (error) {
     console.error('Error fetching AiSensy config:', error);
-    res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to fetch AiSensy configuration', { success: false });
   }
 });
 
@@ -394,15 +396,15 @@ router.post('/test-connection', auth, requireAdmin, async (req, res) => {
           data
         });
       }
-      return res.status(status || 500).json({
+      return res.status(status || 502).json({
         success: false,
-        message: data?.message || apiErr.message,
+        message: data?.message || 'Unable to verify the AiSensy API connection. Please check your API key and try again.',
         status,
         data
       });
     }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    return sendErrorResponse(res, error, 'Unable to test AiSensy connection', { success: false });
   }
 });
 
@@ -453,7 +455,7 @@ router.get('/templates', auth, async (req, res) => {
     });
   } catch (error) {
     console.error('Error fetching templates:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch templates', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to load WhatsApp templates', { success: false });
   }
 });
 
@@ -493,7 +495,7 @@ router.get('/sales-employees', auth, async (req, res) => {
     res.json({ success: true, count: finalEmployees.length, employees: finalEmployees });
   } catch (error) {
     console.error('Error in /api/aisensy/sales-employees:', error);
-    res.status(500).json({ success: false, message: error.message });
+    return sendErrorResponse(res, error, 'Unable to load sales team members', { success: false });
   }
 });
 
@@ -1036,7 +1038,7 @@ router.post('/upload-media', auth, aisensyUpload.single('file'), (req, res) => {
     });
   } catch (error) {
     console.error('Error uploading template media:', error);
-    res.status(500).json({ success: false, message: error.message });
+    return sendErrorResponse(res, error, 'Unable to upload template media', { success: false });
   }
 });
 
@@ -1058,22 +1060,30 @@ router.get('/conversations', auth, async (req, res) => {
 
     if (!isAdmin) {
       if (currentUserId) {
-        myAudienceContacts = await AiSensyContact.find({ createdBy: currentUserId }).lean();
-        myAudienceContacts.forEach((ac) => {
-          const p = normalizePhone(ac.phone);
-          if (p) audiencePhoneMap.set(p, ac);
-          const pSuffix = p.length >= 10 ? p.slice(-10) : p;
-          if (pSuffix) audiencePhoneMap.set(pSuffix, ac);
-        });
+        try {
+          myAudienceContacts = await AiSensyContact.find({ createdBy: currentUserId }).lean();
+          myAudienceContacts.forEach((ac) => {
+            const p = normalizePhone(ac.phone);
+            if (p) audiencePhoneMap.set(p, ac);
+            const pSuffix = p.length >= 10 ? p.slice(-10) : p;
+            if (pSuffix) audiencePhoneMap.set(pSuffix, ac);
+          });
+        } catch (e) {
+          console.warn('AiSensyContact fetch note:', e.message);
+        }
       }
 
-      const assignedTemplates = await AiSensyTemplate.find({
-        $or: [
-          { assignedTo: currentUserId },
-          { assignedRoles: userRole }
-        ]
-      }).select('campaignName').lean();
-      assignedCampaignNames = assignedTemplates.map(t => (t.campaignName || '').trim().toLowerCase()).filter(Boolean);
+      try {
+        const assignedTemplates = await AiSensyTemplate.find({
+          $or: [
+            { assignedTo: currentUserId },
+            { assignedRoles: userRole }
+          ]
+        }).select('campaignName').lean();
+        assignedCampaignNames = assignedTemplates.map(t => (t.campaignName || '').trim().toLowerCase()).filter(Boolean);
+      } catch (e) {
+        console.warn('AiSensyTemplate fetch note:', e.message);
+      }
     }
 
     const myAudiencePhones = Array.from(audiencePhoneMap.keys());
@@ -1278,7 +1288,7 @@ router.get('/conversations', auth, async (req, res) => {
     });
   } catch (error) {
     console.error('Error fetching conversations:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch conversations', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to load conversations', { success: false });
   }
 });
 
@@ -1308,12 +1318,15 @@ router.get('/messages/:destination', auth, async (req, res) => {
     // 1. Gather historical website AI chat lead transcripts from AIChatLead (Admin only)
     if (isAdmin) {
       try {
+        const aiLeadOr = [
+          { phone: cleanDest },
+          { phone: new RegExp(destSuffix + '$') }
+        ];
+        if (mongoose.Types.ObjectId.isValid(rawDest)) {
+          aiLeadOr.push({ _id: rawDest });
+        }
         const aiLeads = await AIChatLead.find({
-          $or: [
-            { phone: cleanDest },
-            { phone: new RegExp(destSuffix + '$') },
-            { _id: rawDest.length === 24 ? rawDest : null }
-          ]
+          $or: aiLeadOr
         }).sort({ createdAt: 1 }).lean();
 
         aiLeads.forEach((aiLead) => {
@@ -1438,7 +1451,7 @@ router.get('/messages/:destination', auth, async (req, res) => {
     });
   } catch (error) {
     console.error('Error loading chat messages:', error);
-    res.status(500).json({ success: false, message: 'Failed to load messages', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to load chat messages', { success: false });
   }
 });
 
@@ -1482,6 +1495,9 @@ router.post('/messages/send', auth, async (req, res) => {
       // 1. Sending an APPROVED TEMPLATE:
       let matchedTemplate = null;
       if (templateId) {
+        if (!mongoose.Types.ObjectId.isValid(templateId)) {
+          return res.status(400).json({ success: false, message: 'Invalid template selected. Please choose a valid template.' });
+        }
         matchedTemplate = await AiSensyTemplate.findById(templateId).lean();
       } else if (templateBody) {
         matchedTemplate = { body: templateBody, headerMediaUrl: effectiveMediaUrl, campaignName: targetCampaign };
@@ -1570,10 +1586,13 @@ router.post('/messages/send', auth, async (req, res) => {
         apiResponse = response.data;
         dispatchStatus = 'delivered';
       } catch (err) {
-        statusCode = err.response?.status || 500;
+        const isTimeout = err.code === 'ECONNABORTED' || (err.message && err.message.toLowerCase().includes('timeout'));
+        statusCode = isTimeout ? 504 : (err.response?.status || 502);
         apiResponse = err.response?.data || { error: err.message };
         dispatchStatus = 'failed';
-        errorMessage = err.response?.data?.message || err.response?.data?.errorMessage || err.message;
+        errorMessage = isTimeout
+          ? 'The WhatsApp messaging service timed out. Please try again.'
+          : (err.response?.data?.message || err.response?.data?.errorMessage || 'Unable to reach the WhatsApp messaging service.');
         console.warn('[AiSensy Chat] Outbound API call status:', statusCode, apiResponse);
 
         // Smart Resilient Fallback:
@@ -1607,6 +1626,9 @@ router.post('/messages/send', auth, async (req, res) => {
             errorMessage = '';
             console.log('✅ [AiSensy Chat] Successfully delivered via live "CRM" campaign:', fbResponse.data);
           } catch (fbErr) {
+            const fbMsg = fbErr.response?.data?.message || fbErr.response?.data?.errorMessage || 'The fallback campaign could not be delivered.';
+            errorMessage = `Selected campaign "${targetCampaign}" is unavailable and fallback delivery failed (${fbMsg})`;
+            statusCode = fbErr.response?.status || statusCode;
             console.warn('[AiSensy Chat] Live campaign fallback note:', fbErr.response?.data || fbErr.message);
           }
         }
@@ -1660,16 +1682,16 @@ router.post('/messages/send', auth, async (req, res) => {
         apiResponse
       });
     } else {
-      return res.status(statusCode >= 400 && statusCode < 600 ? statusCode : 500).json({
+      return res.status(statusCode >= 400 && statusCode < 600 ? statusCode : 502).json({
         success: false,
-        message: `AiSensy error: ${errorMessage || 'Failed to dispatch message'}`,
+        message: errorMessage || 'Unable to send WhatsApp message right now. Please try again.',
         data: newMessage,
         apiResponse
       });
     }
   } catch (error) {
     console.error('Error sending WhatsApp message:', error);
-    res.status(500).json({ success: false, message: 'Failed to send message', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to send WhatsApp message', { success: false });
   }
 });
 
@@ -1935,11 +1957,7 @@ router.post('/send', auth, async (req, res) => {
     }
   } catch (error) {
     console.error('[AiSensy] Internal dispatch error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Internal server error while dispatching AiSensy campaign',
-      error: error.message
-    });
+    return sendErrorResponse(res, error, 'Unable to dispatch AiSensy campaign', { success: false });
   }
 });
 

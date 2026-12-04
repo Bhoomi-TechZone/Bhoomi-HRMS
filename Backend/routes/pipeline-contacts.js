@@ -10,6 +10,7 @@ const auth = require('../middleware/auth');
 const { sendCrmNotification, sendAdminDataActivityNotification } = require('../utils/crmNotifier');
 const { notifyFollowUpScheduled, parseFollowUpDateTime } = require('../services/followupNotificationService');
 const { getModuleViewScope, getTeamUserIds } = require('../utils/roleAccess');
+const { sendErrorResponse } = require('../utils/errorResponse');
 
 // Cutoff timestamp: old pipeline data (before this cutoff) is strictly visible ONLY to Admin
 const DATA_CUTOFF_DATE = new Date(process.env.CRM_DATA_CUTOFF_DATE || '2026-10-17T00:00:00+05:30');
@@ -238,12 +239,12 @@ router.get('/', auth, async (req, res) => {
 
     const sanitizedContacts = (viewScope !== 'public' && !isAdmin && Array.isArray(contacts))
       ? contacts.map(c => {
-          const cObj = c.toObject ? c.toObject() : { ...c };
-          if (cObj.activities) {
-            cObj.activities = filterActivitiesForUser(cObj.activities, user, hasFullAccess, viewScope, teamUserIds);
-          }
-          return cObj;
-        })
+        const cObj = c.toObject ? c.toObject() : { ...c };
+        if (cObj.activities) {
+          cObj.activities = filterActivitiesForUser(cObj.activities, user, hasFullAccess, viewScope, teamUserIds);
+        }
+        return cObj;
+      })
       : contacts;
 
     res.json(sanitizedContacts || []);
@@ -258,16 +259,16 @@ router.get('/', auth, async (req, res) => {
       }
       const sanitizedContacts = (viewScope !== 'public' && !isAdmin && Array.isArray(unpopulated))
         ? unpopulated.map(c => {
-            const cObj = c.toObject ? c.toObject() : { ...c };
-            if (cObj.activities) {
-              cObj.activities = filterActivitiesForUser(cObj.activities, user, hasFullAccess, viewScope, teamUserIds);
-            }
-            return cObj;
-          })
+          const cObj = c.toObject ? c.toObject() : { ...c };
+          if (cObj.activities) {
+            cObj.activities = filterActivitiesForUser(cObj.activities, user, hasFullAccess, viewScope, teamUserIds);
+          }
+          return cObj;
+        })
         : unpopulated;
       return res.json(sanitizedContacts || []);
     } catch (e) {
-      res.status(500).json({ message: 'Server error', error: error.message });
+      return sendErrorResponse(res, e, 'Unable to load pipeline contacts');
     }
   }
 });
@@ -309,7 +310,7 @@ router.get('/:id', auth, async (req, res) => {
     res.json(contact);
   } catch (error) {
     console.error('Get contact error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to load contact details');
   }
 });
 
@@ -342,7 +343,7 @@ async function moveSingleLeadToPipeline({ leadId, leadType = 'regular', override
   const phone = (overrideData.phone || lead?.phone || '').trim();
   const company = (overrideData.company || lead?.company || lead?.businessCategory || '').trim();
   const address = overrideData.address || lead?.country || lead?.city || '';
-  
+
   // Cleanly distinguish Requirement and Notes
   const rawRequirement = (
     overrideData.requirement ||
@@ -1050,7 +1051,7 @@ router.post('/', auth, async (req, res) => {
       return res.status(400).json({ message: 'A contact with this email already exists. Duplicate email is not allowed.' });
     }
     console.error('Create pipeline contact error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to create contact');
   }
 });
 
@@ -1075,7 +1076,7 @@ router.post('/bulk-stage', auth, async (req, res) => {
     res.json({ success: true, count: validIds.length });
   } catch (error) {
     console.error('Bulk move contact stage error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to update contact stage');
   }
 });
 
@@ -1126,11 +1127,11 @@ router.post('/bulk-delete', auth, async (req, res) => {
       await Lead.updateMany(
         { _id: { $in: leadIds } },
         { $set: { movedToPipeline: false, pipelineContactId: null } }
-      ).catch(() => {});
+      ).catch(() => { });
       await MetaLead.updateMany(
         { _id: { $in: leadIds } },
         { $set: { movedToPipeline: false, pipelineContactId: null } }
-      ).catch(() => {});
+      ).catch(() => { });
     }
 
     // Also delete any associated deals if linked by contactId
@@ -1140,12 +1141,12 @@ router.post('/bulk-delete', auth, async (req, res) => {
         { associatedContactId: { $in: contactIdsToDelete.map(String) } },
         ...(emailsToDelete.length > 0 ? [{ email: { $in: emailsToDelete } }] : [])
       ]
-    }).catch(() => {});
+    }).catch(() => { });
 
     res.json({ success: true, count: result.deletedCount });
   } catch (error) {
     console.error('Bulk delete contacts error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to delete selected contacts');
   }
 });
 
@@ -1248,7 +1249,7 @@ router.put('/:id', auth, async (req, res) => {
       return res.status(400).json({ message: 'A contact with this email already exists. Duplicate email is not allowed.' });
     }
     console.error('Update pipeline contact error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to update contact');
   }
 });
 
@@ -1296,7 +1297,7 @@ router.delete('/:id', auth, async (req, res) => {
     res.json({ message: 'Contact deleted successfully' });
   } catch (error) {
     console.error('Delete pipeline contact error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to delete contact');
   }
 });
 
@@ -1385,7 +1386,7 @@ router.post('/:id/activities', auth, async (req, res) => {
     res.status(201).json(savedActivity);
   } catch (error) {
     console.error('Add contact activity error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to log contact activity');
   }
 });
 
@@ -1478,7 +1479,7 @@ router.patch('/:id/activities/:activityId', auth, async (req, res) => {
     res.json(activity);
   } catch (error) {
     console.error('Update contact activity error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to update contact activity');
   }
 });
 
@@ -1515,7 +1516,7 @@ router.delete('/:id/activities/:activityId', auth, async (req, res) => {
     res.json({ message: 'Activity deleted successfully' });
   } catch (error) {
     console.error('Delete contact activity error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to delete contact activity');
   }
 });
 

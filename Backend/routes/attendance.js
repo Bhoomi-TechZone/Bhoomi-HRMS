@@ -3,6 +3,7 @@ const router = express.Router();
 const auth = require('../middleware/auth');
 const Attendance = require('../models/Attendance');
 const Goal = require('../models/Goal');
+const { escapeRegex, sendErrorResponse } = require('../utils/errorResponse');
 const xlsx = require('xlsx');
 const { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType, AlignmentType } = require('docx');
 
@@ -447,7 +448,7 @@ router.get('/current-status', auth, async (req, res) => {
     res.json({ checkedIn: false });
   } catch (error) {
     console.error('Error getting current status:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to fetch current attendance status');
   }
 });
 
@@ -499,8 +500,8 @@ router.post('/break/start', auth, async (req, res) => {
       if (!shiftConfig) {
         shiftConfig = await ShiftConfig.findOne({
           $or: [
-            { type: new RegExp(`^${req.user.shiftType}$`, 'i') },
-            { name: new RegExp(`^${req.user.shiftType}$`, 'i') }
+            { type: new RegExp(`^${escapeRegex(req.user.shiftType)}$`, 'i') },
+            { name: new RegExp(`^${escapeRegex(req.user.shiftType)}$`, 'i') }
           ]
         });
       }
@@ -709,7 +710,7 @@ router.post('/break/start', auth, async (req, res) => {
       }
     }
 
-    attendance.breaks.push({
+    const newBreakEntry = {
       breakType,
       reason: (reason && typeof reason === 'string' && reason.trim()) ? reason.trim() : (reason || undefined),
       startTime: new Date(),
@@ -717,10 +718,14 @@ router.post('/break/start', auth, async (req, res) => {
       scheduledEndTime,
       allowedDuration,
       exceededMinutes: 0
-    });
+    };
 
-    await attendance.save();
-    const newBreak = attendance.breaks[attendance.breaks.length - 1];
+    const updatedAttendance = await Attendance.findByIdAndUpdate(
+      attendance._id,
+      { $push: { breaks: newBreakEntry } },
+      { new: true, runValidators: true }
+    );
+    const newBreak = updatedAttendance.breaks[updatedAttendance.breaks.length - 1];
     res.json({
       message: 'Break started',
       break: newBreak,
@@ -730,14 +735,23 @@ router.post('/break/start', auth, async (req, res) => {
     });
   } catch (error) {
     console.error('Error starting break:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to start break');
   } finally {
     breakLocks.delete(lockKey);
   }
 });
 
+// Lock to prevent concurrent break ends for the same user
+const breakEndLocks = new Set();
+
 // End a break
 router.post('/break/end', auth, async (req, res) => {
+  const lockKey = req.user._id.toString();
+  if (breakEndLocks.has(lockKey)) {
+    return res.status(429).json({ message: 'Please wait, processing your previous break end request.' });
+  }
+  breakEndLocks.add(lockKey);
+
   try {
     const shiftInfo = getCurrentShiftInfo(req.user);
     const today = shiftInfo.shiftDate;
@@ -769,32 +783,47 @@ router.post('/break/end', auth, async (req, res) => {
     }
 
     const activeBreak = attendance.breaks[activeBreakIndex];
-    activeBreak.endTime = new Date();
-    activeBreak.duration = Math.round((activeBreak.endTime - activeBreak.startTime) / 60000); // duration in minutes
+    const endTime = new Date();
+    const duration = Math.max(0, Math.round((endTime - activeBreak.startTime) / 60000)); // duration in minutes
 
-    const calc = calculateBreakExceededTime(activeBreak, shiftConfig, activeBreak.endTime);
-    activeBreak.exceededMinutes = calc.exceededMinutes;
-    activeBreak.exceededSeconds = calc.exceededSeconds;
-    if (!activeBreak.allowedDuration && calc.allowedDuration) {
-      activeBreak.allowedDuration = calc.allowedDuration;
-    }
-    if (!activeBreak.scheduledStartTime && calc.startStr) {
-      activeBreak.scheduledStartTime = calc.startStr;
-    }
-    if (!activeBreak.scheduledEndTime && calc.endStr) {
-      activeBreak.scheduledEndTime = calc.endStr;
-    }
+    activeBreak.endTime = endTime;
+    activeBreak.duration = duration;
 
-    await attendance.save();
+    const calc = calculateBreakExceededTime(activeBreak, shiftConfig, endTime);
+    const exceededMinutes = Number.isFinite(calc.exceededMinutes) ? calc.exceededMinutes : 0;
+    const exceededSeconds = Number.isFinite(calc.exceededSeconds) ? calc.exceededSeconds : 0;
+    const allowedDuration = (!activeBreak.allowedDuration && calc.allowedDuration) ? calc.allowedDuration : activeBreak.allowedDuration;
+    const scheduledStartTime = (!activeBreak.scheduledStartTime && calc.startStr) ? calc.startStr : activeBreak.scheduledStartTime;
+    const scheduledEndTime = (!activeBreak.scheduledEndTime && calc.endStr) ? calc.endStr : activeBreak.scheduledEndTime;
+
+    const updatedAttendance = await Attendance.findOneAndUpdate(
+      { _id: attendance._id, 'breaks._id': activeBreak._id },
+      {
+        $set: {
+          'breaks.$.endTime': endTime,
+          'breaks.$.duration': duration,
+          'breaks.$.exceededMinutes': exceededMinutes,
+          'breaks.$.exceededSeconds': exceededSeconds,
+          'breaks.$.allowedDuration': allowedDuration,
+          'breaks.$.scheduledStartTime': scheduledStartTime,
+          'breaks.$.scheduledEndTime': scheduledEndTime
+        }
+      },
+      { new: true, runValidators: true }
+    );
+
+    const savedBreak = updatedAttendance?.breaks?.find(b => String(b._id) === String(activeBreak._id)) || activeBreak;
     res.json({
       message: 'Break ended',
-      break: activeBreak,
-      exceededMinutes: activeBreak.exceededMinutes,
-      duration: activeBreak.duration
+      break: savedBreak,
+      exceededMinutes: savedBreak.exceededMinutes,
+      duration: savedBreak.duration
     });
   } catch (error) {
     console.error('Error ending break:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    return sendErrorResponse(res, error, 'Unable to end break');
+  } finally {
+    breakEndLocks.delete(lockKey);
   }
 });
 
@@ -2525,7 +2554,10 @@ router.post('/mark', auth, async (req, res) => {
     res.json(attendance);
   } catch (error) {
     console.error('Error marking attendance:', error);
-    res.status(500).json({ message: 'Error marking attendance' });
+    if (error.code === 11000) {
+      return res.status(400).json({ message: 'You have already checked in for this shift.' });
+    }
+    return sendErrorResponse(res, error, 'Unable to complete check-in');
   }
 });
 
@@ -2744,13 +2776,23 @@ router.post('/checkout', auth, async (req, res) => {
     // Calculate final status: needs checkout + working hours rule
     const status = await calculateFinalAttendanceStatus(attendance.loginTime, logoutTime, attendance.breaks, historicalShiftInfo.shiftEnd, historicalShiftInfo.shiftStart, checkoutShiftConfig);
 
-    attendance.logoutTime = logoutTime;
-    attendance.workingHours = Math.round(Math.max(0, workingHours) * 100) / 100;
-    attendance.status = status;
-    attendance.logoutMethod = 'self-logout';
+    const safeWorkingHours = Number.isFinite(workingHours) ? Math.round(Math.max(0, workingHours) * 100) / 100 : 0;
 
-    await attendance.save();
-    await attendance.populate('employee', 'firstName lastName employeeId');
+    const updatedAttendance = await Attendance.findByIdAndUpdate(
+      attendance._id,
+      {
+        $set: {
+          breaks: attendance.breaks,
+          logoutTime,
+          workingHours: safeWorkingHours,
+          status,
+          logoutMethod: 'self-logout'
+        }
+      },
+      { new: true, runValidators: true }
+    ).populate('employee', 'firstName lastName employeeId');
+
+    const finalAttendance = updatedAttendance || attendance;
 
     // Emit socket.io event to the employee's tracking client
     const io = req.app.get('socketio');
@@ -2759,15 +2801,15 @@ router.post('/checkout', auth, async (req, res) => {
       io.to(`user:${req.user._id.toString()}`).emit('attendance-status-changed', {
         action: 'stop-tracking',
         status: 'checked-out',
-        logoutTime: attendance.logoutTime,
+        logoutTime: finalAttendance.logoutTime,
         employeeId: req.user.employeeId
       });
     }
 
-    res.json(attendance);
+    res.json(finalAttendance);
   } catch (error) {
     console.error('Error checking out:', error);
-    res.status(500).json({ message: 'Error checking out' });
+    return sendErrorResponse(res, error, 'Unable to complete check-out');
   }
 });
 
@@ -4117,7 +4159,7 @@ router.post('/upload-selfie', auth, async (req, res) => {
     res.json({ message: 'Selfie uploaded successfully' });
   } catch (error) {
     console.error('Error uploading selfie:', error);
-    res.status(500).json({ message: 'Server error' });
+    return sendErrorResponse(res, error, 'Unable to upload selfie');
   }
 });
 
@@ -4150,7 +4192,7 @@ router.get('/my-selfie', auth, async (req, res) => {
     res.json({ uploaded: false, checkOutUploaded: false });
   } catch (error) {
     console.error('Error checking selfie:', error);
-    res.status(500).json({ message: 'Server error' });
+    return sendErrorResponse(res, error, 'Unable to check selfie status');
   }
 });
 
@@ -4162,6 +4204,9 @@ router.get('/employee-selfie/:employeeId/:date', auth, async (req, res) => {
     const Selfie = require('../models/Selfie');
 
     const targetDate = new Date(req.params.date);
+    if (isNaN(targetDate.getTime())) {
+      return res.status(400).json({ message: 'Invalid date format.' });
+    }
     const startOfDay = new Date(targetDate);
     startOfDay.setHours(0, 0, 0, 0);
     const endOfDay = new Date(targetDate);
@@ -4186,7 +4231,7 @@ router.get('/employee-selfie/:employeeId/:date', auth, async (req, res) => {
     res.json({ uploaded: false, checkOutUploaded: false });
   } catch (error) {
     console.error('Error fetching employee selfie:', error);
-    res.status(500).json({ message: 'Server error' });
+    return sendErrorResponse(res, error, 'Unable to load employee selfie');
   }
 });
 

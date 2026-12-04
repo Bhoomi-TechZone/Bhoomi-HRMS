@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import api from '../api/axios';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 import {
     RefreshCw,
     ExternalLink,
@@ -173,7 +174,7 @@ export default function DealWhatsAppChat({
                 setTimeout(scrollToBottom, 100);
             }
         } catch (err) {
-            alert('Failed to send message: ' + (err.response?.data?.message || err.message));
+            alert(getProfessionalErrorMessage(err, 'Unable to send your WhatsApp message right now. Please try again.'));
         } finally {
             setSending(false);
         }
@@ -205,7 +206,7 @@ export default function DealWhatsAppChat({
                 alert(res.data?.message || 'Failed to verify WhatsApp number');
             }
         } catch (err) {
-            alert('Could not connect number: ' + (err.response?.data?.message || err.message));
+            alert(getProfessionalErrorMessage(err, 'Unable to connect this WhatsApp number right now. Please try again.'));
         } finally {
             setSavingConnection(false);
         }

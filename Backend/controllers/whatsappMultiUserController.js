@@ -6,6 +6,7 @@ const WhatsAppMessage = require('../models/WhatsAppMessage');
 const Deal = require('../models/Deal');
 const User = require('../models/User');
 const PipelineContact = require('../models/PipelineContact');
+const { escapeRegex, sendErrorResponse } = require('../utils/errorResponse');
 
 /**
  * Helper to clean phone numbers to digits only
@@ -43,7 +44,7 @@ exports.getConnectUrl = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] getConnectUrl error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to initialize WhatsApp connection', { success: false });
   }
 };
 
@@ -189,7 +190,7 @@ exports.saveConnection = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] saveConnection error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to save WhatsApp connection', { success: false });
   }
 };
 
@@ -211,7 +212,7 @@ exports.getConnections = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] getConnections error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to load connected WhatsApp numbers', { success: false });
   }
 };
 
@@ -237,7 +238,7 @@ exports.getMyConnection = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] getMyConnection error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to check your WhatsApp connection', { success: false });
   }
 };
 
@@ -262,7 +263,7 @@ exports.disconnectConnection = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] disconnectConnection error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to disconnect WhatsApp number', { success: false });
   }
 };
 
@@ -292,12 +293,15 @@ exports.getDealConversation = async (req, res) => {
 
     if (!dealOwnerUser && deal.salesOwner) {
       const parts = deal.salesOwner.trim().split(/\s+/);
-      dealOwnerUser = await User.findOne({
-        $or: [
-          { firstName: new RegExp(`^${parts[0]}`, 'i') },
-          { email: new RegExp(parts[0], 'i') }
-        ]
-      }).select('_id firstName lastName email employeeId phone');
+      const ownerPrefix = escapeRegex(parts[0] || '');
+      if (ownerPrefix) {
+        dealOwnerUser = await User.findOne({
+          $or: [
+            { firstName: new RegExp(`^${ownerPrefix}`, 'i') },
+            { email: new RegExp(ownerPrefix, 'i') }
+          ]
+        }).select('_id firstName lastName email employeeId phone');
+      }
     }
 
     // Fallback: If still not resolved, lookup Rahul Verma or any user
@@ -323,10 +327,13 @@ exports.getDealConversation = async (req, res) => {
 
     // Fallback 1: match connection by employeeName
     if (!connection && dealOwnerName) {
-      connection = await WhatsAppConnection.findOne({
-        employeeName: new RegExp(dealOwnerName.split(' ')[0], 'i'),
-        status: 'connected'
-      });
+      const firstToken = escapeRegex(dealOwnerName.split(' ')[0] || '');
+      if (firstToken) {
+        connection = await WhatsAppConnection.findOne({
+          employeeName: new RegExp(firstToken, 'i'),
+          status: 'connected'
+        });
+      }
     }
 
     // Fallback 2: Default company connection
@@ -379,13 +386,20 @@ exports.getDealConversation = async (req, res) => {
         status: 'active'
       });
     } else {
-      // Update with current connection if changed
+      // Update with current connection if changed (atomic update prevents VersionError)
       if (connection && String(conversation.connectionId) !== String(connection._id)) {
-        conversation.connectionId = connection._id;
-        conversation.phoneNumberId = connection.phoneNumberId;
-        conversation.dealOwner = dealOwnerName;
-        conversation.dealOwnerId = dealOwnerUser?._id || conversation.dealOwnerId;
-        await conversation.save();
+        conversation = await WhatsAppConversation.findByIdAndUpdate(
+          conversation._id,
+          {
+            $set: {
+              connectionId: connection._id,
+              phoneNumberId: connection.phoneNumberId,
+              dealOwner: dealOwnerName,
+              dealOwnerId: dealOwnerUser?._id || conversation.dealOwnerId
+            }
+          },
+          { new: true }
+        ) || conversation;
       }
     }
 
@@ -453,7 +467,7 @@ exports.getDealConversation = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] getDealConversation error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to load deal WhatsApp conversation', { success: false });
   }
 };
 
@@ -687,28 +701,33 @@ exports.sendMessage = async (req, res) => {
       senderEmployee: req.user?._id || dealOwnerUser?._id || null
     });
 
-    // 6. Update Conversation preview
+    // 6. Update Conversation preview atomically (avoids VersionError after slow external API calls)
     if (conv) {
-      conv.lastMessage = text.trim();
-      conv.lastMessageAt = new Date();
-      conv.lastMessageDirection = 'outbound';
-      conv.lastMessageStatus = 'sent';
-      await conv.save();
+      await WhatsAppConversation.findByIdAndUpdate(conv._id, {
+        $set: {
+          lastMessage: text.trim(),
+          lastMessageAt: new Date(),
+          lastMessageDirection: 'outbound',
+          lastMessageStatus: 'sent'
+        }
+      });
     }
 
-    // 7. Append Activity to Deal
+    // 7. Append Activity to Deal atomically
     if (deal) {
-      deal.activities = deal.activities || [];
-      deal.activities.push({
-        id: new mongoose.Types.ObjectId().toString(),
-        type: 'message',
-        title: `WhatsApp sent by ${dealOwnerName}`,
-        content: text.trim(),
-        author: dealOwnerName,
-        channel: 'whatsapp',
-        createdAt: new Date().toISOString()
+      await Deal.findByIdAndUpdate(deal._id, {
+        $push: {
+          activities: {
+            id: new mongoose.Types.ObjectId().toString(),
+            type: 'message',
+            title: `WhatsApp sent by ${dealOwnerName}`,
+            content: text.trim(),
+            author: dealOwnerName,
+            channel: 'whatsapp',
+            createdAt: new Date().toISOString()
+          }
+        }
       });
-      await deal.save();
     }
 
     // 8. Emit Socket.IO event for real-time frontend update
@@ -727,7 +746,7 @@ exports.sendMessage = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] sendMessage error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to send WhatsApp message', { success: false });
   }
 };
 
@@ -738,6 +757,9 @@ exports.sendMessage = async (req, res) => {
 exports.getMessageHistory = async (req, res) => {
   try {
     const { conversationId } = req.params;
+    if (!conversationId || !mongoose.Types.ObjectId.isValid(conversationId)) {
+      return res.status(400).json({ success: false, message: 'Valid conversationId is required' });
+    }
     const { limit = 50, page = 1 } = req.query;
 
     const skip = (parseInt(page, 10) - 1) * parseInt(limit, 10);
@@ -757,7 +779,7 @@ exports.getMessageHistory = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] getMessageHistory error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to load WhatsApp message history', { success: false });
   }
 };
 
@@ -863,7 +885,7 @@ exports.getCompanyNumbers = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] getCompanyNumbers error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to fetch company WhatsApp numbers', { success: false });
   }
 };
 
@@ -1070,6 +1092,6 @@ exports.verifyAndConnectNumber = async (req, res) => {
     });
   } catch (err) {
     console.error('[WhatsApp MultiUser] verifyAndConnectNumber error:', err);
-    return res.status(500).json({ success: false, message: err.message });
+    return sendErrorResponse(res, err, 'Unable to verify and connect WhatsApp number', { success: false });
   }
 };
