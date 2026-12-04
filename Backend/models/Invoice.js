@@ -164,6 +164,7 @@ const invoiceSchema = new mongoose.Schema({
 });
 
 invoiceSchema.index({ createdAt: -1 });
+invoiceSchema.index({ createdBy: 1, createdAt: -1 });
 invoiceSchema.index({ clientName: 1 });
 invoiceSchema.index({ prefillProjectId: 1 });
 

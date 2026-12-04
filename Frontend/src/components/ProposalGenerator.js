@@ -6,6 +6,7 @@ import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import mammoth from 'mammoth';
 import axios from '../api/axios';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
 
@@ -468,13 +469,16 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           }
         }).catch(err => {
           console.error("Error fetching proposal state:", err);
+          alert(getProfessionalErrorMessage(err, 'Unable to load proposal details right now. Please try again.'));
+        }).finally(() => {
+          setIsLoadingProposal(false);
         });
+      } else {
+        // Brief settle delay only when initializing a brand-new blank editor
+        timer = setTimeout(() => {
+          setIsLoadingProposal(false);
+        }, 250);
       }
-
-      // Show 5.5-second loading spinner so the template background, fonts, and layers load properly
-      timer = setTimeout(() => {
-        setIsLoadingProposal(false);
-      }, 5500);
     } else {
       setIsLoadingProposal(false);
     }
@@ -721,7 +725,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       await new Promise(r => setTimeout(r, 400));
     } catch (err) {
       console.error('Error importing DOCX:', err);
-      alert('Failed to import DOCX: ' + (err.message || 'Unknown error'));
+      alert('Unable to import this Word document. Please verify the file is a valid .docx and try again.');
     } finally {
       setIsParsingDocx(false);
       if (docxFileInputRef.current) docxFileInputRef.current.value = '';
@@ -1080,7 +1084,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           if (onSuccess) onSuccess(res.data);
         } catch (e) {
           console.error('Error saving state:', e);
-          alert('Error saving the proposal.');
+          alert(getProfessionalErrorMessage(e, 'Unable to save the proposal changes right now. Please try again.'));
         }
       } else {
         const proposalData = {
@@ -1097,14 +1101,14 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           if (onSuccess) onSuccess(res.data);
         } catch (apiError) {
           console.error('Error creating proposal record:', apiError);
-          alert('Failed to create record in database.');
+          alert(getProfessionalErrorMessage(apiError, 'Unable to save the proposal record right now. Please try again.'));
         }
       }
       setActiveBoxId(oldActiveBoxId);
       setEditingBoxId(oldEditingBoxId);
     } catch (err) {
       console.error(err);
-      alert("Error generating PDF: " + err.message);
+      alert('Unable to generate the proposal PDF right now. Please try again.');
     } finally {
       if (scrollContainer) {
         scrollContainer.scrollTop = originalScrollTop;
@@ -1208,7 +1212,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       setEditingBoxId(oldEditingBoxId);
     } catch (err) {
       console.error(err);
-      alert("Error downloading PDF: " + err.message);
+      alert('Unable to download the proposal PDF right now. Please try again.');
     } finally {
       if (scrollContainer) {
         scrollContainer.scrollTop = originalScrollTop;

@@ -4,6 +4,7 @@ import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
 import { ProposalGenerator } from './ProposalGenerator';
 import DomesticProposalGenerator from './DomesticProposalGenerator';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 import './Proposals.css';
 
 // Status helpers moved outside to avoid re-creation and ensure they are defined
@@ -145,11 +146,17 @@ function Proposals() {
     const [proposals, setProposals] = useState([]);
     const [searchTerm, setSearchTerm] = useState('');
     const [loading, setLoading] = useState(true);
+    const [fetchError, setFetchError] = useState('');
     const [isInternationalGeneratorOpen, setIsInternationalGeneratorOpen] = useState(false);
     const [isDomesticGeneratorOpen, setIsDomesticGeneratorOpen] = useState(false);
     const [editingProposalId, setEditingProposalId] = useState(null);
     const [currentPage, setCurrentPage] = useState(1);
     const [recordsPerPage] = useState(10);
+    const [totalRecords, setTotalRecords] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
+    const [stats, setStats] = useState({ total: 0, draft: 0, sent: 0, accepted: 0 });
+    const [debouncedSearch, setDebouncedSearch] = useState('');
+    const [loadingEdit, setLoadingEdit] = useState(false);
     const [activeDropdown, setActiveDropdown] = useState(null);
     const [isReadOnly, setIsReadOnly] = useState(false);
     const [initialTab, setInitialTab] = useState('form');
@@ -182,31 +189,65 @@ function Proposals() {
         return () => window.removeEventListener('click', handleClickOutside);
     }, []);
 
-    // Reset page to 1 when search or filter changes
+    // Debounce search input before requesting paginated proposals from server
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            setDebouncedSearch(searchTerm.trim());
+            setCurrentPage(1);
+        }, 300);
+        return () => clearTimeout(timer);
+    }, [searchTerm]);
+
+    // Reset page to 1 when filters change
     useEffect(() => {
         setCurrentPage(1);
-    }, [searchTerm, filterStatus, filterDate, filterEndDate]);
-
-    const fetchProposals = useCallback(async () => {
-        setLoading(true);
-        try {
-            const response = await api.get('/proposals');
-            setProposals(response.data);
-            setLoading(false);
-        } catch (error) {
-            console.error('Error fetching proposals:', error);
-            setLoading(false);
-        }
-    }, []);
+    }, [filterStatus, filterDate, filterEndDate]);
 
     const hasAccess = hasPermission('proposals', 'read') || hasPermission('proposals', 'create') ||
         hasPermission('proposals', 'update') || hasPermission('proposals', 'delete');
 
+    const fetchProposals = useCallback(async (pageToFetch = currentPage) => {
+        if (!hasAccess) {
+            setLoading(false);
+            return;
+        }
+        setLoading(true);
+        setFetchError('');
+        try {
+            const params = new URLSearchParams();
+            params.append('page', String(pageToFetch));
+            params.append('limit', String(recordsPerPage));
+            if (debouncedSearch) params.append('search', debouncedSearch);
+            if (filterStatus) params.append('status', filterStatus);
+            if (filterDate) params.append('startDate', filterDate);
+            if (filterEndDate) params.append('endDate', filterEndDate);
+
+            const response = await api.get(`/proposals?${params.toString()}`);
+            if (response.data && Array.isArray(response.data.records)) {
+                setProposals(response.data.records);
+                setTotalRecords(response.data.total ?? response.data.records.length);
+                setTotalPages(response.data.totalPages ?? 1);
+                if (response.data.stats) {
+                    setStats(response.data.stats);
+                }
+            } else if (Array.isArray(response.data)) {
+                setProposals(response.data);
+                setTotalRecords(response.data.length);
+                setTotalPages(Math.max(1, Math.ceil(response.data.length / recordsPerPage)));
+            }
+        } catch (error) {
+            console.error('Error fetching proposals:', error.response?.data || error.message, error);
+            setFetchError(getProfessionalErrorMessage(error, 'Unable to load proposals. Please try again.'));
+        } finally {
+            setLoading(false);
+        }
+    }, [hasAccess, currentPage, recordsPerPage, debouncedSearch, filterStatus, filterDate, filterEndDate]);
+
     useEffect(() => {
         if (hasAccess) {
-            fetchProposals();
+            fetchProposals(currentPage);
         }
-    }, [fetchProposals, hasAccess]);
+    }, [fetchProposals, hasAccess, currentPage]);
 
     // Handle auto-open generator if passed via location state
     useEffect(() => {
@@ -223,16 +264,31 @@ function Proposals() {
                 fetchProposals();
                 alert('Proposal deleted successfully');
             } catch (error) {
-                alert('Error deleting proposal');
+                alert(getProfessionalErrorMessage(error, 'Unable to delete this proposal right now. Please try again.'));
             }
         }
     };
 
-    const handleEdit = (id) => {
+    const handleEdit = async (id) => {
         const prop = proposals.find(p => p._id === id);
         if (prop) {
             setCurrentEditData({ ...prop });
             setIsEditModalOpen(true);
+        }
+        try {
+            setLoadingEdit(true);
+            const res = await api.get(`/proposals/${id}`);
+            if (res.data) {
+                setCurrentEditData(res.data);
+                setIsEditModalOpen(true);
+            }
+        } catch (error) {
+            console.error('Error loading proposal for edit:', error);
+            if (!prop) {
+                alert(getProfessionalErrorMessage(error, 'Unable to load proposal details right now. Please try again.'));
+            }
+        } finally {
+            setLoadingEdit(false);
         }
     };
 
@@ -282,7 +338,7 @@ function Proposals() {
             // fetchProposals(); 
         } catch (error) {
             setProposals(originalProposals);
-            alert('Error updating status');
+            alert(getProfessionalErrorMessage(error, 'Unable to update the proposal status right now. Please try again.'));
         }
     };
 
@@ -317,34 +373,9 @@ function Proposals() {
             link.remove();
         } catch (error) {
             console.error('Error downloading PDF:', error);
-            alert('Error downloading PDF');
+            alert(getProfessionalErrorMessage(error, 'Unable to download the proposal PDF right now. Please try again.'));
         }
     };
-
-    const filteredProposals = proposals.filter(p => {
-        const matchesSearch = p.title?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            p.clientName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            p.clientEmail?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            p.proposalNumber?.toLowerCase().includes(searchTerm.toLowerCase());
-        
-        // Use exact match for backend status code (e.g., 'draft', 'sent')
-        const matchesStatus = filterStatus ? (p.status === filterStatus) : true;
-        
-        let matchesDate = true;
-        if (p.date && (filterDate || filterEndDate)) {
-            const propDate = new Date(p.date).setHours(0, 0, 0, 0);
-            if (filterDate) {
-                const start = new Date(filterDate).setHours(0, 0, 0, 0);
-                if (propDate < start) matchesDate = false;
-            }
-            if (filterEndDate) {
-                const end = new Date(filterEndDate).setHours(0, 0, 0, 0);
-                if (propDate > end) matchesDate = false;
-            }
-        }
-        
-        return matchesSearch && matchesStatus && matchesDate;
-    });
 
     // Access Control Check (Hooks above this!)
     if (!hasAccess) {
@@ -361,25 +392,14 @@ function Proposals() {
         );
     }
 
-    const totalProposals = proposals.length;
-    const draftCount = proposals.filter(p => p.status === 'draft').length;
-    const sentCount = proposals.filter(p => p.status === 'sent').length;
-    const acceptedCount = proposals.filter(p => p.status === 'accepted').length;
+    const totalProposals = stats.total || totalRecords;
+    const draftCount = stats.draft || 0;
+    const sentCount = stats.sent || 0;
+    const acceptedCount = stats.accepted || 0;
 
-    // Pagination logic
-    const indexOfLastRecord = currentPage * recordsPerPage;
-    const indexOfFirstRecord = indexOfLastRecord - recordsPerPage;
-    const currentProposals = filteredProposals.slice(indexOfFirstRecord, indexOfLastRecord);
-    const totalPages = Math.ceil(filteredProposals.length / recordsPerPage);
-
-    if (loading) {
-        return (
-            <div className="page-container" style={{ background: '#f8fafc', minHeight: '100vh', fontFamily: "'Inter', -apple-system, sans-serif" }}>
-                <style>{SHARED_STYLE}</style>
-                <div style={{ textAlign: 'center', padding: '100px', color: '#6b7280' }}>Loading proposals...</div>
-            </div>
-        );
-    }
+    // Server-paginated records for current page
+    const indexOfFirstRecord = (currentPage - 1) * recordsPerPage;
+    const currentProposals = proposals;
 
     // List View
     return (
@@ -581,7 +601,7 @@ function Proposals() {
                         )}
 
                     <span style={{ fontSize: '12px', color: '#94a3b8', marginLeft: 'auto', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", fontWeight: 600 }}>
-                        {filteredProposals.length} of {proposals.length}
+                        {currentProposals.length} of {totalRecords}
                     </span>
                 </div>
 
@@ -600,7 +620,22 @@ function Proposals() {
                             </tr>
                         </thead>
                         <tbody>
-                            {currentProposals.length === 0 ? (
+                            {loading ? (
+                                <tr><td colSpan="8" style={{ textAlign: 'center', padding: '40px', color: '#6b7280' }}>Loading proposals...</td></tr>
+                            ) : fetchError ? (
+                                <tr>
+                                    <td colSpan="8" style={{ textAlign: 'center', padding: '40px', color: '#b91c1c' }}>
+                                        <div style={{ marginBottom: '10px', fontWeight: 500 }}>{fetchError}</div>
+                                        <button
+                                            type="button"
+                                            onClick={() => fetchProposals(currentPage)}
+                                            style={{ padding: '6px 14px', borderRadius: '8px', border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
+                                        >
+                                            Retry
+                                        </button>
+                                    </td>
+                                </tr>
+                            ) : currentProposals.length === 0 ? (
                                 <tr><td colSpan="8" style={{ textAlign: 'center', padding: '40px', color: '#9ca3af' }}>No proposals found</td></tr>
                             ) : (
                                 currentProposals.map((proposal, idx) => {
@@ -767,7 +802,9 @@ function Proposals() {
             {isEditModalOpen && currentEditData && (
                 <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.5)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <div style={{ background: '#fff', padding: '24px', borderRadius: '12px', width: '450px', maxWidth: '90%', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04)' }}>
-                        <h2 style={{ marginTop: 0, marginBottom: '20px', fontSize: '18px', fontWeight: 600, color: '#111827' }}>Edit Proposal Details</h2>
+                        <h2 style={{ marginTop: 0, marginBottom: '20px', fontSize: '18px', fontWeight: 600, color: '#111827' }}>
+                            Edit Proposal Details {loadingEdit && <span style={{ fontSize: '12px', fontWeight: 500, color: '#64748b' }}>(Refreshing...)</span>}
+                        </h2>
 
                         <div style={{ marginBottom: '16px' }}>
                             <label style={{ display: 'block', marginBottom: '6px', fontSize: '13px', fontWeight: 500, color: '#374151' }}>Title</label>
@@ -808,7 +845,7 @@ function Proposals() {
                                     setProposals(prev => prev.map(p => p._id === res.data._id ? res.data : p));
                                     setIsEditModalOpen(false);
                                 } catch (e) {
-                                    alert('Error updating proposal');
+                                    alert(getProfessionalErrorMessage(e, 'Unable to update the proposal right now. Please try again.'));
                                 }
                             }} style={{ padding: '8px 16px', borderRadius: '6px', border: 'none', background: '#2563eb', color: '#fff', cursor: 'pointer', fontWeight: 500 }}>Save Changes</button>
                         </div>

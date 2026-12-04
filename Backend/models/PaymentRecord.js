@@ -91,6 +91,8 @@ const paymentRecordSchema = new mongoose.Schema({
   timestamps: true
 });
 
+paymentRecordSchema.index({ createdAt: -1 });
+paymentRecordSchema.index({ createdBy: 1, createdAt: -1 });
 paymentRecordSchema.index({ projectId: 1, createdAt: -1 });
 paymentRecordSchema.index({ dealId: 1, createdAt: -1 });
 paymentRecordSchema.index({ contactId: 1, createdAt: -1 });

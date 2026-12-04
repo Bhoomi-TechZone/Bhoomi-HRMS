@@ -860,9 +860,99 @@ router.get('/employees/active', auth, async (req, res) => {
   }
 });
 
+// Get 6-month aggregated attendance counts for sparkline cards (fast DB aggregation)
+router.get('/sparkline-stats', auth, async (req, res) => {
+  try {
+    const fullAccessRoles = ['Admin', 'HR', 'HR Manager', 'Director'];
+    const hasFullAccessRole = fullAccessRoles.includes(req.user.role?.name);
+    const hasAttendanceReadPermission = req.user.role?.permissions?.find(
+      p => p.module === 'attendance' && p.actions.includes('read')
+    );
+    const hasFullAccess = hasFullAccessRole && hasAttendanceReadPermission;
+
+    const now = new Date();
+    const startRange = new Date(now.getFullYear(), now.getMonth() - 5, 1);
+    startRange.setHours(0, 0, 0, 0);
+    // Subtract 6h buffer to cover IST midnight stored as 18:30 UTC of previous day
+    startRange.setHours(startRange.getHours() - 6);
+    const endRange = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+
+    const matchStage = {
+      date: { $gte: startRange, $lte: endRange }
+    };
+
+    if (!hasFullAccess) {
+      matchStage.employee = req.user._id;
+    } else {
+      const Role = require('../models/Role');
+      const User = require('../models/User');
+      const adminRole = await Role.findOne({ name: 'Admin' }).select('_id').lean();
+      if (adminRole) {
+        const adminUsers = await User.find({ role: adminRole._id }).select('_id').lean();
+        if (adminUsers.length > 0) {
+          matchStage.employee = { $nin: adminUsers.map(u => u._id) };
+        }
+      }
+    }
+
+    const agg = await Attendance.aggregate([
+      { $match: matchStage },
+      {
+        $group: {
+          _id: {
+            year: { $year: { date: '$date', timezone: 'Asia/Kolkata' } },
+            month: { $month: { date: '$date', timezone: 'Asia/Kolkata' } }
+          },
+          present: {
+            $sum: {
+              $cond: [{ $ifNull: ['$loginTime', false] }, 1, 0]
+            }
+          },
+          absent: {
+            $sum: {
+              $cond: [{ $ifNull: ['$loginTime', false] }, 0, 1]
+            }
+          },
+          total: { $sum: 1 }
+        }
+      }
+    ]);
+
+    const lookup = new Map();
+    agg.forEach(item => {
+      lookup.set(`${item._id.year}-${item._id.month}`, item);
+    });
+
+    const months = [];
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const y = d.getFullYear();
+      const m = d.getMonth() + 1;
+      const hit = lookup.get(`${y}-${m}`);
+      months.push({
+        year: y,
+        month: m - 1,
+        present: hit ? hit.present : 0,
+        absent: hit ? hit.absent : 0,
+        total: hit ? hit.total : 0
+      });
+    }
+
+    res.json({ months });
+  } catch (error) {
+    console.error('Error fetching sparkline stats:', error);
+    return sendErrorResponse(res, error, 'Unable to load attendance summary trends');
+  }
+});
+
 // Get attendance records (employees see their own, admin/HR sees all)
+// Supports server-side pagination via ?page=1&limit=10 and optional ?search=...&month=...&year=...
 router.get('/', auth, async (req, res) => {
   try {
+    const User = require('../models/User');
+    const Role = require('../models/Role');
+    const ShiftConfig = require('../models/ShiftConfig');
+
     // Define roles that can see all employee attendance
     const fullAccessRoles = ['Admin', 'HR', 'HR Manager', 'Director'];
     const hasFullAccessRole = fullAccessRoles.includes(req.user.role.name);
@@ -875,41 +965,96 @@ router.get('/', auth, async (req, res) => {
     // Full access only for specific roles OR users with attendance read permission who are in management
     const hasFullAccess = hasFullAccessRole && hasAttendanceReadPermission;
 
-    let query = {};
+    const query = {};
+    const adminRole = await Role.findOne({ name: 'Admin' }).select('_id').lean();
+    const adminUsers = adminRole ? await User.find({ role: adminRole._id }).select('_id').lean() : [];
+    const adminIds = adminUsers.map(u => u._id);
 
-    // If employeeId is provided in query params and user has full access, filter by that employee
     if (req.query.employeeId && hasFullAccess) {
+      if (adminIds.some(id => String(id) === String(req.query.employeeId))) {
+        const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+        return res.json(hasPagination ? { records: [], total: 0, page: 1, limit: 10, totalPages: 1 } : []);
+      }
       query.employee = req.query.employeeId;
     } else if (!hasFullAccess) {
       // Regular users (including Team Leader) can only see their own attendance
       query.employee = req.user._id;
+    } else if (req.query.search && String(req.query.search).trim()) {
+      const searchStr = escapeRegex(String(req.query.search).trim());
+      const searchRegex = new RegExp(searchStr, 'i');
+      const userFilter = {
+        $or: [
+          { firstName: searchRegex },
+          { lastName: searchRegex },
+          { employeeId: searchRegex },
+          { designation: searchRegex },
+          {
+            $expr: {
+              $regexMatch: {
+                input: { $concat: [{ $ifNull: ['$firstName', ''] }, ' ', { $ifNull: ['$lastName', ''] }] },
+                regex: searchStr,
+                options: 'i'
+              }
+            }
+          }
+        ]
+      };
+      if (adminRole) {
+        userFilter.role = { $ne: adminRole._id };
+      }
+      const matchedUsers = await User.find(userFilter).select('_id').lean();
+      if (matchedUsers.length === 0) {
+        const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+        return res.json(hasPagination ? { records: [], total: 0, page: 1, limit: parseInt(req.query.limit, 10) || 10, totalPages: 1 } : []);
+      }
+      query.employee = { $in: matchedUsers.map(u => u._id) };
+    } else if (adminIds.length > 0) {
+      query.employee = { $nin: adminIds };
     }
 
-    const { startDate, endDate } = req.query;
+    let { startDate, endDate, month, year } = req.query;
+    if ((!startDate || !endDate) && month && year) {
+      const m = parseInt(month, 10);
+      const y = parseInt(year, 10);
+      if (m >= 1 && m <= 12 && y >= 2000) {
+        startDate = `${y}-${String(m).padStart(2, '0')}-01`;
+        const lastDay = new Date(y, m, 0).getDate();
+        endDate = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+      }
+    }
+
     if (startDate && endDate) {
       query.date = { $in: getCandidateDates(startDate, endDate) };
     }
 
-    const attendance = await Attendance.find(query)
+    const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 10));
+    const skip = (pageNum - 1) * limitNum;
+
+    let attendanceQuery = Attendance.find(query)
+      .select('-editHistory')
       .populate({
         path: 'employee',
-        select: 'firstName lastName employeeId shiftStartTime shiftEndTime',
+        select: 'firstName lastName employeeId designation shiftStartTime shiftEndTime role',
         populate: {
           path: 'role',
           select: 'name'
         }
       })
       .populate('updatedBy', 'firstName lastName')
-      .sort({ date: -1, loginTime: -1 });
+      .sort({ date: -1, loginTime: -1 })
+      .lean();
 
-    // Filter out Admin users from the results
-    const filteredAttendance = attendance.filter(record => {
-      return record.employee && record.employee.role && record.employee.role.name !== 'Admin';
-    });
+    if (hasPagination) {
+      attendanceQuery = attendanceQuery.skip(skip).limit(limitNum);
+    }
 
-    // Fetch shift configs to infer historical shifts correctly
-    const ShiftConfig = require('../models/ShiftConfig');
-    const allShiftConfigs = await ShiftConfig.find({});
+    const [attendance, total, allShiftConfigs] = await Promise.all([
+      attendanceQuery,
+      hasPagination ? Attendance.countDocuments(query) : Promise.resolve(0),
+      ShiftConfig.find({}).lean()
+    ]);
 
     const getInferredShift = (att) => {
       if (att.shiftStartTime && att.shiftEndTime) {
@@ -947,25 +1092,36 @@ router.get('/', auth, async (req, res) => {
       return minDiff <= 240 ? bestShift : null;
     };
 
-    const enhancedAttendance = filteredAttendance.map(record => {
-      const recordObj = record.toObject ? record.toObject() : record;
-      if (!recordObj.shiftStartTime || !recordObj.shiftEndTime) {
-        const inferred = getInferredShift(recordObj);
-        if (inferred) {
-          recordObj.shiftStartTime = inferred.startTime;
-          recordObj.shiftEndTime = inferred.endTime;
-        } else if (recordObj.employee) {
-          recordObj.shiftStartTime = recordObj.employee.shiftStartTime;
-          recordObj.shiftEndTime = recordObj.employee.shiftEndTime;
+    const enhancedAttendance = attendance
+      .filter(record => record.employee && (!record.employee.role || record.employee.role.name !== 'Admin'))
+      .map(recordObj => {
+        if (!recordObj.shiftStartTime || !recordObj.shiftEndTime) {
+          const inferred = getInferredShift(recordObj);
+          if (inferred) {
+            recordObj.shiftStartTime = inferred.startTime;
+            recordObj.shiftEndTime = inferred.endTime;
+          } else if (recordObj.employee) {
+            recordObj.shiftStartTime = recordObj.employee.shiftStartTime;
+            recordObj.shiftEndTime = recordObj.employee.shiftEndTime;
+          }
         }
-      }
-      return recordObj;
-    });
+        return recordObj;
+      });
+
+    if (hasPagination) {
+      return res.json({
+        records: enhancedAttendance,
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.max(1, Math.ceil(total / limitNum))
+      });
+    }
 
     res.json(enhancedAttendance);
   } catch (error) {
     console.error('Error fetching attendance:', error);
-    res.status(500).json({ message: 'Error fetching attendance' });
+    return sendErrorResponse(res, error, 'Unable to load attendance records');
   }
 });
 
@@ -2031,19 +2187,22 @@ router.get('/today-stats', auth, async (req, res) => {
       todayEnd.setHours(23, 59, 59, 999);
 
       // Get Admin role ID
-      const adminRole = await Role.findOne({ name: 'Admin' });
+      const adminRole = await Role.findOne({ name: 'Admin' }).select('_id').lean();
 
-      // Get all active employees excluding Admin role
-      const activeEmployees = await User.countDocuments({
-        isActive: true,
-        role: { $ne: adminRole?._id }
-      });
-
-      // Get attendance records for today
-      const todayAttendance = await Attendance.find({
-        date: { $gte: today, $lte: todayEnd },
-        loginTime: { $exists: true, $ne: null }
-      }).populate('employee');
+      // Get all active employees excluding Admin role + today's attendance in parallel
+      const [activeEmployees, todayAttendance] = await Promise.all([
+        User.countDocuments({
+          isActive: true,
+          role: { $ne: adminRole?._id }
+        }),
+        Attendance.find({
+          date: { $gte: today, $lte: todayEnd },
+          loginTime: { $exists: true, $ne: null }
+        })
+          .select('employee')
+          .populate('employee', 'role')
+          .lean()
+      ]);
 
       // Filter out Admin users from present count
       const presentCount = todayAttendance.filter(record => {
@@ -3244,15 +3403,11 @@ router.delete('/:id', auth, async (req, res) => {
   }
 });
 
-// Get detailed employee attendance for a specific month
+// Get detailed employee attendance (for a specific month, or overall when month is not selected)
 router.get('/employee-details/:employeeId', auth, async (req, res) => {
   try {
     const { employeeId } = req.params;
     const { month, year } = req.query;
-
-    if (!month || !year) {
-      return res.status(400).json({ message: 'Month and year are required' });
-    }
 
     // Check if user has permission to view attendance
     const hasReadPermission = req.user.role.permissions.find(
@@ -3265,81 +3420,26 @@ router.get('/employee-details/:employeeId', auth, async (req, res) => {
       return res.status(403).json({ message: 'Access denied. You can only view your own attendance details.' });
     }
 
-    // Get employee details
+    // Get employee details & shift configs in parallel
     const User = require('../models/User');
-    const employee = await User.findById(employeeId).select('firstName lastName employeeId department designation shiftType shiftHistory joiningDate');
+    const ShiftConfig = require('../models/ShiftConfig');
+    const Leave = require('../models/Leave');
+    const Holiday = require('../models/Holiday');
+
+    const [employee, allShiftConfigs] = await Promise.all([
+      User.findById(employeeId).select('firstName lastName employeeId department designation shiftType shiftHistory joiningDate').lean(),
+      ShiftConfig.find({}).lean()
+    ]);
+
     if (!employee) {
       return res.status(404).json({ message: 'Employee not found' });
     }
 
-    // Get shift config for this employee
-    const ShiftConfig = require('../models/ShiftConfig');
-    const shiftConfig = await ShiftConfig.findOne({ type: employee.shiftType || 'morning' });
+    const shiftConfig = allShiftConfigs.find(s => s.type === (employee.shiftType || 'morning')) || allShiftConfigs[0] || null;
     const weekoffDays = shiftConfig?.weekoff || 1;
     const shiftName = shiftConfig?.name || 'Morning Shift';
     const shiftStartTime = shiftConfig?.startTime || '09:00 AM';
     const shiftEndTime = shiftConfig?.endTime || '06:00 PM';
-    const allShiftConfigs = await ShiftConfig.find({});
-
-    // Get attendance records for the month
-    const startDate = new Date(year, month - 1, 1);
-    startDate.setHours(0, 0, 0, 0);
-    const endDate = new Date(year, month, 0);
-    endDate.setHours(23, 59, 59, 999);
-    const totalDaysInMonth = endDate.getDate();
-
-    const attendances = await Attendance.find({
-      employee: employeeId,
-      date: { $gte: startDate, $lte: endDate }
-    })
-      .populate('updatedBy', 'firstName lastName')
-      .sort({ date: 1 });
-
-    // Get approved leaves for this employee in the month
-    const Leave = require('../models/Leave');
-    const approvedLeaves = await Leave.find({
-      employee: employeeId,
-      status: 'approved',
-      $or: [
-        { startDate: { $gte: startDate, $lte: endDate } },
-        { endDate: { $gte: startDate, $lte: endDate } },
-        { startDate: { $lte: startDate }, endDate: { $gte: endDate } }
-      ]
-    });
-
-    // Get holidays for the month
-    const Holiday = require('../models/Holiday');
-    const holidays = await Holiday.find({
-      date: { $gte: startDate, $lte: endDate }
-    });
-
-    // Create leave map for quick lookup
-    const leaveMap = new Map();
-    approvedLeaves.forEach(leave => {
-      const start = new Date(Math.max(leave.startDate, startDate));
-      const end = new Date(Math.min(leave.endDate, endDate));
-
-      for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-        const day = d.getDate();
-        leaveMap.set(day, {
-          type: leave.leaveType || leave.reason,
-          reason: leave.reason || leave.description || '',
-          category: leave.leaveCategory || 'Casual Leave',
-          durationType: leave.durationType || 'Full Day',
-          description: leave.description || ''
-        });
-      }
-    });
-
-    // Create holiday map for quick lookup
-    const holidayMap = new Map();
-    holidays.forEach(holiday => {
-      const day = new Date(holiday.date).getDate();
-      holidayMap.set(day, {
-        name: holiday.name,
-        description: holiday.description
-      });
-    });
 
     const getInferredShift = (att) => {
       if (att.shiftStartTime && att.shiftEndTime) {
@@ -3377,6 +3477,147 @@ router.get('/employee-details/:employeeId', auth, async (req, res) => {
       return minDiff <= 240 ? bestShift : null;
     };
 
+    const hasMonthSelected = Boolean(month && String(month).trim() !== '' && String(month).toLowerCase() !== 'all');
+
+    // Overall records mode: when no specific month was selected while viewing details
+    if (!hasMonthSelected) {
+      const overallQuery = { employee: employeeId };
+      const attendances = await Attendance.find(overallQuery)
+        .select('-editHistory -breaks')
+        .populate('updatedBy', 'firstName lastName')
+        .sort({ date: -1 })
+        .lean();
+
+      let presentCount = 0;
+      let halfDayCount = 0;
+      let absentCount = 0;
+
+      const dailyBreakdown = attendances.map(att => {
+        const d = new Date(att.date);
+        const statusLabel = att.status === 'present' ? 'Present'
+          : att.status === 'half-day' ? 'Half-day'
+            : (att.status === 'week off' || att.status === 'week-off') ? 'Week Off'
+            : 'Absent';
+
+        if (att.status === 'present') presentCount++;
+        else if (att.status === 'half-day') halfDayCount++;
+        else if (att.status === 'week off' || att.status === 'week-off') { /* week off */ }
+        else absentCount++;
+
+        return {
+          day: d.getDate(),
+          date: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`,
+          status: statusLabel,
+          loginTime: att.loginTime,
+          logoutTime: att.logoutTime,
+          logoutMethod: att.logoutMethod,
+          workingHours: att.workingHours || 0,
+          updatedBy: att.updatedBy,
+          editReason: att.editReason,
+          oldStatus: att.oldStatus,
+          updatedAt: att.updatedAt,
+          leaveType: null,
+          leaveReason: null,
+          holidayName: null,
+          holidayDescription: null,
+          isHistoricalShift: false,
+          isWeekOff: att.status === 'week off' || att.status === 'week-off'
+        };
+      });
+
+      return res.json({
+        employee: {
+          _id: employee._id,
+          name: `${employee.firstName} ${employee.lastName}`,
+          employeeId: employee.employeeId,
+          department: employee.department,
+          designation: employee.designation
+        },
+        shiftInfo: {
+          name: shiftName,
+          startTime: shiftStartTime,
+          endTime: shiftEndTime,
+          weekoff: weekoffDays,
+          type: employee.shiftType || 'morning'
+        },
+        month: null,
+        year: year ? parseInt(year, 10) : null,
+        isOverall: true,
+        summary: {
+          totalDays: dailyBreakdown.length,
+          presentDays: presentCount,
+          halfDays: halfDayCount,
+          absentDays: absentCount,
+          leaveDays: 0
+        },
+        dailyBreakdown
+      });
+    }
+
+    const parsedMonth = parseInt(month, 10);
+    const parsedYear = year ? parseInt(year, 10) : new Date().getFullYear();
+    if (isNaN(parsedMonth) || parsedMonth < 1 || parsedMonth > 12 || isNaN(parsedYear)) {
+      return res.status(400).json({ message: 'Please select a valid month and year.' });
+    }
+
+    // Selected-month mode: fetch ONLY records for the selected month in parallel
+    const startDate = new Date(parsedYear, parsedMonth - 1, 1);
+    startDate.setHours(0, 0, 0, 0);
+    const endDate = new Date(parsedYear, parsedMonth, 0);
+    endDate.setHours(23, 59, 59, 999);
+    const totalDaysInMonth = endDate.getDate();
+
+    const [attendances, approvedLeaves, holidays] = await Promise.all([
+      Attendance.find({
+        employee: employeeId,
+        date: { $gte: startDate, $lte: endDate }
+      })
+        .select('-editHistory -breaks')
+        .populate('updatedBy', 'firstName lastName')
+        .sort({ date: 1 })
+        .lean(),
+      Leave.find({
+        employee: employeeId,
+        status: 'approved',
+        $or: [
+          { startDate: { $gte: startDate, $lte: endDate } },
+          { endDate: { $gte: startDate, $lte: endDate } },
+          { startDate: { $lte: startDate }, endDate: { $gte: endDate } }
+        ]
+      }).lean(),
+      Holiday.find({
+        date: { $gte: startDate, $lte: endDate }
+      }).lean()
+    ]);
+
+    // Create leave map for quick lookup
+    const leaveMap = new Map();
+    approvedLeaves.forEach(leave => {
+      const start = new Date(Math.max(leave.startDate, startDate));
+      const end = new Date(Math.min(leave.endDate, endDate));
+
+      for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
+        const day = d.getDate();
+        leaveMap.set(day, {
+          type: leave.leaveType || leave.reason,
+          reason: leave.reason || leave.description || '',
+          category: leave.leaveCategory || 'Casual Leave',
+          durationType: leave.durationType || 'Full Day',
+          description: leave.description || ''
+        });
+      }
+    });
+
+    // Create holiday map for quick lookup
+    const holidayMap = new Map();
+    holidays.forEach(holiday => {
+      const day = new Date(holiday.date).getDate();
+      holidayMap.set(day, {
+        name: holiday.name,
+        description: holiday.description
+      });
+    });
+
     // Create daily breakdown
     const dailyBreakdown = [];
     let presentCount = 0;
@@ -3397,7 +3638,7 @@ router.get('/employee-details/:employeeId', auth, async (req, res) => {
     }
 
     for (let day = 1; day <= totalDaysInMonth; day++) {
-      const currentDate = new Date(year, month - 1, day);
+      const currentDate = new Date(parsedYear, parsedMonth - 1, day);
       currentDate.setHours(0, 0, 0, 0);
 
       // Check if this date is before employee joining date
@@ -3622,8 +3863,8 @@ router.get('/employee-details/:employeeId', auth, async (req, res) => {
         weekoff: weekoffDays,
         type: employee.shiftType || 'morning'
       },
-      month: parseInt(month),
-      year: parseInt(year),
+      month: parsedMonth,
+      year: parsedYear,
       summary: {
         totalDays: totalDaysInMonth,
         presentDays: presentCount,
@@ -3636,7 +3877,7 @@ router.get('/employee-details/:employeeId', auth, async (req, res) => {
 
   } catch (error) {
     console.error('Error fetching employee attendance details:', error);
-    res.status(500).json({ message: 'Error fetching attendance details' });
+    return sendErrorResponse(res, error, 'Unable to load employee attendance details');
   }
 });
 

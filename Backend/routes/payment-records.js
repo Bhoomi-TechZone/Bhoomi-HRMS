@@ -43,7 +43,7 @@ async function syncProjectPaymentStatusAndPaidAmount(projectId, fallbackProjectN
       });
     }
 
-    const allRecords = await PaymentRecord.find({ $or: matchConditions });
+    const allRecords = await PaymentRecord.find({ $or: matchConditions }).select('paidAmount paymentStatus').lean();
     const totalPaid = allRecords
       .filter(r => (r.paymentStatus || 'Paid').toLowerCase() === 'paid')
       .reduce((sum, r) => sum + (parseFloat(String(r.paidAmount).replace(/[^0-9.-]/g, '')) || 0), 0);
@@ -77,10 +77,51 @@ async function syncProjectPaymentStatusAndPaidAmount(projectId, fallbackProjectN
 }
 
 
+function getAccountsRoleContext(user) {
+  const roleName = ((user?.role && user.role.name) || user?.roleName || (typeof user?.role === 'string' ? user.role : '')).toLowerCase().trim();
+  const isAdmin = roleName === 'admin' || roleName === 'super admin' || roleName === 'superadmin' || roleName === 'director' || Boolean(user?.isAdmin);
+  const viewScope = isAdmin ? 'public' : getModuleViewScope(user, 'accounts');
+  return { isAdmin, viewScope };
+}
+
+function formatUserDisplayName(userObj) {
+  if (!userObj || typeof userObj !== 'object') return '';
+  return `${userObj.firstName || ''} ${userObj.lastName || ''}`.trim() || userObj.email || '';
+}
+
+function buildPaymentLookupMaps(paymentRecords) {
+  const byProjObjId = new Map();
+  const byProjCode = new Map();
+  const byNameClient = new Map();
+
+  for (const r of paymentRecords) {
+    if (r.projectId) {
+      const key = String(r.projectId);
+      if (!byProjObjId.has(key)) byProjObjId.set(key, []);
+      byProjObjId.get(key).push(r);
+      if (!byProjCode.has(key)) byProjCode.set(key, []);
+      byProjCode.get(key).push(r);
+    }
+    const rPName = (r.projectName || '').trim().toLowerCase();
+    if (rPName) {
+      const rCName = (r.clientName || '').trim().toLowerCase();
+      const nameKey = `${rPName}::${rCName}`;
+      if (!byNameClient.has(nameKey)) byNameClient.set(nameKey, []);
+      byNameClient.get(nameKey).push(r);
+      // Fallback wildcard client key when projectName matches
+      const wildcardKey = `${rPName}::*`;
+      if (!byNameClient.has(wildcardKey)) byNameClient.set(wildcardKey, []);
+      byNameClient.get(wildcardKey).push(r);
+    }
+  }
+
+  return { byProjObjId, byProjCode, byNameClient };
+}
+
 // Get payment records (respecting accounts viewScope: public vs private vs team)
 router.get('/', auth, async (req, res) => {
   try {
-    const { dealId, contactId, projectId } = req.query;
+    const { dealId, contactId, projectId, summary } = req.query;
     let query = {};
     if (dealId) query.dealId = dealId;
     if (contactId) query.contactId = contactId;
@@ -88,14 +129,12 @@ router.get('/', auth, async (req, res) => {
       query.$or = [{ projectId: projectId }, { dealId: projectId }];
     }
 
-    const roleName = ((req.user?.role && req.user.role.name) || req.user?.roleName || (typeof req.user?.role === 'string' ? req.user.role : '')).toLowerCase().trim();
-    const isAdmin = roleName === 'admin' || roleName === 'super admin' || roleName === 'superadmin' || roleName === 'director';
-    const viewScope = getModuleViewScope(req.user, 'accounts');
+    const { isAdmin, viewScope } = getAccountsRoleContext(req.user);
 
     if (!isAdmin) {
       if (viewScope === 'private') {
         const userFullName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim();
-        const userRegex = userFullName ? new RegExp(userFullName, 'i') : null;
+        const userRegex = userFullName ? new RegExp(userFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null;
         const privateConditions = [
           { createdBy: req.user._id },
           ...(userRegex ? [{ addedBy: userRegex }] : [])
@@ -127,14 +166,307 @@ router.get('/', auth, async (req, res) => {
       // If viewScope === 'public', query fetches all payment records
     }
 
-    const records = await PaymentRecord.find(query)
+    let recordsQuery = PaymentRecord.find(query);
+    if (summary === 'true') {
+      recordsQuery = recordsQuery.select('projectId projectName clientName paidAmount paymentStatus addedBy createdBy createdAt paymentDate');
+    }
+
+    const records = await recordsQuery
       .populate('createdBy', 'firstName lastName email')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .allowDiskUse(true)
+      .lean();
 
     res.json(records);
   } catch (error) {
     console.error('Get payment records error:', error);
     res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+// Get paginated Accounts Payments overview (KPI stats + previous month stats + paginated items)
+router.get('/accounts-overview', auth, async (req, res) => {
+  try {
+    const { isAdmin, viewScope } = getAccountsRoleContext(req.user);
+    const currentUserId = req.user._id || req.user.id;
+
+    let projectQuery = {};
+    let recordQuery = {};
+
+    if (!isAdmin) {
+      const validObjId = mongoose.Types.ObjectId.isValid(currentUserId)
+        ? new mongoose.Types.ObjectId(currentUserId)
+        : currentUserId;
+      const userMatchIds = [currentUserId, validObjId];
+
+      if (viewScope === 'private') {
+        projectQuery = { assignedEmployees: { $in: userMatchIds } };
+        const userFullName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim();
+        const userRegex = userFullName ? new RegExp(userFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null;
+        recordQuery = {
+          $or: [
+            { createdBy: req.user._id },
+            ...(userRegex ? [{ addedBy: userRegex }] : [])
+          ]
+        };
+      } else if (viewScope === 'team') {
+        const teamIds = await getTeamUserIds(currentUserId);
+        const teamObjIds = teamIds
+          .filter(id => mongoose.Types.ObjectId.isValid(id))
+          .map(id => new mongoose.Types.ObjectId(id));
+        const allTeamIds = [...new Set([...teamIds, ...teamObjIds, ...userMatchIds])];
+        projectQuery = { assignedEmployees: { $in: allTeamIds } };
+        recordQuery = { createdBy: { $in: teamIds } };
+      }
+    }
+
+    const [projects, paymentRecords] = await Promise.all([
+      Project.find(projectQuery)
+        .select('projectId name clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan client projectValue budget totalAmount paidAmount paymentStatus withGst gstRate gstType hsnSac description status paymentHistory createdBy addedBy createdAt')
+        .populate('createdBy', 'firstName lastName email')
+        .populate('paymentHistory.recordedBy', 'firstName lastName email')
+        .sort({ createdAt: -1 })
+        .allowDiskUse(true)
+        .lean(),
+      PaymentRecord.find(recordQuery)
+        .select('projectId projectName clientName paidAmount paymentStatus addedBy createdBy createdAt paymentDate')
+        .populate('createdBy', 'firstName lastName email')
+        .sort({ createdAt: -1 })
+        .allowDiskUse(true)
+        .lean()
+    ]);
+
+    const { byProjObjId, byProjCode, byNameClient } = buildPaymentLookupMaps(paymentRecords);
+
+    const paymentsWithData = projects.map((project, index) => {
+      const baseAmount = project.projectValue || project.budget || project.totalAmount || 0;
+      const withGst = project.withGst === true || project.withGst === 'true';
+      const gstRate = parseFloat(project.gstRate !== undefined ? project.gstRate : 18) || 18;
+      const gstAmount = withGst ? (baseAmount * gstRate) / 100 : 0;
+      const totalAmount = withGst ? Math.round(baseAmount + gstAmount) : baseAmount;
+
+      const linkedSeen = new Set();
+      const linkedRecords = [];
+      const appendUnique = (arr) => {
+        if (!arr) return;
+        for (const r of arr) {
+          const rid = String(r._id);
+          if (!linkedSeen.has(rid)) {
+            linkedSeen.add(rid);
+            linkedRecords.push(r);
+          }
+        }
+      };
+
+      if (project._id) appendUnique(byProjObjId.get(String(project._id)));
+      if (project.projectId) appendUnique(byProjCode.get(String(project.projectId)));
+
+      const pName = (project.projectName || project.name || '').trim().toLowerCase();
+      if (pName) {
+        const cName = (project.clientName || '').trim().toLowerCase();
+        if (cName) {
+          appendUnique(byNameClient.get(`${pName}::${cName}`));
+          appendUnique(byNameClient.get(`${pName}::`));
+        } else {
+          appendUnique(byNameClient.get(`${pName}::*`));
+        }
+      }
+
+      const recordsPaid = linkedRecords
+        .filter(r => (r.paymentStatus || 'Paid').toLowerCase() === 'paid')
+        .reduce((sum, r) => sum + (parseFloat(String(r.paidAmount).replace(/[^0-9.-]/g, '')) || 0), 0);
+
+      let paidAmount = recordsPaid > 0 ? recordsPaid : (project.paidAmount || 0);
+      if (project.paymentStatus === 'Paid' && recordsPaid === 0 && paidAmount >= baseAmount) {
+        paidAmount = totalAmount;
+      }
+
+      let derivedPaymentStatus = project.paymentStatus;
+      if (project.paymentStatus === 'Paid' && paidAmount >= baseAmount) {
+        derivedPaymentStatus = 'Paid';
+      } else if (totalAmount <= 0) {
+        derivedPaymentStatus = paidAmount > 0 ? 'Paid' : 'Unpaid';
+      } else if (paidAmount >= totalAmount) {
+        derivedPaymentStatus = 'Paid';
+      } else if (paidAmount > 0) {
+        derivedPaymentStatus = 'Partially Paid';
+      } else {
+        derivedPaymentStatus = 'Unpaid';
+      }
+
+      let latestRecord = null;
+      if (linkedRecords.length === 1) {
+        latestRecord = linkedRecords[0];
+      } else if (linkedRecords.length > 1) {
+        latestRecord = linkedRecords.reduce((best, cur) => {
+          const bestTs = new Date(best.createdAt || best.paymentDate || 0).getTime();
+          const curTs = new Date(cur.createdAt || cur.paymentDate || 0).getTime();
+          return curTs > bestTs ? cur : best;
+        });
+      }
+
+      let addedByStr = '';
+      let addedByUserObj = null;
+
+      if (latestRecord) {
+        if (latestRecord.createdBy && typeof latestRecord.createdBy === 'object') {
+          addedByUserObj = latestRecord.createdBy;
+          addedByStr = formatUserDisplayName(latestRecord.createdBy);
+        } else if (latestRecord.addedBy) {
+          addedByStr = latestRecord.addedBy;
+        }
+      }
+
+      if (!addedByStr && Array.isArray(project.paymentHistory) && project.paymentHistory.length > 0) {
+        const latestHistory = project.paymentHistory[project.paymentHistory.length - 1];
+        if (latestHistory?.recordedBy && typeof latestHistory.recordedBy === 'object') {
+          addedByUserObj = latestHistory.recordedBy;
+          addedByStr = formatUserDisplayName(latestHistory.recordedBy);
+        }
+      }
+
+      if (!addedByStr && project.createdBy) {
+        if (typeof project.createdBy === 'object') {
+          addedByUserObj = project.createdBy;
+          addedByStr = formatUserDisplayName(project.createdBy);
+        } else {
+          addedByStr = String(project.createdBy);
+        }
+      }
+
+      if (!addedByStr) {
+        addedByStr = project.addedBy || 'Admin System';
+      }
+
+      return {
+        id: project.projectId || `PRJ${String(index + 1).padStart(4, '0')}`,
+        _id: project._id,
+        clientName: project.clientName || project.client?.name || '-',
+        email: project.clientEmail || project.client?.email || '-',
+        phone: project.clientPhone || project.client?.phone || '-',
+        clientAddress: project.clientAddress || project.client?.companyAddress?.address || project.client?.personalAddress?.city || '',
+        clientCity: project.clientCity || project.client?.companyAddress?.city || project.client?.personalAddress?.city || '',
+        clientPostalCode: project.clientPostalCode || project.client?.companyAddress?.postalCode || project.client?.personalAddress?.postalCode || '',
+        clientState: project.clientState || project.client?.companyAddress?.state || project.client?.personalAddress?.state || '',
+        clientGstin: project.clientGstin || project.client?.gstNo || '',
+        clientPan: project.clientPan || project.client?.registrationNo || '',
+        projectName: project.projectName || project.name || 'Untitled Project',
+        projectStatus: project.status === 'active' ? 'Active' :
+          project.status === 'completed' ? 'Completed' :
+            project.status === 'on-hold' ? 'On Hold' :
+              project.status || 'Active',
+        paymentStatus: derivedPaymentStatus,
+        baseAmount,
+        rate: baseAmount,
+        totalAmount,
+        withGst,
+        gstRate,
+        paidAmount,
+        addedBy: addedByStr,
+        addedByUser: addedByUserObj,
+        createdBy: project.createdBy,
+        description: project.description || '',
+        itemDetails: project.description || '',
+        hsnSac: project.hsnSac || '9975',
+        gstType: project.gstType || (withGst ? 'cgst_sgst' : 'none'),
+        createdAt: project.createdAt || new Date().toISOString()
+      };
+    });
+
+    let finalPayments = paymentsWithData;
+    if (!isAdmin && viewScope === 'private') {
+      const userId = String(currentUserId || '');
+      const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim().toLowerCase();
+      const userEmail = (req.user?.email || '').toLowerCase();
+
+      finalPayments = paymentsWithData.filter(p => {
+        const pCreatedBy = (p.createdBy?._id ? p.createdBy._id : (p.createdBy || '')).toString();
+        if (userId && pCreatedBy && userId === pCreatedBy) return true;
+        const addedByStr = (p.addedBy || '').toLowerCase();
+        if (userName && addedByStr.includes(userName)) return true;
+        if (userEmail && addedByStr.includes(userEmail)) return true;
+        return false;
+      });
+    }
+
+    const stats = finalPayments.reduce(
+      (acc, p) => {
+        acc.total += 1;
+        acc.totalRevenue += p.totalAmount;
+        acc.totalPaid += p.paidAmount;
+        acc.pending += p.totalAmount - p.paidAmount;
+        return acc;
+      },
+      { total: 0, totalRevenue: 0, totalPaid: 0, pending: 0 }
+    );
+
+    const lastMonthStart = new Date();
+    lastMonthStart.setMonth(lastMonthStart.getMonth() - 1);
+    lastMonthStart.setDate(1);
+    lastMonthStart.setHours(0, 0, 0, 0);
+
+    const lastMonthEnd = new Date();
+    lastMonthEnd.setDate(0);
+    lastMonthEnd.setHours(23, 59, 59, 999);
+
+    const prevMonthStats = paymentsWithData.reduce(
+      (acc, p) => {
+        const createdDate = new Date(p.createdAt);
+        if (createdDate >= lastMonthStart && createdDate <= lastMonthEnd) {
+          acc.total += 1;
+          acc.totalRevenue += p.totalAmount;
+          acc.totalPaid += p.paidAmount;
+          acc.pending += p.totalAmount - p.paidAmount;
+        }
+        return acc;
+      },
+      { total: 0, totalRevenue: 0, totalPaid: 0, pending: 0 }
+    );
+
+    const search = String(req.query.search || '').trim().toLowerCase();
+    const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
+
+    const filteredData = finalPayments.filter(payment => {
+      const matchesSearch = !search ||
+        String(payment.clientName || '').toLowerCase().includes(search) ||
+        String(payment.email || '').toLowerCase().includes(search) ||
+        String(payment.phone || '').toLowerCase().includes(search) ||
+        String(payment.projectName || '').toLowerCase().includes(search) ||
+        String(payment.id || '').toLowerCase().includes(search) ||
+        String(payment.paymentStatus || '').toLowerCase().includes(search) ||
+        String(payment.projectStatus || '').toLowerCase().includes(search) ||
+        String(payment.addedBy || '').toLowerCase().includes(search);
+
+      const payStatus = String(payment.paymentStatus || '').toLowerCase();
+      const matchesStatus = !statusFilter || statusFilter === 'all' ||
+        payStatus === statusFilter ||
+        (statusFilter === 'partial' && payStatus === 'partially paid');
+
+      return matchesSearch && matchesStatus;
+    });
+
+    const isExportAll = String(req.query.limit || '').toLowerCase() === 'all';
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = isExportAll ? filteredData.length : Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+    const total = filteredData.length;
+    const totalPages = isExportAll ? 1 : Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const items = isExportAll
+      ? filteredData
+      : filteredData.slice((safePage - 1) * limit, safePage * limit);
+
+    res.json({
+      items,
+      total,
+      page: isExportAll ? 1 : safePage,
+      limit,
+      totalPages,
+      stats,
+      prevMonthStats
+    });
+  } catch (error) {
+    console.error('Get accounts overview error:', error);
+    res.status(500).json({ message: 'Failed to load payment records overview', error: error.message });
   }
 });
 

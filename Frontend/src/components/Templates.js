@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { FileText, Upload, Trash2, Edit2, Download, Plus, X, Search } from 'lucide-react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 import './Templates.css';
 
 function Templates() {
@@ -115,7 +116,7 @@ function Templates() {
             setUploadProgress(0);
         } catch (error) {
             console.error('Error saving template:', error);
-            alert(error.response?.data?.message || 'Error saving template');
+            alert(getProfessionalErrorMessage(error, 'Unable to save this template right now. Please try again.'));
             setUploadProgress(0);
         }
     };
@@ -140,7 +141,7 @@ function Templates() {
                 fetchTemplates();
             } catch (error) {
                 console.error('Error deleting template:', error);
-                alert('Error deleting template');
+                alert(getProfessionalErrorMessage(error, 'Unable to delete this template right now. Please try again.'));
             }
         }
     };
@@ -150,7 +151,7 @@ function Templates() {
             await api.post(`/proposal-templates/${template._id}/convert`);
             fetchTemplates();
         } catch (error) {
-            alert('Conversion failed: ' + (error.response?.data?.message || error.message));
+            alert(getProfessionalErrorMessage(error, 'Unable to convert this template file right now. Please try again.'));
         }
     };
 
@@ -170,7 +171,7 @@ function Templates() {
                 link.remove();
             } catch (error) {
                 console.error('Error downloading file:', error);
-                alert('Error downloading template file');
+                alert(getProfessionalErrorMessage(error, 'Unable to download this template file right now. Please try again.'));
             }
         } else if (template.content) {
             // Download content as text file

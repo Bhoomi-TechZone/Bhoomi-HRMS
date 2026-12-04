@@ -6,37 +6,119 @@ const Invoice = require('../models/Invoice');
 const Project = require('../models/Project');
 const { getModuleViewScope, getTeamUserIds } = require('../utils/roleAccess');
 
+async function buildInvoiceScopeQuery(req) {
+  const roleName = ((req.user?.role && req.user.role.name) || req.user?.roleName || (typeof req.user?.role === 'string' ? req.user.role : '')).toLowerCase().trim();
+  const isAdmin = roleName === 'admin' || roleName === 'super admin' || roleName === 'superadmin' || roleName === 'director';
+  const viewScope = getModuleViewScope(req.user, 'accounts');
+
+  if (isAdmin || viewScope === 'public') return {};
+  if (viewScope === 'private') {
+    const userFullName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim();
+    const userRegex = userFullName ? new RegExp(userFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null;
+    return {
+      $or: [
+        { createdBy: req.user._id },
+        ...(userRegex ? [{ generatedBy: userRegex }] : [])
+      ]
+    };
+  }
+  if (viewScope === 'team') {
+    const teamIds = await getTeamUserIds(req.user._id);
+    return { createdBy: { $in: teamIds } };
+  }
+  return {};
+}
+
 // GET /api/invoices - Fetch invoices respecting accounts viewScope (public vs private vs team)
 router.get('/', auth, async (req, res) => {
   try {
-    const roleName = ((req.user?.role && req.user.role.name) || req.user?.roleName || (typeof req.user?.role === 'string' ? req.user.role : '')).toLowerCase().trim();
-    const isAdmin = roleName === 'admin' || roleName === 'super admin' || roleName === 'superadmin' || roleName === 'director';
-    const viewScope = getModuleViewScope(req.user, 'accounts');
+    const scopeQuery = await buildInvoiceScopeQuery(req);
+    const selectFields = req.query.includeRaw === 'true' ? '' : '-rawForm';
+    const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
 
-    let query = {};
-    if (!isAdmin) {
-      if (viewScope === 'private') {
-        const userFullName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim();
-        const userRegex = userFullName ? new RegExp(userFullName, 'i') : null;
-        query = {
-          $or: [
-            { createdBy: req.user._id },
-            ...(userRegex ? [{ generatedBy: userRegex }] : [])
-          ]
-        };
-      } else if (viewScope === 'team') {
-        const teamIds = await getTeamUserIds(req.user._id);
-        query = { createdBy: { $in: teamIds } };
-      }
-      // If viewScope === 'public', query remains {} (all invoices visible)
+    if (!usePagination) {
+      const invoices = await Invoice.find(scopeQuery)
+        .select(selectFields)
+        .populate('prefillProjectId', 'projectId name clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan totalAmount paidAmount description hsnSac gstType gstRate withGst')
+        .populate('createdBy', 'firstName lastName employeeId email')
+        .sort({ createdAt: -1 })
+        .allowDiskUse(true)
+        .lean();
+
+      return res.json(invoices);
     }
 
-    const invoices = await Invoice.find(query)
-      .populate('prefillProjectId', 'projectId name clientName totalAmount paidAmount')
-      .populate('createdBy', 'firstName lastName employeeId email')
-      .sort({ createdAt: -1 });
+    const search = String(req.query.search || '').trim();
+    const status = String(req.query.status || 'all').trim();
+    const isExportAll = String(req.query.limit || '').toLowerCase() === 'all';
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = isExportAll ? 0 : Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
 
-    res.json(invoices);
+    const clauses = [];
+    if (Object.keys(scopeQuery).length > 0) clauses.push(scopeQuery);
+    if (status && status.toLowerCase() !== 'all') {
+      clauses.push({ status });
+    }
+    if (search) {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(escapedSearch, 'i');
+      clauses.push({
+        $or: [
+          { clientName: rx },
+          { projectName: rx },
+          { itemDescription: rx },
+          { invoiceNo: rx },
+          { invoiceType: rx },
+          { generatedBy: rx }
+        ]
+      });
+    }
+    const filteredQuery = clauses.length > 1 ? { $and: clauses } : (clauses[0] || {});
+
+    let itemsQuery = Invoice.find(filteredQuery)
+      .select(selectFields)
+      .populate('prefillProjectId', 'projectId name clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan totalAmount paidAmount description hsnSac gstType gstRate withGst')
+      .populate('createdBy', 'firstName lastName employeeId email')
+      .sort({ createdAt: -1 })
+      .allowDiskUse(true);
+
+    if (!isExportAll) {
+      itemsQuery = itemsQuery.skip((page - 1) * limit).limit(limit);
+    }
+
+    const [items, total, statsAgg] = await Promise.all([
+      itemsQuery.lean(),
+      Invoice.countDocuments(filteredQuery),
+      Invoice.aggregate([
+        { $match: scopeQuery },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: 1 },
+            totalInvoiced: { $sum: { $ifNull: ['$totalAmount', 0] } },
+            totalPaid: { $sum: { $ifNull: ['$paidAmount', 0] } },
+            pending: { $sum: { $ifNull: ['$dueAmount', 0] } }
+          }
+        }
+      ]).allowDiskUse(true)
+    ]);
+
+    const rawStats = statsAgg[0] || {};
+    const stats = {
+      total: rawStats.total || 0,
+      totalInvoiced: rawStats.totalInvoiced || 0,
+      totalPaid: rawStats.totalPaid || 0,
+      pending: rawStats.pending || 0
+    };
+
+    res.json({
+      items,
+      total,
+      page: isExportAll ? 1 : page,
+      limit: isExportAll ? total : limit,
+      totalPages: isExportAll ? 1 : Math.max(1, Math.ceil(total / limit)),
+      stats
+    });
   } catch (error) {
     console.error('Error fetching invoices:', error);
     res.status(500).json({ message: 'Error fetching invoices', error: error.message });
@@ -59,7 +141,7 @@ router.get('/next-number', auth, async (req, res) => {
         { invoiceNo: { $regex: `^${prefix}/${fyStr}/`, $options: 'i' } },
         ...(category === 'tax' ? [{ invoiceNo: { $regex: `^INV/${fyStr}/`, $options: 'i' } }] : [])
       ]
-    });
+    }).select('invoiceNo').lean();
 
     let maxSeq = 0;
     existingInvoices.forEach(inv => {
@@ -195,64 +277,81 @@ router.post('/bulk-sync', auth, async (req, res) => {
       return res.json({ syncedCount: 0, message: 'No invoices provided' });
     }
 
-    let syncedCount = 0;
+    const existingDocs = await Invoice.find({}, { invoiceNo: 1 }).lean();
+    const existingNos = new Set(existingDocs.map(d => String(d.invoiceNo || '').trim().toLowerCase()));
+    const toInsert = [];
+
     for (const inv of invoices) {
       const invNo = String(inv.invoiceNo || inv.id || '').trim().replace(/^INV-PRJPRJ/i, 'INV-PRJ');
       if (!invNo || !inv.clientName) continue;
 
-      const existing = await Invoice.findOne({ invoiceNo: { $regex: `^${invNo}$`, $options: 'i' } });
-      if (!existing) {
-        const isProf = inv.invoiceCategory === 'proforma' || invNo.startsWith('PI/');
-        const rateVal = parseFloat(inv.rate) || 0;
-        const qtyVal = parseFloat(inv.qty) || 1;
-        const discVal = parseFloat(inv.discount) || 0;
-        const lineTot = rateVal * qtyVal - discVal;
-        const gstRateVal = parseFloat(inv.gstRate) || 0;
-        const grandTot = inv.totalAmount !== undefined ? inv.totalAmount : (gstRateVal > 0 ? Math.round(lineTot * (1 + gstRateVal / 100)) : lineTot);
-        const advVal = parseFloat(inv.advanceAmount || inv.paidAmount) || 0;
+      const invKey = invNo.toLowerCase();
+      if (existingNos.has(invKey)) continue;
+      existingNos.add(invKey);
 
-        await Invoice.create({
-          invoiceNo: invNo,
-          invoiceCategory: isProf ? 'proforma' : 'tax',
-          invoiceType: isProf ? 'Proforma Invoice' : 'Tax Invoice',
-          invoiceDate: inv.invoiceDate || inv.generatedOn || new Date().toISOString().split('T')[0],
-          dueDate: inv.dueDate || new Date().toISOString().split('T')[0],
-          prefillProjectId: inv.prefillProjectId && inv.prefillProjectId.length === 24 ? inv.prefillProjectId : null,
-          clientName: inv.clientName,
-          clientEmail: inv.clientEmail || inv.email || '',
-          clientPhone: inv.clientPhone || inv.phone || '',
-          clientAddress: inv.clientAddress || '',
-          clientCity: inv.clientCity || '',
-          clientPostalCode: inv.clientPostalCode || '',
-          clientState: inv.clientState || '',
-          clientGstin: inv.clientGstin || '',
-          clientPan: inv.clientPan || '',
-          projectName: inv.projectName || inv.itemDescription || '',
-          itemDescription: inv.itemDescription || inv.projectName || 'Services',
-          itemDetails: inv.itemDetails || inv.description || '',
-          description: inv.itemDetails || inv.description || '',
-          hsnSac: inv.hsnSac || '9975',
-          qty: String(qtyVal),
-          rate: String(rateVal),
-          discount: String(discVal),
-          gstType: inv.gstType || 'cgst_sgst',
-          gstRate: String(gstRateVal),
-          advanceAmount: String(advVal),
-          totalAmount: grandTot,
-          baseAmount: lineTot,
-          paidAmount: advVal,
-          dueAmount: Math.max(0, grandTot - advVal),
-          status: inv.status || 'Generated',
-          projectStatus: inv.projectStatus || 'Active',
-          generatedBy: inv.generatedBy || 'Admin System (ADMIN001)',
-          generatedOn: inv.generatedOn || new Date().toISOString(),
-          additionalTerms: Array.isArray(inv.additionalTerms)
-            ? inv.additionalTerms.filter(t => t && String(t).trim())
-            : (Array.isArray(inv.rawForm?.additionalTerms) ? inv.rawForm.additionalTerms.filter(t => t && String(t).trim()) : []),
-          rawForm: inv.rawForm || inv,
-          createdBy: req.user?._id || null
-        });
-        syncedCount++;
+      const isProf = inv.invoiceCategory === 'proforma' || invNo.startsWith('PI/');
+      const rateVal = parseFloat(inv.rate) || 0;
+      const qtyVal = parseFloat(inv.qty) || 1;
+      const discVal = parseFloat(inv.discount) || 0;
+      const lineTot = rateVal * qtyVal - discVal;
+      const gstRateVal = parseFloat(inv.gstRate) || 0;
+      const grandTot = inv.totalAmount !== undefined ? inv.totalAmount : (gstRateVal > 0 ? Math.round(lineTot * (1 + gstRateVal / 100)) : lineTot);
+      const advVal = parseFloat(inv.advanceAmount || inv.paidAmount) || 0;
+
+      toInsert.push({
+        invoiceNo: invNo,
+        invoiceCategory: isProf ? 'proforma' : 'tax',
+        invoiceType: isProf ? 'Proforma Invoice' : 'Tax Invoice',
+        invoiceDate: inv.invoiceDate || inv.generatedOn || new Date().toISOString().split('T')[0],
+        dueDate: inv.dueDate || new Date().toISOString().split('T')[0],
+        prefillProjectId: inv.prefillProjectId && String(inv.prefillProjectId).length === 24 ? inv.prefillProjectId : null,
+        clientName: inv.clientName,
+        clientEmail: inv.clientEmail || inv.email || '',
+        clientPhone: inv.clientPhone || inv.phone || '',
+        clientAddress: inv.clientAddress || '',
+        clientCity: inv.clientCity || '',
+        clientPostalCode: inv.clientPostalCode || '',
+        clientState: inv.clientState || '',
+        clientGstin: inv.clientGstin || '',
+        clientPan: inv.clientPan || '',
+        projectName: inv.projectName || inv.itemDescription || '',
+        itemDescription: inv.itemDescription || inv.projectName || 'Services',
+        itemDetails: inv.itemDetails || inv.description || '',
+        description: inv.itemDetails || inv.description || '',
+        hsnSac: inv.hsnSac || '9975',
+        qty: String(qtyVal),
+        rate: String(rateVal),
+        discount: String(discVal),
+        gstType: inv.gstType || 'cgst_sgst',
+        gstRate: String(gstRateVal),
+        advanceAmount: String(advVal),
+        totalAmount: grandTot,
+        baseAmount: lineTot,
+        paidAmount: advVal,
+        dueAmount: Math.max(0, grandTot - advVal),
+        status: inv.status || 'Generated',
+        projectStatus: inv.projectStatus || 'Active',
+        generatedBy: inv.generatedBy || 'Admin System (ADMIN001)',
+        generatedOn: inv.generatedOn || new Date().toISOString(),
+        additionalTerms: Array.isArray(inv.additionalTerms)
+          ? inv.additionalTerms.filter(t => t && String(t).trim())
+          : (Array.isArray(inv.rawForm?.additionalTerms) ? inv.rawForm.additionalTerms.filter(t => t && String(t).trim()) : []),
+        rawForm: inv.rawForm || inv,
+        createdBy: req.user?._id || null
+      });
+    }
+
+    let syncedCount = 0;
+    if (toInsert.length > 0) {
+      try {
+        const inserted = await Invoice.insertMany(toInsert, { ordered: false });
+        syncedCount = inserted.length;
+      } catch (insertErr) {
+        if (insertErr.insertedDocs) {
+          syncedCount = insertErr.insertedDocs.length;
+        } else {
+          throw insertErr;
+        }
       }
     }
 

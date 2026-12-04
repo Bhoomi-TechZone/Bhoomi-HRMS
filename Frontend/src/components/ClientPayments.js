@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import "./ClientPayments.css";
 import api from "../api/axios";
 import { useAuth } from "../context/AuthContext";
@@ -49,10 +49,6 @@ const DeleteIcon = () => (
 
 function ClientPayments() {
   const { user, hasPermission } = useAuth();
-  const roleName = ((user?.role && user.role.name) || user?.roleName || (typeof user?.role === 'string' ? user.role : '')).toLowerCase().trim();
-  const isAdmin = roleName === 'admin' || roleName === 'super admin' || roleName === 'superadmin' || roleName === 'director';
-  const accountsPerm = user?.role?.permissions?.find(p => p.module && p.module.toLowerCase().trim() === 'accounts');
-  const accountsViewScope = isAdmin ? 'public' : (accountsPerm?.viewScope?.toLowerCase().trim() || 'public');
   const canCreate = hasPermission?.('accounts', 'create');
   const canDelete = hasPermission?.('accounts', 'delete');
   const canEdit = hasPermission?.('accounts', 'update') || hasPermission?.('projects', 'update');
@@ -87,25 +83,27 @@ function ClientPayments() {
   const setCurrentPage = (page) => setQueryState((prev) => ({ page: typeof page === 'function' ? page(prev.page || 1) : page }));
 
   const [paymentData, setPaymentData] = useState([]);
+  const [paymentTotal, setPaymentTotal] = useState(0);
+  const [paymentTotalPages, setPaymentTotalPages] = useState(1);
+  const [stats, setStats] = useState({ total: 0, totalRevenue: 0, totalPaid: 0, pending: 0 });
+  const [prevMonthStats, setPrevMonthStats] = useState({ total: 0, totalRevenue: 0, totalPaid: 0, pending: 0 });
+  const [projectOptions, setProjectOptions] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [prevMonthData, setPrevMonthData] = useState([]);
+  const [debouncedSearchTerm, setDebouncedSearchTerm] = useState(() => searchTerm || '');
   const [invoiceSearchTerm, setInvoiceSearchTerm] = useState('');
+  const [debouncedInvoiceSearchTerm, setDebouncedInvoiceSearchTerm] = useState('');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState('all');
   const [invoiceCurrentPage, setInvoiceCurrentPage] = useState(1);
-  const [customInvoices, setCustomInvoices] = useState(() => {
-    try {
-      const raw = JSON.parse(localStorage.getItem('generated_invoices_list') || '[]');
-      const seen = new Set();
-      return (Array.isArray(raw) ? raw : []).filter(item => {
-        const key = String(item.invoiceNo || item.id || '').trim().toLowerCase();
-        if (!key || seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-    } catch {
-      return [];
-    }
-  });
+  const [invoiceTotal, setInvoiceTotal] = useState(0);
+  const [invoiceTotalPages, setInvoiceTotalPages] = useState(1);
+  const [invoiceStatsState, setInvoiceStatsState] = useState({ total: 0, totalInvoiced: 0, totalPaid: 0, pending: 0 });
+  const [customInvoices, setCustomInvoices] = useState([]);
+  const initialPaymentsLoadedRef = useRef(false);
+  const initialInvoicesLoadedRef = useRef(false);
+  const invoicesBgSyncedRef = useRef(false);
+  const projectOptionsLoadedRef = useRef(false);
+  const paymentsReqSeqRef = useRef(0);
+  const invoicesReqSeqRef = useRef(0);
   const ITEMS_PER_PAGE = 10;
 
   // Get display name of the currently logged-in user
@@ -189,302 +187,222 @@ function ClientPayments() {
     };
   };
 
-  // Fetch payment data
+  // Debounce payment and invoice searches so typing stays responsive without spamming requests
   useEffect(() => {
-    fetchData();
+    const val = searchTerm || '';
+    if (val === debouncedSearchTerm) return;
+    const timer = setTimeout(() => setDebouncedSearchTerm(val), 250);
+    return () => clearTimeout(timer);
+  }, [searchTerm, debouncedSearchTerm]);
+
+  useEffect(() => {
+    const val = invoiceSearchTerm || '';
+    if (val === debouncedInvoiceSearchTerm) return;
+    const timer = setTimeout(() => setDebouncedInvoiceSearchTerm(val), 250);
+    return () => clearTimeout(timer);
+  }, [invoiceSearchTerm, debouncedInvoiceSearchTerm]);
+
+  const normalizeProjectDropdownItem = useCallback((project, index = 0) => {
+    const baseAmount = project.projectValue || project.budget || project.totalAmount || 0;
+    const withGst = project.withGst === true || project.withGst === 'true';
+    const gstRate = parseFloat(project.gstRate !== undefined ? project.gstRate : 18) || 18;
+    const gstAmount = withGst ? (baseAmount * gstRate) / 100 : 0;
+    const totalAmount = withGst ? Math.round(baseAmount + gstAmount) : baseAmount;
+    return {
+      id: project.projectId || `PRJ${String(index + 1).padStart(4, '0')}`,
+      _id: project._id,
+      clientName: project.clientName || '-',
+      email: project.clientEmail || '-',
+      phone: project.clientPhone || '-',
+      clientAddress: project.clientAddress || '',
+      clientCity: project.clientCity || '',
+      clientPostalCode: project.clientPostalCode || '',
+      clientState: project.clientState || '',
+      clientGstin: project.clientGstin || '',
+      clientPan: project.clientPan || '',
+      projectName: project.projectName || project.name || 'Untitled Project',
+      projectStatus: project.status === 'active' ? 'Active' :
+        project.status === 'completed' ? 'Completed' :
+          project.status === 'on-hold' ? 'On Hold' :
+            project.status || 'Active',
+      paymentStatus: project.paymentStatus || 'Unpaid',
+      baseAmount,
+      rate: baseAmount,
+      totalAmount,
+      withGst,
+      gstRate,
+      paidAmount: project.paidAmount || 0,
+      description: project.description || '',
+      itemDetails: project.description || '',
+      hsnSac: project.hsnSac || '9975',
+      gstType: project.gstType || (withGst ? 'cgst_sgst' : 'none')
+    };
   }, []);
 
-  const fetchData = async () => {
-    setLoading(true);
+  const ensureProjectOptions = useCallback(async (force = false) => {
+    if (projectOptionsLoadedRef.current && !force) return projectOptions;
     try {
-      const [projectsRes, invoicesRes, paymentsRes] = await Promise.allSettled([
-        api.get('/projects?module=accounts'),
-        api.get('/invoices'),
-        api.get('/payment-records')
-      ]);
-
-      // Transform projects data to include payment information
-      const projects = projectsRes.status === 'fulfilled' ? (projectsRes.value.data || []) : [];
-      let dbInvoices = invoicesRes.status === 'fulfilled' ? (invoicesRes.value.data || []) : [];
-      const allPaymentRecords = paymentsRes.status === 'fulfilled' && Array.isArray(paymentsRes.value.data) ? paymentsRes.value.data : [];
-
-      // If local storage has invoices not yet in db, sync them to backend once
-      try {
-        const localRaw = JSON.parse(localStorage.getItem('generated_invoices_list') || '[]');
-        if (Array.isArray(localRaw) && localRaw.length > 0) {
-          const dbNos = new Set(dbInvoices.map(i => String(i.invoiceNo || '').trim().toLowerCase()));
-          const unSynced = localRaw.filter(i => {
-            const no = String(i.invoiceNo || i.id || '').trim().toLowerCase();
-            return no && !dbNos.has(no);
-          });
-          if (unSynced.length > 0) {
-            await api.post('/invoices/bulk-sync', { invoices: unSynced });
-            const refetched = await api.get('/invoices');
-            if (refetched.data) {
-              dbInvoices = refetched.data;
-            }
-          }
-        }
-      } catch (syncErr) {
-        console.warn('Sync invoices error:', syncErr);
-      }
-
-      // Merge dbInvoices and local storage so any newly created local invoices are always preserved
-      const mergedInvoices = [...dbInvoices];
-      const knownNos = new Set(dbInvoices.map(i => String(i.invoiceNo || i.id || '').trim().toLowerCase()));
-      try {
-        const localRaw = JSON.parse(localStorage.getItem('generated_invoices_list') || '[]');
-        if (Array.isArray(localRaw)) {
-          localRaw.forEach(loc => {
-            const locNo = String(loc.invoiceNo || loc.id || '').trim().toLowerCase();
-            if (accountsViewScope === 'private') {
-              const locCreatedBy = (loc.createdBy?._id || loc.createdBy || '').toString();
-              const userId = (user?._id || user?.id || '').toString();
-              const userName = `${user?.firstName || ''} ${user?.lastName || ''}`.trim().toLowerCase();
-              const genBy = (loc.generatedBy || '').toLowerCase();
-              const isMine = (locCreatedBy && userId && locCreatedBy === userId) ||
-                (userName && genBy.includes(userName));
-              if (!isMine) return;
-            }
-            if (locNo && !knownNos.has(locNo)) {
-              mergedInvoices.push(loc);
-              knownNos.add(locNo);
-            }
-          });
-        }
-      } catch (e) {}
-
-      if (mergedInvoices.length > 0) {
-        setCustomInvoices(mergedInvoices);
-        try {
-          localStorage.setItem('generated_invoices_list', JSON.stringify(mergedInvoices));
-        } catch (e) {}
-      }
-
-      const paymentsWithData = projects.map((project, index) => {
-        const baseAmount = project.projectValue || project.budget || project.totalAmount || 0;
-        const withGst = project.withGst === true || project.withGst === 'true';
-        const gstRate = parseFloat(project.gstRate !== undefined ? project.gstRate : 18) || 18;
-        const gstAmount = withGst ? (baseAmount * gstRate) / 100 : 0;
-        const totalAmount = withGst ? Math.round(baseAmount + gstAmount) : baseAmount;
-        
-        // Sum paid amounts from all PaymentRecords linked to this project
-        const linkedRecords = allPaymentRecords.filter(r => {
-          if (r.projectId && project._id && String(r.projectId) === String(project._id)) return true;
-          if (r.projectId && project.projectId && String(r.projectId) === String(project.projectId)) return true;
-          const pName = (project.projectName || project.name || '').trim().toLowerCase();
-          const rPName = (r.projectName || '').trim().toLowerCase();
-          if (pName && rPName && pName === rPName) {
-            const cName = (project.clientName || '').trim().toLowerCase();
-            const rCName = (r.clientName || '').trim().toLowerCase();
-            if (!cName || !rCName || cName === rCName) return true;
-          }
-          return false;
-        });
-
-        const recordsPaid = linkedRecords
-          .filter(r => (r.paymentStatus || 'Paid').toLowerCase() === 'paid')
-          .reduce((sum, r) => sum + (parseFloat(String(r.paidAmount).replace(/[^0-9.-]/g, '')) || 0), 0);
-
-        let paidAmount = recordsPaid > 0 ? recordsPaid : (project.paidAmount || 0);
-        if (project.paymentStatus === 'Paid' && recordsPaid === 0 && paidAmount >= baseAmount) {
-          paidAmount = totalAmount;
-        }
-        
-        // Derive payment status
-        let derivedPaymentStatus = project.paymentStatus;
-        if (project.paymentStatus === 'Paid' && paidAmount >= baseAmount) {
-          derivedPaymentStatus = 'Paid';
-        } else if (totalAmount <= 0) {
-          derivedPaymentStatus = paidAmount > 0 ? 'Paid' : 'Unpaid';
-        } else if (paidAmount >= totalAmount) {
-          derivedPaymentStatus = 'Paid';
-        } else if (paidAmount > 0) {
-          derivedPaymentStatus = 'Partially Paid';
-        } else {
-          derivedPaymentStatus = 'Unpaid';
-        }
-
-        // Determine username who added the payment record / project
-        const sortedLinkedRecords = [...linkedRecords].sort((a, b) => new Date(b.createdAt || b.paymentDate || 0) - new Date(a.createdAt || a.paymentDate || 0));
-        const latestRecord = sortedLinkedRecords[0];
-
-        let addedByStr = '';
-        let addedByUserObj = null;
-
-        if (latestRecord) {
-          if (latestRecord.createdBy && typeof latestRecord.createdBy === 'object') {
-            addedByUserObj = latestRecord.createdBy;
-            addedByStr = `${latestRecord.createdBy.firstName || ''} ${latestRecord.createdBy.lastName || ''}`.trim() || latestRecord.createdBy.email || '';
-          } else if (latestRecord.addedBy) {
-            addedByStr = latestRecord.addedBy;
-          }
-        }
-
-        if (!addedByStr && Array.isArray(project.paymentHistory) && project.paymentHistory.length > 0) {
-          const latestHistory = project.paymentHistory[project.paymentHistory.length - 1];
-          if (latestHistory?.recordedBy && typeof latestHistory.recordedBy === 'object') {
-            addedByUserObj = latestHistory.recordedBy;
-            addedByStr = `${latestHistory.recordedBy.firstName || ''} ${latestHistory.recordedBy.lastName || ''}`.trim() || latestHistory.recordedBy.email || '';
-          }
-        }
-
-        if (!addedByStr && project.createdBy) {
-          if (typeof project.createdBy === 'object') {
-            addedByUserObj = project.createdBy;
-            addedByStr = `${project.createdBy.firstName || ''} ${project.createdBy.lastName || ''}`.trim() || project.createdBy.email || '';
-          } else {
-            addedByStr = String(project.createdBy);
-          }
-        }
-
-        if (!addedByStr) {
-          addedByStr = project.addedBy || 'Admin System';
-        }
-        
-        return {
-          id: project.projectId || `PRJ${String(index + 1).padStart(4, '0')}`,
-          _id: project._id, // Store MongoDB ObjectId for delete/edit operations
-          clientName: project.clientName || project.client?.name || '-',
-          email: project.clientEmail || project.client?.email || '-',
-          phone: project.clientPhone || project.client?.phone || '-',
-          clientAddress: project.clientAddress || project.client?.companyAddress?.address || project.client?.personalAddress?.city || '',
-          clientCity: project.clientCity || project.client?.companyAddress?.city || project.client?.personalAddress?.city || '',
-          clientPostalCode: project.clientPostalCode || project.client?.companyAddress?.postalCode || project.client?.personalAddress?.postalCode || '',
-          clientState: project.clientState || project.client?.companyAddress?.state || project.client?.personalAddress?.state || '',
-          clientGstin: project.clientGstin || project.client?.gstNo || '',
-          clientPan: project.clientPan || project.client?.registrationNo || '',
-          projectName: project.projectName || project.name || 'Untitled Project',
-          projectStatus: project.status === 'active' ? 'Active' :
-            project.status === 'completed' ? 'Completed' :
-              project.status === 'on-hold' ? 'On Hold' :
-                project.status || 'Active',
-          paymentStatus: derivedPaymentStatus,
-          baseAmount: baseAmount,
-          rate: baseAmount,
-          totalAmount: totalAmount,
-          withGst: withGst,
-          gstRate: gstRate,
-          paidAmount: paidAmount,
-          addedBy: addedByStr,
-          addedByUser: addedByUserObj,
-          description: project.description || '',
-          itemDetails: project.description || '',
-          hsnSac: project.hsnSac || '9975',
-          gstType: project.gstType || (withGst ? 'cgst_sgst' : 'none'),
-          createdAt: project.createdAt || new Date().toISOString()
-        };
-      });
-
-      let finalPayments = paymentsWithData;
-      if (accountsViewScope === 'private') {
-        const userId = (user?._id || user?.id || '').toString();
-        const userName = `${user?.firstName || ''} ${user?.lastName || ''}`.trim().toLowerCase();
-        const userEmail = (user?.email || '').toLowerCase();
-
-        finalPayments = paymentsWithData.filter(p => {
-          const pCreatedBy = (p._id && p.createdBy?._id ? p.createdBy._id : (p.createdBy || '')).toString();
-          if (userId && pCreatedBy && userId === pCreatedBy) return true;
-          const addedByStr = (p.addedBy || '').toLowerCase();
-          if (userName && addedByStr.includes(userName)) return true;
-          if (userEmail && addedByStr.includes(userEmail)) return true;
-          return false;
-        });
-      }
-
-      setPaymentData(finalPayments);
-
-      // Calculate previous month data for trend comparison
-      const lastMonthStart = new Date();
-      lastMonthStart.setMonth(lastMonthStart.getMonth() - 1);
-      lastMonthStart.setDate(1);
-      lastMonthStart.setHours(0, 0, 0, 0);
-
-      const lastMonthEnd = new Date();
-      lastMonthEnd.setDate(0);
-      lastMonthEnd.setHours(23, 59, 59, 999);
-
-      const prevMonthProjects = paymentsWithData.filter((payment) => {
-        const createdDate = new Date(payment.createdAt);
-        return createdDate >= lastMonthStart && createdDate <= lastMonthEnd;
-      });
-
-      setPrevMonthData(prevMonthProjects);
+      const res = await api.get('/projects?module=accounts&fields=dropdown');
+      const list = Array.isArray(res.data) ? res.data.map(normalizeProjectDropdownItem) : [];
+      setProjectOptions(list);
+      projectOptionsLoadedRef.current = true;
+      return list;
     } catch (err) {
-      console.error('Error fetching data:', err);
-      // Use mock data if API fails
-      setPaymentData([
-        { id: 'PM001', clientName: 'Amit Sharma', email: 'amit.sharma@example.com', phone: '+91 9876543210', projectName: 'CRM Setup', projectStatus: 'Active', totalAmount: 150000, paidAmount: 100000 },
-        { id: 'PM002', clientName: 'Neha Verma', email: 'neha.verma@example.com', phone: '+91 9876543211', projectName: 'Website Revamp', projectStatus: 'In Progress', totalAmount: 200000, paidAmount: 150000 },
-        { id: 'PM003', clientName: 'Rohit Mehra', email: 'rohit.mehra@example.com', phone: '+91 9876543212', projectName: 'Lead Automation', projectStatus: 'Completed', totalAmount: 120000, paidAmount: 120000 },
-        { id: 'PM004', clientName: 'Priya Singh', email: 'priya.singh@example.com', phone: '+91 9876543213', projectName: 'Mobile App Development', projectStatus: 'Active', totalAmount: 350000, paidAmount: 200000 },
-        { id: 'PM005', clientName: 'Vikram Patel', email: 'vikram.patel@example.com', phone: '+91 9876543214', projectName: 'E-commerce Platform', projectStatus: 'In Progress', totalAmount: 280000, paidAmount: 80000 },
-      ]);
-      setPrevMonthData([]);
-    } finally {
-      setLoading(false);
+      console.warn('Failed to load project options:', err);
+      return projectOptions;
     }
-  };
+  }, [normalizeProjectDropdownItem, projectOptions]);
+
+  const fetchPaymentsPage = useCallback(async (showSkeleton = false) => {
+    const reqId = ++paymentsReqSeqRef.current;
+    if (showSkeleton || !initialPaymentsLoadedRef.current) {
+      setLoading(true);
+    }
+    try {
+      const res = await api.get('/payment-records/accounts-overview', {
+        params: {
+          page: currentPage || 1,
+          limit: ITEMS_PER_PAGE,
+          status: statusFilter || 'all',
+          search: debouncedSearchTerm || ''
+        }
+      });
+      if (reqId !== paymentsReqSeqRef.current) return;
+
+      const data = res.data || {};
+      const items = Array.isArray(data.items) ? data.items : [];
+      setPaymentData(items);
+      setPaymentTotal(typeof data.total === 'number' ? data.total : items.length);
+      setPaymentTotalPages(typeof data.totalPages === 'number' ? data.totalPages : 1);
+      if (data.stats) setStats(data.stats);
+      if (data.prevMonthStats) setPrevMonthStats(data.prevMonthStats);
+      initialPaymentsLoadedRef.current = true;
+    } catch (err) {
+      if (reqId !== paymentsReqSeqRef.current) return;
+      console.error('Error fetching payment overview:', err);
+      if (!initialPaymentsLoadedRef.current) {
+        setPaymentData([]);
+        setPaymentTotal(0);
+        setPaymentTotalPages(1);
+      }
+    } finally {
+      if (reqId === paymentsReqSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [currentPage, statusFilter, debouncedSearchTerm]);
+
+  const syncLocalInvoicesInBackground = useCallback(async (dbItems) => {
+    if (invoicesBgSyncedRef.current) return;
+    invoicesBgSyncedRef.current = true;
+    try {
+      const localRaw = JSON.parse(localStorage.getItem('generated_invoices_list') || '[]');
+      if (!Array.isArray(localRaw) || localRaw.length === 0) return;
+
+      const dbNos = new Set((dbItems || []).map(i => String(i.invoiceNo || '').trim().toLowerCase()));
+      const unSynced = localRaw.filter(i => {
+        const no = String(i.invoiceNo || i.id || '').trim().toLowerCase();
+        return no && !dbNos.has(no);
+      });
+      if (unSynced.length > 0) {
+        const syncRes = await api.post('/invoices/bulk-sync', { invoices: unSynced });
+        if (syncRes.data?.syncedCount > 0) {
+          const refetched = await api.get('/invoices', {
+            params: {
+              page: invoiceCurrentPage || 1,
+              limit: ITEMS_PER_PAGE,
+              status: invoiceStatusFilter || 'all',
+              search: debouncedInvoiceSearchTerm || ''
+            }
+          });
+          if (refetched.data?.items) {
+            setCustomInvoices(refetched.data.items);
+            setInvoiceTotal(refetched.data.total || refetched.data.items.length);
+            setInvoiceTotalPages(refetched.data.totalPages || 1);
+            if (refetched.data.stats) setInvoiceStatsState(refetched.data.stats);
+          }
+        }
+      }
+    } catch (syncErr) {
+      console.warn('Background sync invoices error:', syncErr);
+    }
+  }, [invoiceCurrentPage, invoiceStatusFilter, debouncedInvoiceSearchTerm]);
+
+  const fetchInvoicesPage = useCallback(async (showSkeleton = false) => {
+    const reqId = ++invoicesReqSeqRef.current;
+    if (showSkeleton && !initialInvoicesLoadedRef.current) {
+      setLoading(true);
+    }
+    try {
+      const res = await api.get('/invoices', {
+        params: {
+          page: invoiceCurrentPage || 1,
+          limit: ITEMS_PER_PAGE,
+          status: invoiceStatusFilter || 'all',
+          search: debouncedInvoiceSearchTerm || ''
+        }
+      });
+      if (reqId !== invoicesReqSeqRef.current) return;
+
+      const data = res.data;
+      const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+      setCustomInvoices(items);
+      setInvoiceTotal(typeof data?.total === 'number' ? data.total : items.length);
+      setInvoiceTotalPages(typeof data?.totalPages === 'number' ? data.totalPages : 1);
+      if (data?.stats) {
+        setInvoiceStatsState(data.stats);
+      } else {
+        setInvoiceStatsState({
+          total: items.length,
+          totalInvoiced: items.reduce((sum, i) => sum + (i.totalAmount || 0), 0),
+          totalPaid: items.reduce((sum, i) => sum + (i.paidAmount || 0), 0),
+          pending: items.reduce((sum, i) => sum + (i.dueAmount || 0), 0)
+        });
+      }
+      initialInvoicesLoadedRef.current = true;
+      syncLocalInvoicesInBackground(items);
+    } catch (err) {
+      if (reqId !== invoicesReqSeqRef.current) return;
+      console.error('Error fetching invoices:', err);
+    } finally {
+      if (reqId === invoicesReqSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [invoiceCurrentPage, invoiceStatusFilter, debouncedInvoiceSearchTerm, syncLocalInvoicesInBackground]);
+
+  useEffect(() => {
+    if (activeTab === 'payments') {
+      fetchPaymentsPage(!initialPaymentsLoadedRef.current);
+    }
+  }, [activeTab, fetchPaymentsPage]);
+
+  useEffect(() => {
+    if (activeTab === 'invoices') {
+      fetchInvoicesPage(!initialInvoicesLoadedRef.current);
+    }
+  }, [activeTab, fetchInvoicesPage]);
+
+  const fetchData = useCallback(async () => {
+    projectOptionsLoadedRef.current = false;
+    if (activeTab === 'invoices') {
+      await fetchInvoicesPage(false);
+      if (initialPaymentsLoadedRef.current) {
+        fetchPaymentsPage(false);
+      }
+    } else {
+      await fetchPaymentsPage(false);
+    }
+  }, [activeTab, fetchPaymentsPage, fetchInvoicesPage]);
 
   // Unique payment statuses
   const uniqueStatuses = useMemo(() => {
     return ['Paid', 'Partially Paid', 'Unpaid'];
   }, []);
 
-  // Filter and search
-  const filteredData = useMemo(() => {
-    return paymentData.filter(payment => {
-      const query = (searchTerm || '').trim().toLowerCase();
-      
-      const clientName = String(payment.clientName || '').toLowerCase();
-      const email = String(payment.email || '').toLowerCase();
-      const phone = String(payment.phone || '').toLowerCase();
-      const projectName = String(payment.projectName || '').toLowerCase();
-      const id = String(payment.id || '').toLowerCase();
-      const payStatus = String(payment.paymentStatus || '').toLowerCase();
-      const projStatus = String(payment.projectStatus || '').toLowerCase();
-      const addedBy = String(payment.addedBy || '').toLowerCase();
-
-      const matchesSearch = !query ||
-        clientName.includes(query) ||
-        email.includes(query) ||
-        phone.includes(query) ||
-        projectName.includes(query) ||
-        id.includes(query) ||
-        payStatus.includes(query) ||
-        projStatus.includes(query) ||
-        addedBy.includes(query);
-
-      const matchesStatus = !statusFilter || statusFilter.toLowerCase() === 'all' || 
-        payStatus === statusFilter.toLowerCase() ||
-        (statusFilter.toLowerCase() === 'partial' && payStatus === 'partially paid');
-
-      return matchesSearch && matchesStatus;
-    });
-  }, [paymentData, searchTerm, statusFilter]);
-
-  // Pagination
-  const totalPages = Math.ceil(filteredData.length / ITEMS_PER_PAGE);
-  const paginatedData = filteredData.slice(
-    (currentPage - 1) * ITEMS_PER_PAGE,
-    currentPage * ITEMS_PER_PAGE
-  );
-
-  // Calculate stats
-  const stats = {
-    total: paymentData.length,
-    totalRevenue: paymentData.reduce((sum, p) => sum + p.totalAmount, 0),
-    totalPaid: paymentData.reduce((sum, p) => sum + p.paidAmount, 0),
-    pending: paymentData.reduce((sum, p) => sum + (p.totalAmount - p.paidAmount), 0)
-  };
-
-  // Calculate previous month stats for trends
-  const prevMonthStats = {
-    total: prevMonthData.length,
-    totalRevenue: prevMonthData.reduce((sum, p) => sum + p.totalAmount, 0),
-    totalPaid: prevMonthData.reduce((sum, p) => sum + p.paidAmount, 0),
-    pending: prevMonthData.reduce((sum, p) => sum + (p.totalAmount - p.paidAmount), 0)
-  };
+  // Server-paginated data for the current page
+  const totalPages = paymentTotalPages;
+  const paginatedData = paymentData;
 
   // Trend calculation functions
   const calculateChange = (current, previous) => {
@@ -508,8 +426,24 @@ function ClientPayments() {
   const paidTrend = getTrendDirection(stats.totalPaid, prevMonthStats.totalPaid);
   const pendingTrend = getTrendDirection(stats.pending, prevMonthStats.pending);
 
-  // Export to Excel-compatible CSV for Payment Records
-  const handleExportPayments = () => {
+  // Export to Excel-compatible CSV for Payment Records (fetches all matching rows on demand)
+  const handleExportPayments = async () => {
+    let exportRows = paymentData;
+    try {
+      const res = await api.get('/payment-records/accounts-overview', {
+        params: {
+          limit: 'all',
+          status: statusFilter || 'all',
+          search: searchTerm || ''
+        }
+      });
+      if (Array.isArray(res.data?.items)) {
+        exportRows = res.data.items;
+      }
+    } catch (err) {
+      console.warn('Export payments fetch fallback to current page:', err);
+    }
+
     const escapeCell = (val) => {
       const str = val === null || val === undefined ? '' : String(val);
       return '"' + str.replace(/"/g, '""') + '"';
@@ -528,7 +462,7 @@ function ClientPayments() {
       'Payment %',
       'Added By'
     ];
-    const rows = filteredData.map(p => {
+    const rows = exportRows.map(p => {
       const total = Math.round(p.totalAmount || 0);
       const paid = Math.round(p.paidAmount || 0);
       const due = Math.max(0, total - paid);
@@ -567,25 +501,26 @@ function ClientPayments() {
     window.URL.revokeObjectURL(url);
   };
 
-  // Compile all generated invoices with strict deduplication
-  const allInvoices = useMemo(() => {
+  const normalizeInvoiceRows = useCallback((itemsList) => {
     const seen = new Set();
     const result = [];
+    const lookupList = projectOptions.length > 0 ? projectOptions : paymentData;
 
-    customInvoices.forEach((ci) => {
+    (itemsList || []).forEach((ci) => {
       const invNoClean = String(ci.invoiceNo || ci.id || '').trim().replace(/^INV-PRJPRJ/i, 'INV-PRJ');
       const dedupeKey = invNoClean.toLowerCase();
       if (!dedupeKey || seen.has(dedupeKey)) return;
       seen.add(dedupeKey);
 
       const isProf = ci.invoiceCategory === 'proforma' || invNoClean.startsWith('PI/');
-      
-      // Look for corresponding project in paymentData
-      const proj = paymentData.find(p => 
-        (ci.prefillProjectId && p._id === ci.prefillProjectId) ||
+      const populatedProj = ci.prefillProjectId && typeof ci.prefillProjectId === 'object' ? ci.prefillProjectId : null;
+      const prefillId = populatedProj?._id || ci.prefillProjectId;
+
+      const proj = lookupList.find(p =>
+        (prefillId && p._id === prefillId) ||
         (ci.id && (p.id === ci.id || p.id === String(ci.id).replace(/^INV-/, '') || p.id === String(ci.id).replace(/^INV-PRJPRJ/, 'PRJ') || p.id === String(ci.id).replace(/^INV-PRJ/, 'PRJ'))) ||
         (ci.invoiceNo && (p.id && (ci.invoiceNo.includes(p.id) || ci.invoiceNo.replace(/INV-PRJPRJ/i, 'PRJ').includes(p.id))))
-      );
+      ) || (populatedProj ? normalizeProjectDropdownItem(populatedProj) : null);
 
       const clientName = (ci.clientName && ci.clientName !== '-' && ci.clientName !== 'Client' && ci.clientName !== 'Unknown')
         ? ci.clientName
@@ -597,20 +532,21 @@ function ClientPayments() {
 
       result.push({
         ...ci,
+        prefillProjectId: prefillId || '',
         srNo: result.length + 1,
         invoiceNo: invNoClean || ci.invoiceNo,
         invoiceCategory: isProf ? 'proforma' : 'tax',
         invoiceType: isProf ? 'Proforma Invoice' : 'Tax Invoice',
         generatedOn: ci.generatedOn || ci.createdAt || ci.invoiceDate || new Date().toISOString(),
         generatedBy: ci.generatedBy || ci.rawForm?.generatedBy || (proj?.createdBy ? (typeof proj.createdBy === 'object' ? `${proj.createdBy.firstName || ''} ${proj.createdBy.lastName || ''}`.trim() : null) : null) || 'Admin',
-        clientName: clientName,
+        clientName,
         clientAddress: ci.clientAddress || ci.rawForm?.clientAddress || proj?.clientAddress || '',
         clientCity: ci.clientCity || ci.rawForm?.clientCity || proj?.clientCity || '',
         clientPostalCode: ci.clientPostalCode || ci.rawForm?.clientPostalCode || proj?.clientPostalCode || '',
         clientState: ci.clientState || ci.rawForm?.clientState || proj?.clientState || '',
         clientGstin: ci.clientGstin || ci.rawForm?.clientGstin || proj?.clientGstin || '',
         clientPan: ci.clientPan || ci.rawForm?.clientPan || proj?.clientPan || '',
-        projectName: projectName,
+        projectName,
         itemDescription: ci.itemDescription || projectName,
         itemDetails: ci.itemDetails || ci.description || ci.rawForm?.itemDetails || ci.rawForm?.description || proj?.description || '',
         description: ci.itemDetails || ci.description || ci.rawForm?.itemDetails || ci.rawForm?.description || proj?.description || '',
@@ -632,65 +568,43 @@ function ClientPayments() {
       });
     });
 
-    if (accountsViewScope === 'private') {
-      const userId = (user?._id || user?.id || '').toString();
-      const userName = `${user?.firstName || ''} ${user?.lastName || ''}`.trim().toLowerCase();
-      const userEmail = (user?.email || '').toLowerCase();
+    return result;
+  }, [projectOptions, paymentData, normalizeProjectDropdownItem]);
 
-      return result.filter(inv => {
-        const invCreatedBy = (inv.createdBy?._id || inv.createdBy || '').toString();
-        if (userId && invCreatedBy && userId === invCreatedBy) return true;
-        const genBy = (inv.generatedBy || '').toLowerCase();
-        if (userName && genBy.includes(userName)) return true;
-        if (userEmail && genBy.includes(userEmail)) return true;
-        return false;
+  // Compile current page generated invoices with strict deduplication
+  const allInvoices = useMemo(() => {
+    return normalizeInvoiceRows(customInvoices);
+  }, [customInvoices, normalizeInvoiceRows]);
+
+  const paginatedInvoices = allInvoices;
+  const invoiceStats = invoiceStatsState;
+
+  // Export to Excel-compatible CSV for Invoices (fetches all matching invoices on demand)
+  const handleExportInvoices = async () => {
+    let exportList = allInvoices;
+    try {
+      const res = await api.get('/invoices', {
+        params: {
+          limit: 'all',
+          status: invoiceStatusFilter || 'all',
+          search: invoiceSearchTerm || ''
+        }
       });
+      if (Array.isArray(res.data?.items)) {
+        exportList = normalizeInvoiceRows(res.data.items);
+      } else if (Array.isArray(res.data)) {
+        exportList = normalizeInvoiceRows(res.data);
+      }
+    } catch (err) {
+      console.warn('Export invoices fetch fallback to current page:', err);
     }
 
-    return result;
-  }, [customInvoices, paymentData, accountsViewScope, user]);
-
-  // Filter and search invoices
-  const filteredInvoices = useMemo(() => {
-    return allInvoices.filter(inv => {
-      const search = invoiceSearchTerm.toLowerCase();
-      const matchesSearch =
-        !invoiceSearchTerm ||
-        (inv.clientName && inv.clientName.toLowerCase().includes(search)) ||
-        (inv.projectName && inv.projectName.toLowerCase().includes(search)) ||
-        (inv.invoiceNo && inv.invoiceNo.toLowerCase().includes(search)) ||
-        (inv.invoiceType && inv.invoiceType.toLowerCase().includes(search)) ||
-        (inv.generatedBy && inv.generatedBy.toLowerCase().includes(search));
-
-      const matchesStatus = invoiceStatusFilter === 'all' || inv.status === invoiceStatusFilter;
-
-      return matchesSearch && matchesStatus;
-    });
-  }, [allInvoices, invoiceSearchTerm, invoiceStatusFilter]);
-
-  const invoiceTotalPages = Math.ceil(filteredInvoices.length / ITEMS_PER_PAGE);
-  const paginatedInvoices = filteredInvoices.slice(
-    (invoiceCurrentPage - 1) * ITEMS_PER_PAGE,
-    invoiceCurrentPage * ITEMS_PER_PAGE
-  );
-
-  const invoiceStats = useMemo(() => {
-    return {
-      total: allInvoices.length,
-      totalInvoiced: allInvoices.reduce((sum, i) => sum + (i.totalAmount || 0), 0),
-      totalPaid: allInvoices.reduce((sum, i) => sum + (i.paidAmount || 0), 0),
-      pending: allInvoices.reduce((sum, i) => sum + (i.dueAmount || 0), 0)
-    };
-  }, [allInvoices]);
-
-  // Export to Excel-compatible CSV for Invoices
-  const handleExportInvoices = () => {
     const escapeCell = (val) => {
       const str = val === null || val === undefined ? '' : String(val);
       return '"' + str.replace(/"/g, '""') + '"';
     };
     const headers = ['Sr No', 'Invoice No', 'Invoice Type', 'Client Name', 'Project', 'Generated On', 'Generated By', 'Status'];
-    const rows = filteredInvoices.map((inv, idx) => [
+    const rows = exportList.map((inv, idx) => [
       idx + 1,
       inv.invoiceNo,
       inv.invoiceType || (String(inv.invoiceNo).startsWith('PI/') ? 'Proforma Invoice' : 'Tax Invoice'),
@@ -872,6 +786,19 @@ function ClientPayments() {
     additionalTerms: [],
   });
 
+  const fetchServerNextInvoiceNo = async (category = 'tax') => {
+    try {
+      const res = await api.get('/invoices/next-number', { params: { category } });
+      if (res.data?.invoiceNo) {
+        setGenInvoiceForm(prev => (
+          prev.invoiceCategory === category ? { ...prev, invoiceNo: res.data.invoiceNo } : prev
+        ));
+      }
+    } catch (err) {
+      console.warn('Error fetching next invoice number:', err);
+    }
+  };
+
   const handleSwitchInvoiceCategory = (category) => {
     const currentNum = genInvoiceForm.invoiceNo;
     let newNum = currentNum;
@@ -891,6 +818,7 @@ function ClientPayments() {
       invoiceCategory: category,
       invoiceNo: newNum
     }));
+    fetchServerNextInvoiceNo(category);
   };
 
   const handleOpenGenInvoice = (category = 'tax') => {
@@ -925,10 +853,12 @@ function ClientPayments() {
     });
     setShowInvoiceTypeMenu(false);
     setShowGenInvoiceModal(true);
+    ensureProjectOptions();
+    fetchServerNextInvoiceNo(category);
   };
 
   const handleGenInvoicePrefill = (projectId) => {
-    const proj = paymentData.find(p => p._id === projectId);
+    const proj = projectOptions.find(p => p._id === projectId) || paymentData.find(p => p._id === projectId);
     if (!proj) {
       setGenInvoiceForm(f => ({ ...f, prefillProjectId: projectId }));
       return;
@@ -1422,32 +1352,39 @@ ${isDownload ? '' : `
         console.warn('Backend delete invoice warning:', err);
       }
 
-      setCustomInvoices(prev => {
-        const nextList = prev.filter(ci => {
-          const ciNo = String(ci.invoiceNo || '').trim();
-          const ciClean = ciNo.replace(/^INV-PRJPRJ/i, 'INV-PRJ').toLowerCase();
-          const matchNo = (ciNo && targetInvoiceNo && ciNo.toLowerCase() === targetInvoiceNo.toLowerCase()) || 
-                          (ciClean && targetClean && ciClean === targetClean);
-          const matchId = (ci._id && inv._id && String(ci._id) === String(inv._id)) || 
-                          (ci.id && inv.id && String(ci.id) === String(inv.id));
-          return !matchNo && !matchId;
-        });
-        try {
-          localStorage.setItem('generated_invoices_list', JSON.stringify(nextList));
-        } catch (err) {
-          console.error('Error removing invoice:', err);
+      setCustomInvoices(prev => prev.filter(ci => {
+        const ciNo = String(ci.invoiceNo || '').trim();
+        const ciClean = ciNo.replace(/^INV-PRJPRJ/i, 'INV-PRJ').toLowerCase();
+        const matchNo = (ciNo && targetInvoiceNo && ciNo.toLowerCase() === targetInvoiceNo.toLowerCase()) || 
+                        (ciClean && targetClean && ciClean === targetClean);
+        const matchId = (ci._id && inv._id && String(ci._id) === String(inv._id)) || 
+                        (ci.id && inv.id && String(ci.id) === String(inv.id));
+        return !matchNo && !matchId;
+      }));
+      try {
+        const localRaw = JSON.parse(localStorage.getItem('generated_invoices_list') || '[]');
+        if (Array.isArray(localRaw)) {
+          const nextLocal = localRaw.filter(ci => {
+            const ciNo = String(ci.invoiceNo || '').trim();
+            const ciClean = ciNo.replace(/^INV-PRJPRJ/i, 'INV-PRJ').toLowerCase();
+            return ciNo.toLowerCase() !== targetInvoiceNo.toLowerCase() && ciClean !== targetClean;
+          });
+          localStorage.setItem('generated_invoices_list', JSON.stringify(nextLocal));
         }
-        return nextList;
-      });
+      } catch (err) {
+        console.error('Error removing invoice:', err);
+      }
+      fetchInvoicesPage(false);
       alert('Invoice deleted successfully!');
     }
   };
 
   const resolveInvoiceDetails = (payment) => {
     const raw = payment.rawPayment || payment;
+    const lookupList = projectOptions.length > 0 ? projectOptions : paymentData;
     
-    // 1. Find matching project from paymentData
-    const proj = paymentData.find(p => 
+    // 1. Find matching project from loaded options / current page
+    const proj = lookupList.find(p => 
       (raw.prefillProjectId && p._id === raw.prefillProjectId) ||
       (raw._id && p._id === raw._id) ||
       (raw.id && (p.id === raw.id || p.id === String(raw.id).replace(/^INV-/, '') || p.id === String(raw.id).replace(/^INV-PRJPRJ/i, 'PRJ') || p.id === String(raw.id).replace(/^INV-PRJ/i, 'PRJ'))) ||
@@ -1911,6 +1848,7 @@ ${isDownload ? '' : `
 
   const handleRegenerateInvoice = (payment) => {
     setActiveDropdown(null);
+    ensureProjectOptions();
     const form = resolveInvoiceDetails(payment);
     setGenInvoiceForm(form);
     setShowGenInvoiceModal(true);
@@ -1954,7 +1892,7 @@ ${isDownload ? '' : `
       return;
     }
 
-    const selectedProj = paymentData.find(p => p._id === paymentForm.projectId);
+    const selectedProj = projectOptions.find(p => p._id === paymentForm.projectId) || paymentData.find(p => p._id === paymentForm.projectId);
     if (!selectedProj) return;
 
     setAddingPayment(true);
@@ -2667,7 +2605,10 @@ ${isDownload ? '' : `
 
           {activeTab === 'payments' && canCreate && (
             <button
-              onClick={() => setIsPaymentModalOpen(true)}
+              onClick={() => {
+                ensureProjectOptions();
+                setIsPaymentModalOpen(true);
+              }}
               style={{
                 padding: '6px 12px',
                 border: 'none',
@@ -3150,7 +3091,7 @@ ${isDownload ? '' : `
                 fontWeight: 500,
                 margin: 0
               }}>
-                Showing {((currentPage - 1) * ITEMS_PER_PAGE) + 1} to {Math.min(currentPage * ITEMS_PER_PAGE, filteredData.length)} of {filteredData.length} results
+                Showing {((currentPage - 1) * ITEMS_PER_PAGE) + 1} to {Math.min(currentPage * ITEMS_PER_PAGE, paymentTotal)} of {paymentTotal} results
               </p>
 
               <div style={{ display: 'flex', gap: '6px' }}>
@@ -3675,7 +3616,7 @@ ${isDownload ? '' : `
                 fontWeight: 500,
                 margin: 0
               }}>
-                Showing {((invoiceCurrentPage - 1) * ITEMS_PER_PAGE) + 1} to {Math.min(invoiceCurrentPage * ITEMS_PER_PAGE, filteredInvoices.length)} of {filteredInvoices.length} results
+                Showing {((invoiceCurrentPage - 1) * ITEMS_PER_PAGE) + 1} to {Math.min(invoiceCurrentPage * ITEMS_PER_PAGE, invoiceTotal)} of {invoiceTotal} results
               </p>
 
               <div style={{ display: 'flex', gap: '6px' }}>
@@ -4359,7 +4300,7 @@ ${isDownload ? '' : `
                     onChange={e => handleGenInvoicePrefill(e.target.value)}
                   >
                     <option value="">— Select a project —</option>
-                    {paymentData.map(proj => (
+                    {(projectOptions.length > 0 ? projectOptions : paymentData).map(proj => (
                       <option key={proj._id} value={proj._id}>
                         {proj.id} — {proj.projectName} ({proj.clientName})
                       </option>
@@ -5010,8 +4951,10 @@ ${isDownload ? '' : `
                     // Switch to Invoices tab and reset search & page so the new invoice is immediately visible at the top
                     handleTabSwitch('invoices');
                     setInvoiceSearchTerm('');
+                    setDebouncedInvoiceSearchTerm('');
                     setInvoiceCurrentPage(1);
                     setInvoiceStatusFilter('all');
+                    fetchInvoicesPage(false);
 
                     handlePrintGeneratedInvoice({ ...genInvoiceForm, invoiceNo: finalInvNo, generatedBy: genByStr, generatedOn: genOnStr, additionalTerms: cleanedTerms }, true);
                     setShowGenInvoiceModal(false);
@@ -5114,14 +5057,14 @@ ${isDownload ? '' : `
                       required
                     >
                       <option value="">Select a project...</option>
-                      {paymentData.map(proj => (
+                      {(projectOptions.length > 0 ? projectOptions : paymentData).map(proj => (
                         <option key={proj._id} value={proj._id}>
                           {proj.id} - {proj.projectName} ({proj.clientName})
                         </option>
                       ))}
                     </select>
                     {paymentForm.projectId && (() => {
-                      const selectedProj = paymentData.find(p => p._id === paymentForm.projectId);
+                      const selectedProj = projectOptions.find(p => p._id === paymentForm.projectId) || paymentData.find(p => p._id === paymentForm.projectId);
                       if (!selectedProj) return null;
                       const dueAmount = Math.max(0, selectedProj.totalAmount - selectedProj.paidAmount);
                       const paidPct = selectedProj.totalAmount > 0 ? Math.round((selectedProj.paidAmount / selectedProj.totalAmount) * 100) : 0;

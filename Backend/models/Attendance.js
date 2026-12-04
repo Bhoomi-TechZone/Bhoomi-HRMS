@@ -143,5 +143,7 @@ const attendanceSchema = new mongoose.Schema({
 
 // Compound index to ensure one attendance record per employee per day
 attendanceSchema.index({ employee: 1, date: 1 }, { unique: true });
+// Index for fast paginated attendance list sorting and date filtering
+attendanceSchema.index({ date: -1, loginTime: -1 });
 
 module.exports = mongoose.model('Attendance', attendanceSchema);

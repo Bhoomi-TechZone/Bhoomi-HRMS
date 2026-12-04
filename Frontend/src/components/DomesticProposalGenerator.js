@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import mammoth from 'mammoth';
@@ -408,7 +409,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             setClientMode(p.client ? 'select' : 'manual');
         } catch (err) {
             console.error('Error fetching proposal:', err);
-            alert('Error loading proposal data');
+            alert(getProfessionalErrorMessage(err, 'Unable to load proposal details right now. Please try again.'));
             setIsLoadingProposal(false);
         }
     }, [proposalId]);
@@ -418,10 +419,8 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             setIsLoadingProposal(true);
             fetchData();
             if (proposalId) {
-                fetchProposal().then(() => {
-                    setTimeout(() => {
-                        setIsLoadingProposal(false);
-                    }, 600);
+                fetchProposal().finally(() => {
+                    setIsLoadingProposal(false);
                 });
             } else {
                 setForm({
@@ -595,7 +594,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             await new Promise(res => setTimeout(res, 500));
         } catch (err) {
             console.error('Error parsing DOCX file:', err);
-            alert('Failed to parse the DOCX file: ' + (err.message || 'Unknown error'));
+            alert('Unable to read this Word document. Please ensure it is a valid .docx file and try again.');
         } finally {
             setIsParsingDocx(false);
             if (docxInputRef.current) docxInputRef.current.value = '';
@@ -1487,7 +1486,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             }
         } catch (error) {
             console.error('PDF generation error:', error);
-            alert('Error generating PDF: ' + (error?.message || 'Unknown error'));
+            alert('Unable to generate the proposal PDF right now. Please try again.');
         } finally {
             setIsGeneratingPdf(false);
         }
@@ -1554,7 +1553,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             if (onSuccess) onSuccess(savedProposal);
             if (onClose) onClose();
         } catch (err) {
-            alert('Error: ' + (err.response?.data?.message || err.message));
+            alert(getProfessionalErrorMessage(err, 'Unable to save the proposal right now. Please try again.'));
         }
         setSaving(false);
     };
@@ -1571,7 +1570,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             if (onSuccess) onSuccess(savedProposal);
             if (onClose) onClose();
         } catch (err) {
-            alert('Error saving proposal: ' + (err.response?.data?.message || err.message));
+            alert(getProfessionalErrorMessage(err, 'Unable to save the proposal right now. Please try again.'));
         }
         setSaving(false);
     };

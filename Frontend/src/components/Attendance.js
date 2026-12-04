@@ -4,6 +4,7 @@ import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
 import { Camera, XCircle, Loader2 } from 'lucide-react';
 import { getBreakExceededSeconds, formatExceededTime } from '../utils/breakUtils';
+import { getProfessionalErrorMessage } from '../utils/errorMessage';
 
 const HoverSelfie = ({ record, type, fetchEmployeeSelfie, formatTime }) => {
   const [show, setShow] = useState(false);
@@ -196,6 +197,8 @@ function Attendance() {
   const [attendance, setAttendance] = useState([]);
   const [loading, setLoading] = useState(true);
   const [currentPage, setCurrentPage] = useState(1);
+  const [totalRecords, setTotalRecords] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
   const itemsPerPage = 10;
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -253,8 +256,8 @@ function Attendance() {
   const [detailMonth, setDetailMonth] = useState(new Date().getMonth() + 1);
   const [detailYear, setDetailYear] = useState(new Date().getFullYear());
 
-  // Last 6-months attendance for sparklines
-  const [sparklineAttendance, setSparklineAttendance] = useState([]);
+  // Last 6-months aggregated attendance counts for sparklines
+  const [sparklineMonths, setSparklineMonths] = useState([]);
 
   // Edit attendance state
   const [showEditModal, setShowEditModal] = useState(false);
@@ -377,6 +380,12 @@ function Attendance() {
         setLoading(true);
       }
       const params = new URLSearchParams();
+      params.append('page', String(filters.page || 1));
+      params.append('limit', String(itemsPerPage));
+
+      if (filters.search && String(filters.search).trim()) {
+        params.append('search', String(filters.search).trim());
+      }
 
       if (filters.startDate && filters.endDate) {
         params.append('startDate', filters.startDate);
@@ -389,20 +398,17 @@ function Attendance() {
         params.append('endDate', monthEnd);
       }
 
-      const queryString = params.toString();
-      const url = queryString ? `/attendance?${queryString}` : '/attendance';
+      const url = `/attendance?${params.toString()}`;
       const response = await api.get(url);
-      const sorted = response.data.slice().sort((a, b) => {
-        const dateA = new Date(a.date || a.loginTime || 0);
-        const dateB = new Date(b.date || b.loginTime || 0);
-        if (dateA.getTime() !== dateB.getTime()) {
-          return dateB - dateA;
-        }
-        const timeA = new Date(a.loginTime || a.logoutTime || 0);
-        const timeB = new Date(b.loginTime || b.logoutTime || 0);
-        return timeB - timeA;
-      });
-      setAttendance(sorted);
+      if (response.data && Array.isArray(response.data.records)) {
+        setAttendance(response.data.records);
+        setTotalRecords(response.data.total ?? response.data.records.length);
+        setTotalPages(response.data.totalPages ?? 1);
+      } else if (Array.isArray(response.data)) {
+        setAttendance(response.data);
+        setTotalRecords(response.data.length);
+        setTotalPages(Math.max(1, Math.ceil(response.data.length / itemsPerPage)));
+      }
     } catch (error) {
       console.error('Error fetching attendance:', error);
     } finally {
@@ -410,11 +416,31 @@ function Attendance() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [canReadAttendance, itemsPerPage]);
 
   useEffect(() => {
-    fetchAttendance();
+    fetchAttendance({ page: 1 });
   }, [fetchAttendance]);
+
+  const isFirstSearchEffect = useRef(true);
+  useEffect(() => {
+    if (isFirstSearchEffect.current) {
+      isFirstSearchEffect.current = false;
+      return;
+    }
+    const timer = setTimeout(() => {
+      setCurrentPage(1);
+      fetchAttendance({
+        page: 1,
+        startDate: appliedStartDate,
+        endDate: appliedEndDate,
+        month: appliedMonth,
+        year: appliedYear,
+        search: searchQuery
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!canReadAttendance) return;
@@ -425,16 +451,12 @@ function Attendance() {
         setStatsType(res.data.type || 'today');
       })
       .catch(err => console.error('Error fetching today stats:', err));
-  }, []);
+  }, [canReadAttendance]);
 
   useEffect(() => {
     if (!canReadAttendance) return;
-    const now = new Date();
-    const start = new Date(now.getFullYear(), now.getMonth() - 5, 1);
-    const end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-    const fmt = d => d.toISOString().slice(0, 10);
-    api.get(`/attendance?startDate=${fmt(start)}&endDate=${fmt(end)}`)
-      .then(res => setSparklineAttendance(res.data))
+    api.get('/attendance/sparkline-stats')
+      .then(res => setSparklineMonths(res.data?.months || []))
       .catch(err => console.error('Error fetching sparkline data:', err));
   }, [isAdmin, canReadAttendance]);
 
@@ -509,42 +531,34 @@ function Attendance() {
     };
   }, [showLegendPopover]);
 
-  // Sparkline data — last 6 months
+  // Sparkline data — last 6 months (from aggregated backend endpoint)
   const sparklineData = useMemo(() => {
-    const now = new Date();
-    const months = Array.from({ length: 6 }, (_, i) => {
-      const d = new Date(now.getFullYear(), now.getMonth() - (5 - i), 1);
-      return { year: d.getFullYear(), month: d.getMonth() };
-    });
-    const countFor = filterFn =>
-      months.map(({ year, month }) =>
-        sparklineAttendance.filter(r => {
-          const d = new Date(r.date);
-          return d.getFullYear() === year && d.getMonth() === month && filterFn(r);
-        }).length
-      );
+    if (!sparklineMonths || sparklineMonths.length === 0) {
+      return {
+        present: [0, 0, 0, 0, 0, 0],
+        absent: [0, 0, 0, 0, 0, 0],
+        total: [0, 0, 0, 0, 0, 0],
+      };
+    }
     return {
-      present: countFor(r => r.loginTime),
-      absent: countFor(r => !r.loginTime),
-      total: countFor(() => true),
+      present: sparklineMonths.map(m => m.present || 0),
+      absent: sparklineMonths.map(m => m.absent || 0),
+      total: sparklineMonths.map(m => m.total || 0),
     };
-  }, [sparklineAttendance]);
+  }, [sparklineMonths]);
 
   // Previous month stats for trend comparison
   const prevMonthStats = useMemo(() => {
-    const now = new Date();
-    const year = now.getMonth() === 0 ? now.getFullYear() - 1 : now.getFullYear();
-    const month = now.getMonth() === 0 ? 11 : now.getMonth() - 1;
-    const prev = sparklineAttendance.filter(r => {
-      const d = new Date(r.date);
-      return d.getFullYear() === year && d.getMonth() === month;
-    });
+    if (!sparklineMonths || sparklineMonths.length < 2) {
+      return { present: 0, absent: 0, total: 0 };
+    }
+    const prev = sparklineMonths[sparklineMonths.length - 2];
     return {
-      present: prev.filter(r => r.loginTime).length,
-      absent: prev.filter(r => !r.loginTime).length,
-      total: prev.length,
+      present: prev.present || 0,
+      absent: prev.absent || 0,
+      total: prev.total || 0,
     };
-  }, [sparklineAttendance]);
+  }, [sparklineMonths]);
 
   // Trend helpers
   const calcChange = (cur, prev) => {
@@ -603,44 +617,22 @@ function Attendance() {
     );
   };
 
-  // Pagination logic
-  // First filter by search query
-  const filteredAttendance = useMemo(() => {
-    if (!searchQuery.trim()) return attendance;
-
-    const query = searchQuery.toLowerCase();
-    return attendance.filter(record => {
-      const employee = record.employee;
-      if (!employee) return false;
-
-      // Search by name
-      const fullName = `${employee.firstName || ''} ${employee.lastName || ''}`.toLowerCase();
-      if (fullName.includes(query)) return true;
-
-      // Search by employee ID
-      if (employee.employeeId && employee.employeeId.toLowerCase().includes(query)) return true;
-
-      // Search by designation
-      if (employee.designation && employee.designation.toLowerCase().includes(query)) return true;
-
-      return false;
-    });
-  }, [attendance, searchQuery]);
-
-  const indexOfLastItem = currentPage * itemsPerPage;
-  const indexOfFirstItem = indexOfLastItem - itemsPerPage;
-  const currentAttendance = filteredAttendance.slice(indexOfFirstItem, indexOfLastItem);
-  const totalPages = Math.ceil(filteredAttendance.length / itemsPerPage);
+  // Server-paginated records for current page
+  const currentAttendance = attendance;
 
   const handlePageChange = (pageNumber) => {
+    if (pageNumber < 1 || pageNumber > totalPages || pageNumber === currentPage) return;
     setCurrentPage(pageNumber);
+    fetchAttendance({
+      page: pageNumber,
+      startDate: appliedStartDate,
+      endDate: appliedEndDate,
+      month: appliedMonth,
+      year: appliedYear,
+      search: searchQuery
+    });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
-
-  // Reset to page 1 when attendance data changes
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [attendance.length]);
 
   const handleFilter = () => {
     if (startDate && endDate) {
@@ -648,13 +640,15 @@ function Attendance() {
       setAppliedEndDate(endDate);
       setAppliedMonth('');
       setAppliedYear('');
-      fetchAttendance({ startDate, endDate });
+      setCurrentPage(1);
+      fetchAttendance({ page: 1, startDate, endDate, search: searchQuery });
     } else if (!startDate && !endDate) {
       setAppliedStartDate('');
       setAppliedEndDate('');
       setAppliedMonth(selectedMonth);
       setAppliedYear(selectedYear);
-      fetchAttendance({ month: selectedMonth, year: selectedYear });
+      setCurrentPage(1);
+      fetchAttendance({ page: 1, month: selectedMonth, year: selectedYear, search: searchQuery });
     } else {
       alert('Please select both start date and end date');
     }
@@ -667,9 +661,11 @@ function Attendance() {
     setAppliedEndDate('');
     setAppliedMonth('');
     setAppliedYear('');
+    setSearchQuery('');
     setSelectedMonth(new Date().getMonth() + 1);
     setSelectedYear(new Date().getFullYear());
-    fetchAttendance();
+    setCurrentPage(1);
+    fetchAttendance({ page: 1 });
   };
 
   // Run the missed-checkout cron immediately (Admin only)
@@ -700,7 +696,7 @@ function Attendance() {
       });
 
       // Refresh attendance list so changes show immediately
-      await fetchAttendance({ month: appliedMonth || selectedMonth, year: appliedYear || selectedYear }, false);
+      await fetchAttendance({ page: currentPage, startDate: appliedStartDate, endDate: appliedEndDate, month: appliedMonth || selectedMonth, year: appliedYear || selectedYear, search: searchQuery }, false);
     } catch (err) {
       setCronResult({
         success: false,
@@ -908,36 +904,39 @@ function Attendance() {
     if (!canReadAttendance) return;
     setLoadingDetails(true);
     setShowDetailedModal(true);
-    // Set current month/year when opening modal
-    setDetailMonth(selectedMonth);
-    setDetailYear(selectedYear);
+    // Fetch only the selected month's records; if no month is selected, fetch overall records
+    const hasMonth = selectedMonth !== '' && selectedMonth !== null && selectedMonth !== undefined;
+    const targetMonth = hasMonth ? selectedMonth : '';
+    const targetYear = selectedYear || new Date().getFullYear();
+    setDetailMonth(targetMonth);
+    setDetailYear(targetYear);
 
     try {
       const response = await api.get(`/attendance/employee-details/${employeeId}`, {
-        params: { month: selectedMonth, year: selectedYear }
+        params: hasMonth ? { month: targetMonth, year: targetYear } : {}
       });
       setDetailedData(response.data);
     } catch (error) {
       console.error('Error fetching detailed attendance:', error);
-      const errorMessage = error.response?.data?.message || 'Error loading attendance details. Please try again.';
-      alert(errorMessage);
+      alert(getProfessionalErrorMessage(error, 'Unable to load attendance details right now. Please try again.'));
       setShowDetailedModal(false);
     } finally {
       setLoadingDetails(false);
     }
   };
 
-  // Fetch attendance details for selected month
+  // Fetch attendance details for selected month (or overall when month is empty)
   const fetchDetailedAttendance = async (employeeId, month, year) => {
     setLoadingDetails(true);
     try {
+      const hasMonth = month !== '' && month !== null && month !== undefined;
       const response = await api.get(`/attendance/employee-details/${employeeId}`, {
-        params: { month, year }
+        params: hasMonth ? { month, year } : {}
       });
       setDetailedData(response.data);
     } catch (error) {
       console.error('Error fetching detailed attendance:', error);
-      alert(error.response?.data?.message || 'Error loading attendance details');
+      alert(getProfessionalErrorMessage(error, 'Unable to load attendance details right now. Please try again.'));
     } finally {
       setLoadingDetails(false);
     }
@@ -947,23 +946,25 @@ function Attendance() {
   const handleDetailMonthChange = (month, year) => {
     setDetailMonth(month);
     setDetailYear(year);
-    if (detailedData?.employee?.employeeId) {
+    if (detailedData?.employee?._id) {
       fetchDetailedAttendance(detailedData.employee._id, month, year);
     }
   };
 
   // Handle inline status change for Week Off days
-  const handleWeekOffStatusChange = async (dayString, newStatus) => {
+  const handleWeekOffStatusChange = async (dayIdentifier, newStatus) => {
     if (!canUpdateAttendance || !detailedData || !detailedData.employee) return;
     try {
-      // dayString is like "1", "2", we need to format it to YYYY-MM-DD
-      const recordDate = new Date(detailYear, detailMonth - 1, parseInt(dayString));
-      const formattedDate = `${recordDate.getFullYear()}-${String(recordDate.getMonth() + 1).padStart(2, '0')}-${String(recordDate.getDate()).padStart(2, '0')}`;
+      let formattedDate;
+      if (typeof dayIdentifier === 'string' && dayIdentifier.includes('-')) {
+        formattedDate = dayIdentifier;
+      } else {
+        const recordDate = new Date(detailYear, (detailMonth || 1) - 1, parseInt(dayIdentifier, 10));
+        formattedDate = `${recordDate.getFullYear()}-${String(recordDate.getMonth() + 1).padStart(2, '0')}-${String(recordDate.getDate()).padStart(2, '0')}`;
+      }
 
       // Convert "Present" or "Absent" to lowercase for the API, keep "Week Off" logic safe
       const apiStatus = newStatus.toLowerCase();
-
-      // The backend now supports reverting to Week Off by deleting the manual attendance record.
 
       await api.put('/attendance/update-status', {
         employeeId: detailedData.employee._id,
@@ -975,18 +976,29 @@ function Attendance() {
       // Refetch to get the updated detailed data
       fetchDetailedAttendance(detailedData.employee._id, detailMonth, detailYear);
       if (typeof fetchAttendance === 'function') {
-        fetchAttendance();
+        fetchAttendance({
+          page: currentPage,
+          startDate: appliedStartDate,
+          endDate: appliedEndDate,
+          month: appliedMonth,
+          year: appliedYear,
+          search: searchQuery
+        }, false);
       }
     } catch (error) {
       console.error('Error updating week off status:', error);
-      alert(error.response?.data?.message || 'Error updating status');
+      alert(getProfessionalErrorMessage(error, 'Unable to update attendance status right now. Please try again.'));
     }
   };
 
   // Export employee attendance to Excel
   const handleExportEmployeeAttendance = async () => {
     if (!detailedData?.employee?._id) {
-      alert('No employee data available to export');
+      alert('No employee data available to export.');
+      return;
+    }
+    if (!detailMonth) {
+      alert('Please select a specific month to export the monthly attendance sheet.');
       return;
     }
 
@@ -1189,10 +1201,12 @@ function Attendance() {
 
       // Refetch on error to ensure data consistency
       fetchAttendance({
+        page: currentPage,
         startDate: appliedStartDate,
         endDate: appliedEndDate,
         month: appliedMonth,
         year: appliedYear,
+        search: searchQuery
       }, false); // Don't show loading on error refetch
     }
   };
@@ -1255,10 +1269,12 @@ function Attendance() {
 
       // Refetch on error to ensure data consistency
       fetchAttendance({
+        page: currentPage,
         startDate: appliedStartDate,
         endDate: appliedEndDate,
         month: appliedMonth,
         year: appliedYear,
+        search: searchQuery
       }, false);
     }
   };
@@ -1404,10 +1420,12 @@ function Attendance() {
 
       // Refetch on error to ensure data consistency
       fetchAttendance({
+        page: currentPage,
         startDate: appliedStartDate,
         endDate: appliedEndDate,
         month: appliedMonth,
         year: appliedYear,
+        search: searchQuery
       }, false); // Don't show loading on error refetch
     }
   };
@@ -2211,7 +2229,7 @@ function Attendance() {
                   color: '#64748b',
                   fontWeight: 500
                 }}>
-                  Found {filteredAttendance.length} record{filteredAttendance.length !== 1 ? 's' : ''}
+                  Found {totalRecords} record{totalRecords !== 1 ? 's' : ''}
                 </div>
               )}
             </div>
@@ -2312,7 +2330,7 @@ function Attendance() {
                     </label>
                     <select
                       value={selectedMonth}
-                      onChange={(e) => setSelectedMonth(parseInt(e.target.value))}
+                      onChange={(e) => setSelectedMonth(e.target.value ? parseInt(e.target.value, 10) : '')}
                       style={{
                         width: '100%',
                         padding: '8px 12px',
@@ -2323,6 +2341,7 @@ function Attendance() {
                         fontFamily: "'Inter', 'Poppins', 'Segoe UI', sans-serif",
                       }}
                     >
+                      <option value="">All Months</option>
                       {months.map(month => (
                         <option key={month.value} value={month.value}>
                           {month.label}
@@ -2556,7 +2575,7 @@ function Attendance() {
                 prev: prevMonthStats.absent, color: '#ef4444', spark: sparklineData.absent,
                 clickType: canClickStatCards ? 'absent' : null
               },
-              { label: 'Total Records', value: attendance.length, prev: prevMonthStats.total, color: '#667eea', spark: sparklineData.total, clickType: null },
+              { label: 'Total Records', value: totalRecords, prev: prevMonthStats.total, color: '#667eea', spark: sparklineData.total, clickType: null },
             ].map(({ label, value, prev, color, spark, clickType }) => {
               const trend = calcChange(value, prev);
               const up = isUp(value, prev);
@@ -2715,7 +2734,7 @@ function Attendance() {
             }}
           >
             <div style={{ fontSize: "12px", color: "#94a3b8", fontWeight: 600 }}>
-              Showing {attendance.length} {attendance.length === 1 ? 'record' : 'records'}
+              Showing {attendance.length} of {totalRecords} {totalRecords === 1 ? 'record' : 'records'}
             </div>
 
             <div style={{ position: "relative", display: "inline-block" }}>
@@ -3686,7 +3705,7 @@ function Attendance() {
                 </label>
                 <select
                   value={detailMonth}
-                  onChange={(e) => handleDetailMonthChange(parseInt(e.target.value), detailYear)}
+                  onChange={(e) => handleDetailMonthChange(e.target.value ? parseInt(e.target.value, 10) : '', detailYear)}
                   style={{
                     padding: '8px 12px',
                     border: '1px solid #e2e8f0',
@@ -3700,13 +3719,15 @@ function Attendance() {
                     fontFamily: "'Inter', sans-serif",
                   }}
                 >
+                  <option value="">All Months (Overall)</option>
                   {months.map(m => (
                     <option key={m.value} value={m.value}>{m.label}</option>
                   ))}
                 </select>
                 <select
                   value={detailYear}
-                  onChange={(e) => handleDetailMonthChange(detailMonth, parseInt(e.target.value))}
+                  disabled={!detailMonth}
+                  onChange={(e) => handleDetailMonthChange(detailMonth, parseInt(e.target.value, 10))}
                   style={{
                     padding: '8px 12px',
                     border: '1px solid #e2e8f0',
@@ -3714,8 +3735,9 @@ function Attendance() {
                     fontSize: '13px',
                     fontWeight: 500,
                     color: '#0f172a',
-                    background: '#fff',
-                    cursor: 'pointer',
+                    background: !detailMonth ? '#f1f5f9' : '#fff',
+                    cursor: !detailMonth ? 'not-allowed' : 'pointer',
+                    opacity: !detailMonth ? 0.65 : 1,
                     outline: 'none',
                     fontFamily: "'Inter', sans-serif",
                   }}
@@ -3869,7 +3891,10 @@ function Attendance() {
                       <tbody>
                         {detailedData.dailyBreakdown && detailedData.dailyBreakdown.length > 0 ? (
                           detailedData.dailyBreakdown.map((day, index) => {
-                            const dayOfWeek = new Date(detailYear, detailMonth - 1, day.day).getDay();
+                            const rowDateObj = day.date
+                              ? new Date(`${day.date}T00:00:00`)
+                              : new Date(detailYear, (detailMonth || 1) - 1, day.day);
+                            const dayOfWeek = rowDateObj.getDay();
                             const woCount = detailedData?.shiftInfo?.weekoff ?? 1;
                             const isDayWeekOff = Boolean(
                               day.isWeekOff ||
@@ -3880,7 +3905,7 @@ function Attendance() {
                             );
                             return (
                             <tr
-                              key={day.day}
+                              key={day.date || `${day.day}-${index}`}
                               style={{
                                 background: index % 2 === 0 ? '#fff' : '#f8fafc',
                                 transition: 'all 0.2s',
@@ -3917,7 +3942,7 @@ function Attendance() {
                               }}>
                                 <div>
                                   <span>
-                                    {day.day} {months.find(m => m.value === detailMonth)?.label} {detailYear}, {['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date(detailYear, detailMonth - 1, day.day).getDay()]}
+                                    {rowDateObj.getDate()} {months.find(m => m.value === rowDateObj.getMonth() + 1)?.label} {rowDateObj.getFullYear()}, {['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][dayOfWeek]}
                                   </span>
                                 </div>
                                 {day.editReason && (
@@ -4061,7 +4086,7 @@ function Attendance() {
                                     {isDayWeekOff && canUpdateAttendance ? (
                                       <WeekOffDropdown
                                         currentStatus={day.status}
-                                        onChange={(status) => handleWeekOffStatusChange(day.day, status)}
+                                        onChange={(status) => handleWeekOffStatusChange(day.date || day.day, status)}
                                       />
                                     ) : (
                                       <span>{day.status || 'N/A'}</span>

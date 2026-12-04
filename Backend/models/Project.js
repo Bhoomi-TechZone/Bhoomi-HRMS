@@ -179,6 +179,11 @@ const projectSchema = new mongoose.Schema({
   timestamps: true
 });
 
+projectSchema.index({ createdAt: -1 });
+projectSchema.index({ assignedEmployees: 1, createdAt: -1 });
+projectSchema.index({ createdBy: 1, createdAt: -1 });
+projectSchema.index({ paymentStatus: 1, createdAt: -1 });
+
 // Generate projectId before saving
 projectSchema.pre('save', async function(next) {
   if (!this.projectId && this.isNew) {

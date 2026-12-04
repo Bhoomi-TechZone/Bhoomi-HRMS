@@ -7,6 +7,7 @@ const mammoth = require('mammoth');
 const ProposalTemplate = require('../models/ProposalTemplate');
 const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
+const { sendErrorResponse } = require('../utils/errorResponse');
 
 // Normalize bracket/custom placeholder syntax to {{key}} format
 function normalizePlaceholders(html) {
@@ -198,7 +199,7 @@ router.get('/', auth, checkPermission('proposals', 'read'), async (req, res) => 
         res.json(templates);
     } catch (error) {
         console.error('Error fetching templates:', error);
-        res.status(500).json({ message: 'Error fetching templates' });
+        return sendErrorResponse(res, error, 'Unable to load proposal templates');
     }
 });
 
@@ -240,7 +241,7 @@ router.post('/', auth, checkPermission('proposals', 'create'), upload.single('te
                 console.error('Error deleting uploaded file:', unlinkError);
             }
         }
-        res.status(500).json({ message: 'Error creating template' });
+        return sendErrorResponse(res, error, 'Unable to create proposal template');
     }
 });
 
@@ -282,7 +283,7 @@ router.put('/:id', auth, checkPermission('proposals', 'update'), upload.single('
         res.json(template);
     } catch (error) {
         console.error('Error updating template:', error);
-        res.status(500).json({ message: 'Error updating template' });
+        return sendErrorResponse(res, error, 'Unable to update proposal template');
     }
 });
 
@@ -298,7 +299,7 @@ router.post('/:id/convert', auth, checkPermission('proposals', 'update'), async 
         res.json({ message: 'Converted successfully', content: extracted });
     } catch (error) {
         console.error('Conversion error:', error);
-        res.status(500).json({ message: 'Conversion failed: ' + error.message });
+        return sendErrorResponse(res, error, 'Unable to convert template file');
     }
 });
 
@@ -323,7 +324,7 @@ router.delete('/:id', auth, checkPermission('proposals', 'delete'), async (req, 
         res.json({ message: 'Template deleted successfully' });
     } catch (error) {
         console.error('Error deleting template:', error);
-        res.status(500).json({ message: 'Error deleting template' });
+        return sendErrorResponse(res, error, 'Unable to delete proposal template');
     }
 });
 
@@ -350,7 +351,9 @@ router.get('/:id/download', auth, checkPermission('proposals', 'read'), async (r
         res.download(template.filePath, template.fileName);
     } catch (error) {
         console.error('Error downloading template:', error);
-        res.status(500).json({ message: 'Error downloading template' });
+        if (!res.headersSent) {
+            return sendErrorResponse(res, error, 'Unable to download proposal template');
+        }
     }
 });
 

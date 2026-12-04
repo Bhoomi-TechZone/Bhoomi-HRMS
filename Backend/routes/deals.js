@@ -173,7 +173,7 @@ function filterActivitiesForUser(activities, user, hasFullAccess, viewScope = 'p
 // Get all deals (with optional filtering and role isolation)
 router.get('/', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -228,7 +228,7 @@ router.get('/', auth, async (req, res) => {
         query.$or = orConditions;
       } else if (viewScope === 'team') {
         teamUserIds = await getTeamUserIds(user._id);
-        teamUsers = await User.find({ _id: { $in: teamUserIds } }).select('firstName lastName email officialEmail');
+        teamUsers = await User.find({ _id: { $in: teamUserIds } }).select('firstName lastName email officialEmail').lean();
         const teamFullNames = teamUsers.map(u => `${u.firstName || ''} ${u.lastName || ''}`.trim()).filter(Boolean);
         const teamEmails = teamUsers.map(u => (u.email || '').toLowerCase().trim()).filter(Boolean);
         const teamOfficialEmails = teamUsers.map(u => (u.officialEmail || '').toLowerCase().trim()).filter(Boolean);
@@ -269,17 +269,32 @@ router.get('/', auth, async (req, res) => {
       query.source = req.query.source;
     }
 
+    const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 50));
+    const skip = (pageNum - 1) * limitNum;
+
     try {
-      const deals = await Deal.find(query)
-        .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department phone alternatePhone isActive role')
+      let dealsQuery = Deal.find(query)
+        .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department isActive')
         .populate('createdBy', 'firstName lastName email')
-        .populate('relatedLead', 'phone contactNumber requirement requirements notes history')
-        .populate('relatedMetaLead', 'phone notes businessCategory fieldData')
-        .sort({ createdAt: -1 });
+        .populate('relatedLead', 'phone contactNumber requirement')
+        .populate('relatedMetaLead', 'phone businessCategory')
+        .sort({ createdAt: -1 })
+        .allowDiskUse(true)
+        .lean();
+
+      if (hasPagination) {
+        dealsQuery = dealsQuery.skip(skip).limit(limitNum);
+      }
+
+      const [deals, total] = await Promise.all([
+        dealsQuery,
+        hasPagination ? Deal.countDocuments(query) : Promise.resolve(0)
+      ]);
 
       const sanitizedDeals = (!isAdmin && viewScope !== 'public' && Array.isArray(deals))
-        ? deals.map(d => {
-          const dObj = d.toObject ? d.toObject() : { ...d };
+        ? deals.map(dObj => {
           if (dObj.activities) {
             dObj.activities = filterActivitiesForUser(dObj.activities, user, hasFullAccess, viewScope, teamUserIds);
           }
@@ -287,18 +302,42 @@ router.get('/', auth, async (req, res) => {
         })
         : deals;
 
+      if (hasPagination) {
+        return res.json({
+          records: sanitizedDeals || [],
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.max(1, Math.ceil(total / limitNum))
+        });
+      }
+
       res.json(sanitizedDeals || []);
     } catch (popError) {
-      const unpopulated = await Deal.find(query).sort({ createdAt: -1 });
+      let unpopQuery = Deal.find(query).sort({ createdAt: -1 }).allowDiskUse(true).lean();
+      if (hasPagination) {
+        unpopQuery = unpopQuery.skip(skip).limit(limitNum);
+      }
+      const unpopulated = await unpopQuery;
       const sanitizedDeals = (!isAdmin && viewScope !== 'public' && Array.isArray(unpopulated))
-        ? unpopulated.map(d => {
-          const dObj = d.toObject ? d.toObject() : { ...d };
+        ? unpopulated.map(dObj => {
           if (dObj.activities) {
             dObj.activities = filterActivitiesForUser(dObj.activities, user, hasFullAccess, viewScope, teamUserIds);
           }
           return dObj;
         })
         : unpopulated;
+
+      if (hasPagination) {
+        const total = await Deal.countDocuments(query);
+        return res.json({
+          records: sanitizedDeals || [],
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.max(1, Math.ceil(total / limitNum))
+        });
+      }
       res.json(sanitizedDeals || []);
     }
   } catch (error) {
@@ -310,7 +349,7 @@ router.get('/', auth, async (req, res) => {
 // Get single deal by ID
 router.get('/:id', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -326,9 +365,10 @@ router.get('/:id', auth, async (req, res) => {
         .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department phone alternatePhone isActive role')
         .populate('createdBy', 'firstName lastName email')
         .populate('relatedLead', 'phone contactNumber requirement requirements notes history')
-        .populate('relatedMetaLead', 'phone notes businessCategory fieldData');
+        .populate('relatedMetaLead', 'phone notes businessCategory fieldData')
+        .lean();
     } catch (e) {
-      deal = await Deal.findById(req.params.id);
+      deal = await Deal.findById(req.params.id).lean();
     }
 
     if (!deal) {
@@ -364,7 +404,7 @@ router.get('/:id', auth, async (req, res) => {
 // Create new deal
 router.post('/', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -476,7 +516,7 @@ router.post('/', auth, async (req, res) => {
 // Update deal
 router.put('/:id', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -671,7 +711,7 @@ router.put('/:id', auth, async (req, res) => {
 // Bulk delete deals
 router.post('/bulk-delete', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) return res.status(401).json({ message: 'User not found' });
     const { hasDelete, hasFullAccess, isAdmin } = checkAccess(user);
     if (!hasDelete) return res.status(403).json({ message: 'Access denied. Delete permission required.' });
@@ -748,7 +788,7 @@ router.post('/bulk-delete', auth, async (req, res) => {
 // Bulk assign deals to a new salesOwner
 router.post('/bulk-assign-owner', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) return res.status(401).json({ message: 'User not found' });
     const { hasUpdate, hasFullAccess, isAdmin } = checkAccess(user);
     if (!hasUpdate && !isAdmin) return res.status(403).json({ message: 'Access denied. Update permission required.' });
@@ -825,7 +865,7 @@ router.post('/bulk-assign-owner', auth, async (req, res) => {
 // Delete deal
 router.delete('/:id', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -879,7 +919,7 @@ router.delete('/:id', auth, async (req, res) => {
 // Add activity log to deal
 router.post('/:id/activities', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -974,7 +1014,7 @@ router.post('/:id/activities', auth, async (req, res) => {
 // Update deal activity (e.g. status or remarks)
 router.patch('/:id/activities/:activityId', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -1067,7 +1107,7 @@ router.patch('/:id/activities/:activityId', auth, async (req, res) => {
 // Delete deal activity
 router.delete('/:id/activities/:activityId', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }
@@ -1104,7 +1144,7 @@ router.delete('/:id/activities/:activityId', auth, async (req, res) => {
 // Get deals statistics
 router.get('/stats/overview', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
     const { isAdmin } = checkAccess(user);
     const viewScope = getModuleViewScope(user, 'pipeline');
 

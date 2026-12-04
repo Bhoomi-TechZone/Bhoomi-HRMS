@@ -103,18 +103,40 @@ router.get('/', auth, async (req, res) => {
       // If viewScope === 'public', query remains {} (all projects visible across organisation)
     }
 
-    const projects = await Project.find(query)
-      .populate({
-        path: 'assignedEmployees',
-        select: 'firstName lastName employeeId department designation email officialEmail role',
-        populate: { path: 'role', select: 'name' }
-      })
-      .populate('createdBy', 'firstName lastName email')
-      .populate('paymentHistory.recordedBy', 'firstName lastName email')
-      .populate('documents.uploadedBy', 'firstName lastName')
-      .populate('activities.performedBy', 'firstName lastName')
-      .populate('activities.targetUser', 'firstName lastName')
-      .sort({ createdAt: -1 });
+    const isDropdown = req.query.fields === 'dropdown';
+    const isAccountsSummary = req.query.module === 'accounts' || req.query.summary === 'true';
+
+    let projects;
+    if (isDropdown) {
+      projects = await Project.find(query)
+        .select('projectId name clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan projectValue paidAmount withGst gstRate gstType hsnSac description status paymentStatus createdAt')
+        .sort({ createdAt: -1 })
+        .allowDiskUse(true)
+        .lean();
+    } else if (isAccountsSummary) {
+      projects = await Project.find(query)
+        .select('-documents -activities')
+        .populate('createdBy', 'firstName lastName email')
+        .populate('paymentHistory.recordedBy', 'firstName lastName email')
+        .sort({ createdAt: -1 })
+        .allowDiskUse(true)
+        .lean();
+    } else {
+      projects = await Project.find(query)
+        .populate({
+          path: 'assignedEmployees',
+          select: 'firstName lastName employeeId department designation email officialEmail role',
+          populate: { path: 'role', select: 'name' }
+        })
+        .populate('createdBy', 'firstName lastName email')
+        .populate('paymentHistory.recordedBy', 'firstName lastName email')
+        .populate('documents.uploadedBy', 'firstName lastName')
+        .populate('activities.performedBy', 'firstName lastName')
+        .populate('activities.targetUser', 'firstName lastName')
+        .sort({ createdAt: -1 })
+        .allowDiskUse(true)
+        .lean();
+    }
 
     res.json(projects);
   } catch (error) {
