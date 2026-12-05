@@ -9,6 +9,8 @@
     "postinstall": "puppeteer browsers install chrome"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1184.0",
+    "@aws-sdk/s3-request-presigner": "^3.1184.0",
     "@google-cloud/pubsub": "^5.2.3",
     "adm-zip": "^0.5.17",
     "axios": "^1.13.2",

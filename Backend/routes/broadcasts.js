@@ -6,36 +6,134 @@ const Broadcast = require('../models/Broadcast');
 const BroadcastComment = require('../models/BroadcastComment');
 const User = require('../models/User');
 const { sendNotification } = require('../utils/socketNotifier');
+const dashboardCache = require('../utils/dashboardCache');
 
-// Get all broadcasts with comments
+// Get all broadcasts (Optimized with Caching)
 router.get('/', auth, async (req, res) => {
   try {
+    // Check if pagination is requested
+    const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
+
+    if (!usePagination) {
+      // OPTIMIZED: Use cache for legacy mode (10 second cache)
+      const cacheKey = 'broadcasts:all';
+      const cached = dashboardCache.get(cacheKey);
+      
+      if (cached) {
+        console.log(`[Broadcasts API] Returned ${cached.length} broadcasts from CACHE`);
+        return res.json(cached);
+      }
+
+      console.log('[Broadcasts API] Using LEGACY mode (no pagination) - loading ALL records');
+      const startTime = Date.now();
+      
+      const broadcasts = await Broadcast.find({ isActive: true })
+        .populate({
+          path: 'createdBy',
+          select: 'firstName lastName role',
+          populate: { path: 'role', select: 'name' }
+        })
+        .sort({ createdAt: -1 })
+        .lean();
+      
+      // Add lightweight metadata (counts only, no full comment arrays)
+      const broadcastsWithMetadata = broadcasts.map(broadcast => ({
+        ...broadcast,
+        viewCount: broadcast.viewedBy?.length || 0,
+        // Don't fetch comments here - they'll be loaded on-demand
+        commentsCount: broadcast.commentsCount || 0,
+        likesCount: broadcast.likesCount || 0,
+        sharesCount: broadcast.sharesCount || 0
+      }));
+      
+      // OPTIMIZED: Cache for 10 seconds
+      dashboardCache.set(cacheKey, broadcastsWithMetadata, 10 * 1000);
+      
+      console.log(`[Broadcasts API] Returned ${broadcastsWithMetadata.length} broadcasts in ${Date.now() - startTime}ms (legacy format, CACHED)`);
+      return res.json(broadcastsWithMetadata);
+    }
+
+    // Pagination mode
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
+    const skip = (page - 1) * limit;
+
+    console.log(`[Broadcasts API] Using PAGINATION mode - Page ${page}, Limit ${limit}, Skip ${skip}`);
+
+    const countStart = Date.now();
+    const total = await Broadcast.countDocuments({ isActive: true });
+    console.log(`[Broadcasts API] Total broadcasts: ${total} (counted in ${Date.now() - countStart}ms)`);
+
+    const fetchStart = Date.now();
     const broadcasts = await Broadcast.find({ isActive: true })
       .populate({
         path: 'createdBy',
         select: 'firstName lastName role',
         populate: { path: 'role', select: 'name' }
       })
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
     
-    // Fetch comments for each broadcast
-    const broadcastsWithComments = await Promise.all(
-      broadcasts.map(async (broadcast) => {
-        const comments = await BroadcastComment.find({ broadcast: broadcast._id })
-          .populate('commentedBy', 'firstName lastName')
-          .sort({ createdAt: 1 });
-        
-        return {
-          ...broadcast.toObject(),
-          comments: comments,
-          viewCount: broadcast.viewedBy.length
-        };
-      })
-    );
+    const broadcastsWithMetadata = broadcasts.map(broadcast => ({
+      ...broadcast,
+      viewCount: broadcast.viewedBy?.length || 0,
+      commentsCount: broadcast.commentsCount || 0,
+      likesCount: broadcast.likesCount || 0,
+      sharesCount: broadcast.sharesCount || 0
+    }));
     
-    res.json(broadcastsWithComments);
+    console.log(`[Broadcasts API] Fetched ${broadcastsWithMetadata.length} broadcasts in ${Date.now() - fetchStart}ms`);
+    
+    res.json({
+      broadcasts: broadcastsWithMetadata,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        hasMore: skip + broadcastsWithMetadata.length < total
+      }
+    });
   } catch (error) {
+    console.error('[Broadcasts API] Error fetching broadcasts:', error);
     res.status(500).json({ message: 'Error fetching broadcasts' });
+  }
+});
+
+// Get single broadcast with full details (including all comments)
+router.get('/:id/details', auth, async (req, res) => {
+  try {
+    console.log(`[Broadcasts API] Fetching full details for broadcast: ${req.params.id}`);
+    
+    const broadcast = await Broadcast.findById(req.params.id)
+      .populate({
+        path: 'createdBy',
+        select: 'firstName lastName role',
+        populate: { path: 'role', select: 'name' }
+      });
+
+    if (!broadcast) {
+      return res.status(404).json({ message: 'Broadcast not found' });
+    }
+
+    // Fetch all comments for this broadcast
+    const comments = await BroadcastComment.find({ broadcast: broadcast._id })
+      .populate('commentedBy', 'firstName lastName')
+      .sort({ createdAt: 1 });
+
+    const broadcastWithComments = {
+      ...broadcast.toObject(),
+      comments: comments,
+      viewCount: broadcast.viewedBy?.length || 0
+    };
+
+    console.log(`[Broadcasts API] Returned full details for broadcast ${req.params.id} with ${comments.length} comments`);
+    res.json(broadcastWithComments);
+  } catch (error) {
+    console.error('[Broadcasts API] Error fetching broadcast details:', error);
+    res.status(500).json({ message: 'Error fetching broadcast details' });
   }
 });
 
@@ -63,6 +161,9 @@ router.post('/', auth, checkPermission('broadcasts', 'create'), async (req, res)
       createdBy: req.user._id,
       createdByRole: req.user?.role?.name || ''
     });
+    
+    // OPTIMIZED: Invalidate cache on create
+    dashboardCache.invalidatePattern('broadcasts:*');
     
     await broadcast.populate({
       path: 'createdBy',
@@ -107,27 +208,31 @@ router.post('/', auth, checkPermission('broadcasts', 'create'), async (req, res)
 router.put('/:id', auth, checkPermission('broadcasts', 'update'), async (req, res) => {
   try {
     const broadcast = await Broadcast.findById(req.params.id);
-    
+
     if (!broadcast) {
       return res.status(404).json({ message: 'Broadcast not found' });
     }
 
-    // Only Admin, HR Manager, or the creator can update
-    const isCreator = broadcast.createdBy.toString() === req.user._id.toString();
-    const isAdminOrHR = req.user.role && (req.user.role.name === 'Admin' || req.user.role.name === 'HR Manager');
+    const { title, message, priority } = req.body;
 
-    if (!isCreator && !isAdminOrHR) {
-      return res.status(403).json({ message: 'Access denied: You can only update your own broadcasts' });
-    }
+    if (title !== undefined) broadcast.title = title;
+    if (message !== undefined) broadcast.message = message;
+    if (priority !== undefined) broadcast.priority = priority;
 
-    const updatedBroadcast = await Broadcast.findByIdAndUpdate(
-      req.params.id,
-      req.body,
-      { new: true, runValidators: true }
-    ).populate('createdBy', 'firstName lastName');
-    
-    res.json(updatedBroadcast);
+    await broadcast.save();
+
+    // OPTIMIZED: Invalidate cache on update
+    dashboardCache.invalidatePattern('broadcasts:*');
+
+    await broadcast.populate({
+      path: 'createdBy',
+      select: 'firstName lastName role',
+      populate: { path: 'role', select: 'name' }
+    });
+
+    res.json(broadcast);
   } catch (error) {
+    console.error('Error updating broadcast:', error);
     res.status(500).json({ message: 'Error updating broadcast' });
   }
 });

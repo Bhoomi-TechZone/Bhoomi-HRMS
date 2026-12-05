@@ -22,6 +22,10 @@ const documentSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  r2Key: {
+    type: String, // Cloudflare R2 object key (for deletion and direct access)
+    default: null
+  },
   filesize: Number,
   mimetype: String,
   status: {

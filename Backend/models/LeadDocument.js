@@ -14,6 +14,9 @@ const leadDocumentSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  r2Key: {
+    type: String
+  },
   fileSize: {
     type: Number,
     required: true

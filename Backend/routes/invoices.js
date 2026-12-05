@@ -5,6 +5,8 @@ const auth = require('../middleware/auth');
 const Invoice = require('../models/Invoice');
 const Project = require('../models/Project');
 const { getModuleViewScope, getTeamUserIds } = require('../utils/roleAccess');
+const { generateInvoicePdf } = require('../utils/invoicePdfGenerator');
+const { deleteFromR2 } = require('../utils/cloudflareStorage');
 
 async function buildInvoiceScopeQuery(req) {
   const roleName = ((req.user?.role && req.user.role.name) || req.user?.roleName || (typeof req.user?.role === 'string' ? req.user.role : '')).toLowerCase().trim();
@@ -262,6 +264,21 @@ router.post('/', auth, async (req, res) => {
       savedInvoice = await Invoice.create(invoicePayload);
     }
 
+    // Generate PDF and upload to R2 (async, non-blocking)
+    if (savedInvoice) {
+      generateInvoicePdf(savedInvoice)
+        .then(async (r2Result) => {
+          savedInvoice.pdfUrl = r2Result.url;
+          savedInvoice.pdfR2Key = r2Result.key;
+          await savedInvoice.save();
+          console.log(`✅ Invoice PDF generated and uploaded: ${r2Result.key}`);
+        })
+        .catch(err => {
+          console.error('❌ Error generating invoice PDF:', err);
+          // Don't fail the request, PDF generation is optional
+        });
+    }
+
     res.status(201).json(savedInvoice);
   } catch (error) {
     console.error('Error saving invoice:', error);
@@ -392,6 +409,24 @@ router.put('/:id', auth, async (req, res) => {
     Object.assign(invoice, req.body);
     await invoice.save();
 
+    // Regenerate PDF if invoice data changed (async, non-blocking)
+    if (invoice.pdfR2Key && req.body.totalAmount) {
+      // Delete old PDF
+      deleteFromR2(invoice.pdfR2Key).catch(err => console.error('Error deleting old PDF:', err));
+      
+      // Generate new PDF
+      generateInvoicePdf(invoice)
+        .then(async (r2Result) => {
+          invoice.pdfUrl = r2Result.url;
+          invoice.pdfR2Key = r2Result.key;
+          await invoice.save();
+          console.log(`✅ Invoice PDF regenerated: ${r2Result.key}`);
+        })
+        .catch(err => {
+          console.error('❌ Error regenerating invoice PDF:', err);
+        });
+    }
+
     res.json(invoice);
   } catch (error) {
     console.error('Error updating invoice:', error);
@@ -425,12 +460,66 @@ router.delete('/:id', auth, async (req, res) => {
       }
     }
 
+    // Delete PDF from R2 if it exists
+    if (invoice.pdfR2Key) {
+      await deleteFromR2(invoice.pdfR2Key).catch(err => 
+        console.error('Error deleting invoice PDF from R2:', err)
+      );
+    }
+
     const deleted = await Invoice.findByIdAndDelete(invoice._id);
 
     res.json({ message: 'Invoice deleted successfully', invoice: deleted });
   } catch (error) {
     console.error('Error deleting invoice:', error);
     res.status(500).json({ message: 'Error deleting invoice', error: error.message });
+  }
+});
+
+// GET /api/invoices/:id/download - Download invoice PDF
+router.get('/:id/download', auth, async (req, res) => {
+  try {
+    const idOrNo = req.params.id;
+    let invoice = null;
+
+    if (idOrNo.match(/^[0-9a-fA-F]{24}$/)) {
+      invoice = await Invoice.findById(idOrNo);
+    }
+    if (!invoice) {
+      invoice = await Invoice.findOne({ invoiceNo: { $regex: `^${idOrNo}$`, $options: 'i' } });
+    }
+
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    // Check if user has access to this invoice
+    const scopeQuery = await buildInvoiceScopeQuery(req);
+    if (Object.keys(scopeQuery).length > 0) {
+      const hasAccess = await Invoice.findOne({ _id: invoice._id, ...scopeQuery });
+      if (!hasAccess) {
+        return res.status(403).json({ message: 'Access denied: You do not have permission to download this invoice' });
+      }
+    }
+
+    // If PDF exists in R2, redirect to it
+    if (invoice.pdfUrl && invoice.pdfR2Key) {
+      return res.redirect(invoice.pdfUrl);
+    }
+
+    // Generate PDF on-the-fly if not exists
+    const r2Result = await generateInvoicePdf(invoice);
+    
+    // Save PDF URL to database for future use
+    invoice.pdfUrl = r2Result.url;
+    invoice.pdfR2Key = r2Result.key;
+    await invoice.save();
+
+    // Redirect to R2 URL
+    res.redirect(r2Result.url);
+  } catch (error) {
+    console.error('Error downloading invoice:', error);
+    res.status(500).json({ message: 'Error downloading invoice', error: error.message });
   }
 });
 

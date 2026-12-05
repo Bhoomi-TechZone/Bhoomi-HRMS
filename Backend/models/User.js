@@ -286,4 +286,12 @@ userSchema.methods.clearChangePasswordOtp = function() {
   this.changePasswordOtpVerified = false;
 };
 
+// PERFORMANCE OPTIMIZATION: Add indexes for faster queries
+userSchema.index({ isActive: 1, createdAt: -1 }); // For status filtering + sorting
+userSchema.index({ role: 1 }); // For role-based queries
+userSchema.index({ department: 1 }); // For department filtering
+userSchema.index({ employeeId: 1 }); // Already unique, but explicit index
+userSchema.index({ email: 1 }); // Already unique, but explicit index
+userSchema.index({ createdAt: -1 }); // For sorting by creation date
+
 module.exports = mongoose.model('User', userSchema);

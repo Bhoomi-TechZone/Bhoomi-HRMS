@@ -8,10 +8,11 @@ const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const { getModuleViewScope, getTeamUserIds } = require('../utils/roleAccess');
 const { escapeRegex, sendErrorResponse } = require('../utils/errorResponse');
+const { createR2Multer, uploadToR2, deleteFromR2 } = require('../utils/cloudflareStorage');
+const dashboardCache = require('../utils/dashboardCache');
 const PDFDocument = require('pdfkit');
 const fs = require('fs');
 const path = require('path');
-const multer = require('multer');
 
 const userPopulate = {
     path: 'createdBy',
@@ -23,35 +24,10 @@ const userPopulate = {
     }
 };
 
-// Configure multer for signature image uploads
-const signatureStorage = multer.diskStorage({
-    destination: function (req, file, cb) {
-        const dir = path.join(__dirname, '..', 'uploads', 'signatures');
-        if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-        }
-        cb(null, dir);
-    },
-    filename: function (req, file, cb) {
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        const ext = path.extname(file.originalname).toLowerCase();
-        cb(null, 'sig-' + uniqueSuffix + ext);
-    }
-});
-
-const signatureUpload = multer({
-    storage: signatureStorage,
-    limits: { fileSize: 2 * 1024 * 1024 },
-    fileFilter: function (req, file, cb) {
-        const allowedTypes = /jpeg|jpg|png|webp/;
-        const ext = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-        const mime = allowedTypes.test(file.mimetype.split('/')[1]);
-        if (ext && mime) {
-            cb(null, true);
-        } else {
-            cb(new Error('Only image files (jpg, png, webp) are allowed'));
-        }
-    }
+// Configure multer for signature image uploads (R2 storage)
+const signatureUpload = createR2Multer('signatures', {
+    allowedMimeTypes: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'],
+    limits: { fileSize: 2 * 1024 * 1024 } // 2MB limit
 });
 
 // Helper to check if a specific proposal is accessible to the user based on role viewScope
@@ -153,27 +129,35 @@ router.get('/', auth, checkPermission('proposals', 'read'), async (req, res) => 
             .select(listProjection)
             .populate('deal', 'dealName clientName')
             .populate('template', 'name')
-            .populate({
-                path: 'createdBy',
-                select: 'firstName lastName role',
-                populate: { path: 'role', model: 'Role', select: 'name' }
-            })
+            .populate('createdBy', 'firstName lastName role email phone')
             .sort({ createdAt: -1 })
-            .allowDiskUse(true)
             .lean();
 
         if (hasPagination) {
             listQuery = listQuery.skip(skip).limit(limitNum);
         }
 
-        const [proposals, totalFiltered, statusStats] = await Promise.all([
-            listQuery,
+        const proposals = await listQuery;
+        
+        // Manually populate role names to avoid circular references
+        const roleIds = [...new Set(proposals.map(p => p.createdBy?.role).filter(Boolean))];
+        const roles = roleIds.length > 0 ? await Role.find({ _id: { $in: roleIds } }).select('name').lean() : [];
+        const roleMap = new Map(roles.map(r => [r._id.toString(), r.name]));
+        
+        proposals.forEach(p => {
+            if (p.createdBy?.role) {
+                const roleId = p.createdBy.role.toString();
+                p.createdBy.role = { _id: p.createdBy.role, name: roleMap.get(roleId) || '' };
+            }
+        });
+
+        const [totalFiltered, statusStats] = await Promise.all([
             hasPagination ? Proposal.countDocuments(filterQuery) : Promise.resolve(0),
             hasPagination
                 ? Proposal.aggregate([
                     { $match: scopeQuery },
                     { $group: { _id: '$status', count: { $sum: 1 } } }
-                ]).allowDiskUse(true)
+                ])
                 : Promise.resolve([])
         ]);
 
@@ -203,6 +187,9 @@ router.get('/', auth, checkPermission('proposals', 'read'), async (req, res) => 
         res.json(proposals);
     } catch (error) {
         console.error('Error fetching proposals:', error);
+        console.error('Error name:', error.name);
+        console.error('Error code:', error.code);
+        console.error('Error stack:', error.stack);
         return sendErrorResponse(res, error, 'Unable to load proposals');
     }
 });
@@ -212,12 +199,20 @@ router.get('/:id', auth, checkPermission('proposals', 'read'), async (req, res) 
     try {
         const proposal = await Proposal.findById(req.params.id)
             .populate('deal', 'dealName clientName')
-            .populate(userPopulate)
+            .populate('createdBy', 'firstName lastName role email phone')
             .populate('template', 'name content')
             .lean();
 
         if (!proposal) {
             return res.status(404).json({ message: 'Proposal not found' });
+        }
+
+        // Manually populate role to avoid circular references
+        if (proposal.createdBy?.role) {
+            const role = await Role.findById(proposal.createdBy.role).select('name').lean();
+            if (role) {
+                proposal.createdBy.role = role;
+            }
         }
 
         if (!(await isProposalAccessible(proposal, req.user))) {
@@ -263,10 +258,15 @@ router.post('/', auth, checkPermission('proposals', 'create'), async (req, res) 
         const proposal = await Proposal.create(proposalData);
         await proposal.populate('deal', 'dealName clientName');
         await proposal.populate('template', 'name');
-        await Proposal.populate(proposal, [
-            { path: 'createdBy', select: 'firstName lastName role email phone' },
-            { path: 'createdBy.role', model: 'Role', select: 'name' }
-        ]);
+        await proposal.populate('createdBy', 'firstName lastName role email phone');
+        
+        // Manually populate role
+        if (proposal.createdBy?.role) {
+            const role = await Role.findById(proposal.createdBy.role).select('name').lean();
+            if (role) {
+                proposal.createdBy.role = role;
+            }
+        }
 
         res.status(201).json(proposal);
     } catch (error) {
@@ -296,16 +296,20 @@ router.put('/:id', auth, checkPermission('proposals', 'update'), async (req, res
             { new: true }
         )
             .populate('deal', 'dealName clientName')
-            .populate('template', 'name');
+            .populate('template', 'name')
+            .populate('createdBy', 'firstName lastName role email phone');
 
         if (!proposal) {
             return res.status(404).json({ message: 'Proposal not found' });
         }
 
-        await Proposal.populate(proposal, [
-            { path: 'createdBy', select: 'firstName lastName role email phone' },
-            { path: 'createdBy.role', model: 'Role', select: 'name' }
-        ]);
+        // Manually populate role
+        if (proposal.createdBy?.role) {
+            const role = await Role.findById(proposal.createdBy.role).select('name').lean();
+            if (role) {
+                proposal.createdBy.role = role;
+            }
+        }
 
         res.json(proposal);
     } catch (error) {
@@ -338,16 +342,21 @@ router.patch('/:id/status', auth, checkPermission('proposals', 'update'), async 
             req.params.id,
             updateData,
             { new: true }
-        ).populate('deal');
+        )
+            .populate('deal')
+            .populate('createdBy', 'firstName lastName role email phone');
 
         if (!proposal) {
             return res.status(404).json({ message: 'Proposal not found' });
         }
 
-        await Proposal.populate(proposal, [
-            { path: 'createdBy', select: 'firstName lastName role email phone' },
-            { path: 'createdBy.role', model: 'Role', select: 'name' }
-        ]);
+        // Manually populate role
+        if (proposal.createdBy?.role) {
+            const role = await Role.findById(proposal.createdBy.role).select('name').lean();
+            if (role) {
+                proposal.createdBy.role = role;
+            }
+        }
 
         res.json(proposal);
     } catch (error) {
@@ -360,11 +369,19 @@ router.patch('/:id/status', auth, checkPermission('proposals', 'update'), async 
 router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, res) => {
     try {
         const proposal = await Proposal.findById(req.params.id)
-            .populate(userPopulate)
+            .populate('createdBy', 'firstName lastName role email phone')
             .populate('deal', 'dealName clientName');
 
         if (!proposal) {
             return res.status(404).json({ message: 'Proposal not found' });
+        }
+
+        // Manually populate role
+        if (proposal.createdBy?.role) {
+            const role = await Role.findById(proposal.createdBy.role).select('name').lean();
+            if (role) {
+                proposal.createdBy.role = role;
+            }
         }
 
         if (!(await isProposalAccessible(proposal, req.user))) {
@@ -407,8 +424,10 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
         if (!fs.existsSync(logoPath)) {
             logoPath = path.join(__dirname, '../../..', 'HRMSfront', 'public', 'logo.png');
         }
-        console.log('Logo path:', logoPath, '| Exists:', fs.existsSync(logoPath));
         const hasLogo = fs.existsSync(logoPath);
+        if (!hasLogo) {
+            console.warn('Logo file not found at any expected path. PDF will be generated without logo.');
+        }
         const pageW = doc.page.width;
         const pageH = doc.page.height;
         const margin = 40;
@@ -1020,20 +1039,46 @@ router.post('/:id/signatures', auth, checkPermission('proposals', 'update'), sig
 
         const updateData = {};
 
+        // Handle authorized signature upload to R2
         if (req.files?.authorizedSignature) {
-            if (proposal.authorizedSignature) {
+            const file = req.files.authorizedSignature[0];
+            
+            // Delete old signature from R2 if it exists
+            if (proposal.authorizedSignatureR2Key) {
+                await deleteFromR2(proposal.authorizedSignatureR2Key).catch(err => 
+                    console.error('Error deleting old authorized signature from R2:', err)
+                );
+            } else if (proposal.authorizedSignature) {
+                // Delete old local file (legacy)
                 const oldPath = path.join(__dirname, '..', proposal.authorizedSignature);
                 if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
             }
-            updateData.authorizedSignature = 'uploads/signatures/' + req.files.authorizedSignature[0].filename;
+
+            // Upload to R2
+            const r2Result = await uploadToR2(file.buffer, 'signatures', file.originalname, file.mimetype);
+            updateData.authorizedSignature = r2Result.url;
+            updateData.authorizedSignatureR2Key = r2Result.key;
         }
 
+        // Handle client signature upload to R2
         if (req.files?.clientSignature) {
-            if (proposal.clientSignature) {
+            const file = req.files.clientSignature[0];
+            
+            // Delete old signature from R2 if it exists
+            if (proposal.clientSignatureR2Key) {
+                await deleteFromR2(proposal.clientSignatureR2Key).catch(err => 
+                    console.error('Error deleting old client signature from R2:', err)
+                );
+            } else if (proposal.clientSignature) {
+                // Delete old local file (legacy)
                 const oldPath = path.join(__dirname, '..', proposal.clientSignature);
                 if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
             }
-            updateData.clientSignature = 'uploads/signatures/' + req.files.clientSignature[0].filename;
+
+            // Upload to R2
+            const r2Result = await uploadToR2(file.buffer, 'signatures', file.originalname, file.mimetype);
+            updateData.clientSignature = r2Result.url;
+            updateData.clientSignatureR2Key = r2Result.key;
         }
 
         const updated = await Proposal.findByIdAndUpdate(req.params.id, updateData, { new: true });
@@ -1059,6 +1104,18 @@ router.delete('/:id', auth, checkPermission('proposals', 'delete'), async (req, 
         // Prevent deletion of accepted or rejected proposals
         if (proposal.status === 'accepted' || proposal.status === 'rejected') {
             return res.status(400).json({ message: `Cannot delete a proposal that is already ${proposal.status}` });
+        }
+
+        // Delete signatures from R2 if they exist
+        if (proposal.authorizedSignatureR2Key) {
+            await deleteFromR2(proposal.authorizedSignatureR2Key).catch(err => 
+                console.error('Error deleting authorized signature from R2:', err)
+            );
+        }
+        if (proposal.clientSignatureR2Key) {
+            await deleteFromR2(proposal.clientSignatureR2Key).catch(err => 
+                console.error('Error deleting client signature from R2:', err)
+            );
         }
 
         await Proposal.findByIdAndDelete(req.params.id);

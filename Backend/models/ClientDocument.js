@@ -27,6 +27,10 @@ const clientDocumentSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  r2Key: {
+    type: String,
+    default: null
+  },
   filesize: Number,
   mimetype: String,
   uploadedBy: {

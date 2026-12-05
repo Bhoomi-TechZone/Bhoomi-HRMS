@@ -155,7 +155,13 @@ const proposalSchema = new mongoose.Schema({
     authorizedSignature: {
         type: String
     },
+    authorizedSignatureR2Key: {
+        type: String
+    },
     clientSignature: {
+        type: String
+    },
+    clientSignatureR2Key: {
         type: String
     },
 

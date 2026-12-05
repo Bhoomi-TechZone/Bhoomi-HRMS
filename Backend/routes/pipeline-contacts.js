@@ -228,9 +228,11 @@ router.get('/', auth, async (req, res) => {
     }
 
     const contacts = await PipelineContact.find(query)
+      .select('-__v -updatedAt')
       .populate('assignedTo', 'firstName lastName email employeeId')
       .populate('createdBy', 'firstName lastName email')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     let teamUserIds = null;
     if (viewScope === 'team') {
@@ -238,8 +240,7 @@ router.get('/', auth, async (req, res) => {
     }
 
     const sanitizedContacts = (viewScope !== 'public' && !isAdmin && Array.isArray(contacts))
-      ? contacts.map(c => {
-        const cObj = c.toObject ? c.toObject() : { ...c };
+      ? contacts.map(cObj => {
         if (cObj.activities) {
           cObj.activities = filterActivitiesForUser(cObj.activities, user, hasFullAccess, viewScope, teamUserIds);
         }
@@ -252,14 +253,13 @@ router.get('/', auth, async (req, res) => {
     console.error('Get pipeline contacts error:', error);
     try {
       // Fallback without populate if population schema has any issue
-      const unpopulated = await PipelineContact.find(query).sort({ createdAt: -1 });
+      const unpopulated = await PipelineContact.find(query).select('-__v -updatedAt').sort({ createdAt: -1 }).lean();
       let teamUserIds = null;
       if (viewScope === 'team') {
         teamUserIds = await getTeamUserIds(user._id);
       }
       const sanitizedContacts = (viewScope !== 'public' && !isAdmin && Array.isArray(unpopulated))
-        ? unpopulated.map(c => {
-          const cObj = c.toObject ? c.toObject() : { ...c };
+        ? unpopulated.map(cObj => {
           if (cObj.activities) {
             cObj.activities = filterActivitiesForUser(cObj.activities, user, hasFullAccess, viewScope, teamUserIds);
           }

@@ -53,13 +53,28 @@ function Broadcasts() {
       if (adminView && isAdmin()) {
         response = await api.get('/broadcasts/admin/all');
       } else {
+        // NO pagination params = backend returns lightweight array (no comments loaded)
         response = await api.get('/broadcasts');
       }
-      setBroadcasts(response.data);
+      
+      // Handle both response formats for robustness
+      let broadcastsData;
+      if (response.data && response.data.broadcasts && Array.isArray(response.data.broadcasts)) {
+        // Paginated response: { broadcasts: [], pagination: {} }
+        broadcastsData = response.data.broadcasts;
+      } else if (Array.isArray(response.data)) {
+        // Legacy array response (expected format)
+        broadcastsData = response.data;
+      } else {
+        console.error('[Broadcasts] Unexpected API response format:', response.data);
+        broadcastsData = [];
+      }
+      
+      setBroadcasts(broadcastsData);
 
       // Mark all broadcasts as viewed (only for regular view)
       if (!adminView) {
-        response.data.forEach(async (broadcast) => {
+        broadcastsData.forEach(async (broadcast) => {
           try {
             await api.post(`/broadcasts/${broadcast._id}/view`);
           } catch (err) {
@@ -68,7 +83,8 @@ function Broadcasts() {
         });
       }
     } catch (error) {
-      console.error('Error fetching broadcasts:', error);
+      console.error('[Broadcasts] Error fetching broadcasts:', error);
+      setBroadcasts([]);
     } finally {
       setLoading(false);
     }

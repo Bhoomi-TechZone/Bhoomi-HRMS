@@ -163,9 +163,11 @@ router.get('/', auth, async (req, res) => {
     }
 
     const companies = await PipelineCompany.find(query)
+      .select('-__v -updatedAt')
       .populate('assignedTo', 'firstName lastName email employeeId')
       .populate('createdBy', 'firstName lastName email')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     res.json(companies || []);
   } catch (error) {

@@ -46,6 +46,10 @@ const leaveSchema = new mongoose.Schema({
   attachmentFilePath: {
     type: String
   },
+  r2Key: {
+    type: String,
+    default: null
+  },
   status: {
     type: String,
     enum: ['pending', 'approved', 'rejected'],

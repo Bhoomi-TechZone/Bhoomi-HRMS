@@ -8,6 +8,7 @@ const xlsx = require('xlsx');
 const PDFDocument = require('pdfkit');
 const { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType, AlignmentType } = require('docx');
 const CompanySettings = require('../models/CompanySettings');
+const dashboardCache = require('../utils/dashboardCache');
 const User = require('../models/User');
 const Role = require('../models/Role');
 const { sendNotification } = require('../utils/socketNotifier');
@@ -252,21 +253,109 @@ async function getScopedLeaveQuery(userId, requestedEmployeeId = null) {
   return { query, user, isHrOrAdmin, isSalesHeadOrManager };
 }
 
-// Get all leaves
+// Get all leaves (Optimized with Caching)
 router.get('/', auth, async (req, res) => {
   try {
     const { query } = await getScopedLeaveQuery(req.user._id || req.user.userId, req.query.employeeId);
 
+    // Check if pagination is requested
+    const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
+    const employeeId = req.query.employeeId;
+
+    const selectFields = '-timeline'; // Exclude timeline array from list view
+
+    if (!usePagination) {
+      // OPTIMIZED: Use cache for legacy mode (15 second cache per user)
+      const cacheKey = `leaves:all:${employeeId || req.user._id}`;
+      const cached = dashboardCache.get(cacheKey);
+      
+      if (cached) {
+        console.log(`[Leaves API] Returned ${cached.length} leaves from CACHE`);
+        return res.json(cached);
+      }
+
+      console.log('[Leaves API] Using LEGACY mode (no pagination) - loading ALL records');
+      const startTime = Date.now();
+      const leaves = await Leave.find(query)
+        .select(selectFields)
+        .populate('employee', 'firstName lastName employeeId department designation')
+        .populate('approvedBy', 'firstName lastName')
+        .sort({ createdAt: -1 })
+        .lean();
+
+      // OPTIMIZED: Cache for 15 seconds
+      dashboardCache.set(cacheKey, leaves, 15 * 1000);
+
+      console.log(`[Leaves API] Returned ${leaves.length} leaves in ${Date.now() - startTime}ms (legacy array format, CACHED)`);
+      return res.json(leaves);
+    }
+
+    // Pagination mode
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
+    const skip = (page - 1) * limit;
+
+    console.log(`[Leaves API] Using PAGINATION mode - Page ${page}, Limit ${limit}, Skip ${skip}`);
+
+    const countStart = Date.now();
+    const total = await Leave.countDocuments(query);
+    console.log(`[Leaves API] Total leaves: ${total} (counted in ${Date.now() - countStart}ms)`);
+
+    const fetchStart = Date.now();
     const leaves = await Leave.find(query)
+      .select(selectFields)
       .populate('employee', 'firstName lastName employeeId department designation')
       .populate('approvedBy', 'firstName lastName')
-      .populate('timeline.by', 'firstName lastName')
-      .sort({ createdAt: -1 });
-
-    res.json(leaves);
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
+    
+    console.log(`[Leaves API] Fetched ${leaves.length} leaves in ${Date.now() - fetchStart}ms`);
+    
+    res.json({
+      leaves,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        hasMore: skip + leaves.length < total
+      }
+    });
   } catch (error) {
-    console.error('Error fetching leaves:', error);
+    console.error('[Leaves API] Error fetching leaves:', error);
     res.status(500).json({ message: 'Error fetching leaves' });
+  }
+});
+
+// Get single leave with full details (including timeline and attachment metadata)
+router.get('/:id/details', auth, async (req, res) => {
+  try {
+    console.log(`[Leaves API] Fetching full details for leave: ${req.params.id}`);
+    
+    const leave = await Leave.findById(req.params.id)
+      .populate('employee', 'firstName lastName employeeId department designation email phone')
+      .populate('approvedBy', 'firstName lastName email')
+      .populate('timeline.by', 'firstName lastName');
+
+    if (!leave) {
+      return res.status(404).json({ message: 'Leave not found' });
+    }
+
+    // Check access permissions
+    const { query } = await getScopedLeaveQuery(req.user._id || req.user.userId);
+    const hasAccess = await Leave.exists({ _id: req.params.id, ...query });
+    
+    if (!hasAccess) {
+      return res.status(403).json({ message: 'Access denied: You do not have permission to view this leave' });
+    }
+
+    console.log(`[Leaves API] Returned full details for leave ${req.params.id} with ${leave.timeline?.length || 0} timeline entries`);
+    res.json(leave);
+  } catch (error) {
+    console.error('[Leaves API] Error fetching leave details:', error);
+    res.status(500).json({ message: 'Error fetching leave details' });
   }
 });
 
@@ -601,6 +690,9 @@ router.post('/', auth, checkPermission('leaves', 'create'), handleUploadAttachme
       console.error('Error setting up leave application notifications:', notifyErr);
     }
 
+    // OPTIMIZED: Invalidate cache on create
+    dashboardCache.invalidatePattern('leaves:*');
+
     res.status(201).json(leave);
   } catch (error) {
     console.error('Error creating leave:', error);
@@ -670,6 +762,9 @@ router.put('/:id', auth, handleUploadAttachment, async (req, res) => {
       const leave = await Leave.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true })
         .populate('employee', 'firstName lastName employeeId department designation')
         .populate('approvedBy', 'firstName lastName');
+
+      // OPTIMIZED: Invalidate cache on update
+      dashboardCache.invalidatePattern('leaves:*');
 
       return res.json(leave);
     }
@@ -784,6 +879,9 @@ router.put('/:id', auth, handleUploadAttachment, async (req, res) => {
       } catch (notifyErr) {
         console.error('Error sending leave update notifications:', notifyErr);
       }
+
+      // OPTIMIZED: Invalidate cache on status change
+      dashboardCache.invalidatePattern('leaves:*');
 
       return res.json(leave);
     }

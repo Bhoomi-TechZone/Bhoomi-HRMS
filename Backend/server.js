@@ -236,13 +236,33 @@ mongoose
       console.error("[Worker] Birthday notification worker error:", err.message);
     }
 
+    // 🧹 Selfie Cleanup Cron (every 6 hours)
+    try {
+      const cron = require('node-cron');
+      const { cleanupOldSelfies } = require('./cron/selfieCleanupWorker');
+      
+      cron.schedule('0 */6 * * *', async () => {
+        console.log('\n🧹 Scheduled selfie cleanup starting...');
+        try {
+          await cleanupOldSelfies();
+          console.log('✅ Scheduled selfie cleanup completed');
+        } catch (error) {
+          console.error('❌ Scheduled selfie cleanup failed:', error);
+        }
+      });
+      
+      console.log('✅ Selfie cleanup cron initialized (runs every 6 hours)');
+    } catch (err) {
+      console.error("[Worker] Selfie cleanup worker error:", err.message);
+    }
+
     /* ================= LISTEN ================= */
     server.listen(PORT, () => {
       console.log(`\n======================================================`);
       console.log(`BHOOMI HRMS BACKEND SERVER INITIALIZED`);
       console.log(`  - Port       : ${PORT}`);
       console.log(`  - Database   : ${mongoose.connection.db.databaseName} (Connected)`);
-      console.log(`  - Schedulers : Attendance (5 guards), MetaSync, GmailSync`);
+      console.log(`  - Schedulers : Attendance (5 guards), MetaSync, GmailSync, SelfieCleanup`);
       console.log(`======================================================\n`);
     });
   })
@@ -305,6 +325,7 @@ app.use("/api/agent", require("./routes/agent"));
 app.use("/api/notifications", require("./routes/notifications"));
 app.use("/api/monitoring", require("./routes/monitoring"));
 app.use("/api/access-policies", require("./routes/access-policies"));
+app.use("/api/master-data", require("./routes/master-data"));
 
 /* ================= GMAIL OAUTH CALLBACK (top-level) ======== */
 const gmailService = require("./services/gmailService");

@@ -8,8 +8,9 @@ const checkPermission = require('../middleware/checkPermission');
 const puppeteer = require('puppeteer');
 const path = require('path');
 const fs = require('fs').promises;
+const { uploadToR2, deleteFromR2, getSignedUrlForR2 } = require('../utils/cloudflareStorage');
 
-// Ensure uploads directory exists
+// Ensure uploads directory exists (for legacy support and temp files)
 const uploadsDir = path.join(__dirname, '../uploads/documents/generated');
 fs.mkdir(uploadsDir, { recursive: true }).catch(console.error);
 
@@ -91,26 +92,100 @@ router.delete('/templates/:id', auth, checkPermission(['documents', 'letters'], 
 
 // ============= DOCUMENT GENERATION =============
 
-// Get all generated documents
+// Get all generated documents (Optimized with pagination and lightweight response)
 router.get('/', auth, async (req, res) => {
   try {
-    const documents = await GeneratedDocument.find()
+    // Check if pagination is requested
+    const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
+    
+    // LOG: Debug pagination detection
+    console.log('[Letters API] Query params:', { 
+      page: req.query.page, 
+      limit: req.query.limit, 
+      usePagination,
+      allParams: req.query 
+    });
+
+    // Parse filters
+    const filters = {};
+    if (req.query.type) filters['template.type'] = req.query.type;
+    if (req.query.status) filters.status = req.query.status;
+    if (req.query.employeeId) filters.employee = req.query.employeeId;
+    if (req.query.search) {
+      filters.$or = [
+        { documentNumber: { $regex: req.query.search, $options: 'i' } },
+        { letterType: { $regex: req.query.search, $options: 'i' } }
+      ];
+    }
+
+    // PERFORMANCE OPTIMIZATION: Exclude heavy content fields from list view
+    // Only load metadata for fast list rendering - excludes finalHtml which can be very large
+    const selectFields = '-htmlContent -pdfContent -generatedHtml -processedHtml -finalHtml';
+
+    if (!usePagination) {
+      console.log('[Letters API] Using LEGACY mode (no pagination) - loading ALL records');
+      // Legacy support: Return array directly for backward compatibility
+      const documents = await GeneratedDocument.find(filters)
+        .select(selectFields)
+        .populate('template', 'name type')
+        .populate('employee', 'firstName lastName email employeeId')
+        .populate('generatedBy', 'firstName lastName')
+        .sort({ createdAt: -1 })
+        .lean();
+
+      console.log(`[Letters API] Returned ${documents.length} documents (legacy array format)`);
+      return res.json(documents);
+    }
+
+    // Pagination mode
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
+    const skip = (page - 1) * limit;
+
+    console.log(`[Letters API] Using PAGINATION mode - Page ${page}, Limit ${limit}, Skip ${skip}`);
+
+    // Count total BEFORE fetching documents to log it
+    const startTime = Date.now();
+    const total = await GeneratedDocument.countDocuments(filters);
+    console.log(`[Letters API] Total documents matching filters: ${total} (counted in ${Date.now() - startTime}ms)`);
+
+    // Execute document fetch
+    const fetchStart = Date.now();
+    const documents = await GeneratedDocument.find(filters)
+      .select(selectFields)
       .populate('template', 'name type')
-      .populate('employee', 'firstName lastName email')
+      .populate('employee', 'firstName lastName email employeeId')
       .populate('generatedBy', 'firstName lastName')
-      .sort({ createdAt: -1 });
-    res.json(documents);
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
+    
+    console.log(`[Letters API] Fetched ${documents.length} documents in ${Date.now() - fetchStart}ms`);
+    console.log(`[Letters API] Response format: { documents: [], pagination: {} }`);
+
+    res.json({
+      documents,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        hasMore: skip + documents.length < total
+      }
+    });
   } catch (error) {
+    console.error('[Letters API] Error fetching documents:', error);
     res.status(500).json({ message: error.message });
   }
 });
 
-// Get single document
+// Get single document (Full content including HTML)
 router.get('/:id', auth, async (req, res) => {
   try {
     const document = await GeneratedDocument.findById(req.params.id)
       .populate('template')
-      .populate('employee', 'firstName lastName email')
+      .populate('employee', 'firstName lastName email employeeId')
       .populate('generatedBy', 'firstName lastName');
     if (!document) {
       return res.status(404).json({ message: 'Document not found' });
@@ -234,9 +309,11 @@ function getChromeExecutablePath() {
   return undefined;
 }
 
-// Generate PDF from HTML
-async function generatePDF(html, fileName) {
+// Generate PDF from HTML and upload to R2
+async function generatePDFAndUploadToR2(html, fileName, folder = 'generated-documents') {
   let browser;
+  let tempPdfPath;
+  
   try {
     const execPath = getChromeExecutablePath();
     browser = await puppeteer.launch({
@@ -266,11 +343,12 @@ async function generatePDF(html, fileName) {
     // Small delay for web fonts and layout settling
     await new Promise(resolve => setTimeout(resolve, 500));
 
+    // Generate PDF to temp location first
     await fs.mkdir(uploadsDir, { recursive: true });
-    const pdfPath = path.join(uploadsDir, fileName);
+    tempPdfPath = path.join(uploadsDir, `temp-${Date.now()}-${fileName}`);
 
     await page.pdf({
-      path: pdfPath,
+      path: tempPdfPath,
       format: 'A4',
       printBackground: true,
       margin: {
@@ -282,7 +360,20 @@ async function generatePDF(html, fileName) {
     });
 
     await browser.close();
-    return pdfPath;
+    browser = null;
+
+    // Read PDF buffer and upload to R2
+    const pdfBuffer = await fs.readFile(tempPdfPath);
+    const r2Result = await uploadToR2(pdfBuffer, folder, fileName, 'application/pdf');
+
+    // Delete temp file
+    try {
+      await fs.unlink(tempPdfPath);
+    } catch (unlinkErr) {
+      console.warn('Could not delete temp PDF:', unlinkErr);
+    }
+
+    return r2Result;
   } catch (error) {
     console.error('PDF Generation Error:', error);
     if (browser) {
@@ -290,6 +381,17 @@ async function generatePDF(html, fileName) {
         await browser.close();
       } catch (closeError) {
         console.error('Error closing browser:', closeError);
+      }
+    }
+    // Clean up temp file if exists
+    if (tempPdfPath) {
+      try {
+        const fsSync = require('fs');
+        if (fsSync.existsSync(tempPdfPath)) {
+          await fs.unlink(tempPdfPath);
+        }
+      } catch (cleanupErr) {
+        console.warn('Could not cleanup temp file:', cleanupErr);
       }
     }
     throw new Error(`PDF generation failed: ${error.message}`);
@@ -337,13 +439,14 @@ router.post('/generate', auth, checkPermission(['documents', 'letters'], 'create
 
     await document.save();
 
-    // Generate PDF
+    // Generate PDF and upload to R2
     const pdfFileName = `${document.documentNumber}.pdf`;
-    const pdfPath = await generatePDF(finalHtml, pdfFileName);
+    const r2Result = await generatePDFAndUploadToR2(finalHtml, pdfFileName, 'generated-documents');
 
-    // Update document with PDF path
-    document.pdfPath = pdfPath;
-    document.pdfUrl = `/uploads/documents/generated/${pdfFileName}`;
+    // Update document with R2 info
+    document.pdfPath = r2Result.url; // Store R2 URL
+    document.pdfUrl = r2Result.url;
+    document.r2Key = r2Result.key; // Store R2 key for deletion
     document.status = 'generated';
     await document.save();
 
@@ -352,6 +455,7 @@ router.post('/generate', auth, checkPermission(['documents', 'letters'], 'create
       .populate('employee', 'firstName lastName email')
       .populate('generatedBy', 'firstName lastName');
 
+    console.log(`✅ Generated document uploaded to R2: ${r2Result.key}`);
     res.status(201).json(populatedDoc);
   } catch (error) {
     console.error('Document generation error:', error);
@@ -377,15 +481,16 @@ router.post('/upload-generated-docx', auth, checkPermission(['documents', 'lette
 
     await document.save();
 
-    // Decode base64 and save to file
+    // Decode base64 and upload to R2
     const docxFileName = `${document.documentNumber}.docx`;
-    const docxPath = path.join(uploadsDir, docxFileName);
     const buffer = Buffer.from(base64Data, 'base64');
-    await fs.writeFile(docxPath, buffer);
+    
+    const r2Result = await uploadToR2(buffer, 'generated-documents', docxFileName, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
 
-    // Update document with docx path
-    document.pdfPath = docxPath;
-    document.pdfUrl = `/uploads/documents/generated/${docxFileName}`;
+    // Update document with R2 info
+    document.pdfPath = r2Result.url;
+    document.pdfUrl = r2Result.url;
+    document.r2Key = r2Result.key;
     document.status = 'generated';
     await document.save();
 
@@ -394,6 +499,7 @@ router.post('/upload-generated-docx', auth, checkPermission(['documents', 'lette
       .populate('employee', 'firstName lastName email')
       .populate('generatedBy', 'firstName lastName');
 
+    console.log(`✅ DOCX uploaded to R2: ${r2Result.key}`);
     res.status(201).json(populatedDoc);
   } catch (error) {
     console.error('Document upload error:', error);
@@ -401,7 +507,7 @@ router.post('/upload-generated-docx', auth, checkPermission(['documents', 'lette
   }
 });
 
-// Preview PDF (return PDF as base64 or stream for frontend preview)
+// Preview PDF (return PDF from R2 or legacy local storage)
 router.get('/:id/preview', auth, async (req, res) => {
   try {
     const document = await GeneratedDocument.findById(req.params.id);
@@ -409,7 +515,14 @@ router.get('/:id/preview', auth, async (req, res) => {
       return res.status(404).json({ message: 'Document not found' });
     }
 
-    // Check if PDF exists
+    // Check if document is in R2
+    if (document.r2Key) {
+      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600);
+      return res.redirect(signedUrl);
+    }
+
+    // Legacy: Check if PDF exists locally
+    const fsSync = require('fs');
     if (document.pdfPath && fsSync.existsSync(document.pdfPath)) {
       const pdfBuffer = await fs.readFile(document.pdfPath);
       res.setHeader('Content-Type', 'application/pdf');
@@ -418,7 +531,7 @@ router.get('/:id/preview', auth, async (req, res) => {
     }
 
     // Check alternative path
-    if (document.pdfUrl) {
+    if (document.pdfUrl && !document.pdfUrl.startsWith('http')) {
       const altPath = path.join(__dirname, '..', document.pdfUrl);
       if (fsSync.existsSync(altPath)) {
         const pdfBuffer = await fs.readFile(altPath);
@@ -445,29 +558,40 @@ router.get('/:id/download', auth, async (req, res) => {
 
     const safeFileName = `${document.documentNumber || document.title || 'letter'}.pdf`;
 
-    // 1. If physical PDF exists at pdfPath, download it
-    if (document.pdfPath && fsSync.existsSync(document.pdfPath)) {
+    // 1. Check if document is in R2
+    if (document.r2Key) {
+      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600);
+      return res.redirect(signedUrl);
+    }
+
+    // 2. Legacy: Check if physical PDF exists at pdfPath
+    const fsSync = require('fs');
+    if (document.pdfPath && !document.pdfPath.startsWith('http') && fsSync.existsSync(document.pdfPath)) {
       return res.download(document.pdfPath, safeFileName);
     }
 
-    // 2. Check if pdfUrl maps to an existing file in uploadsDir
-    if (document.pdfUrl) {
+    // 3. Check if pdfUrl maps to an existing file in uploadsDir
+    if (document.pdfUrl && !document.pdfUrl.startsWith('http')) {
       const altPath = path.join(__dirname, '..', document.pdfUrl);
       if (fsSync.existsSync(altPath)) {
         return res.download(altPath, safeFileName);
       }
     }
 
-    // 3. If file missing on disk but finalHtml exists, regenerate PDF on the fly
+    // 4. If file missing but finalHtml exists, regenerate and upload to R2
     if (document.finalHtml) {
       try {
         const pdfFileName = `${document.documentNumber || document._id}.pdf`;
-        const pdfPath = await generatePDF(document.finalHtml, pdfFileName);
-        document.pdfPath = pdfPath;
-        document.pdfUrl = `/uploads/documents/generated/${pdfFileName}`;
+        const r2Result = await generatePDFAndUploadToR2(document.finalHtml, pdfFileName, 'generated-documents');
+        
+        document.pdfPath = r2Result.url;
+        document.pdfUrl = r2Result.url;
+        document.r2Key = r2Result.key;
         document.status = 'generated';
         await document.save();
-        return res.download(pdfPath, safeFileName);
+        
+        const signedUrl = await getSignedUrlForR2(r2Result.key, 3600);
+        return res.redirect(signedUrl);
       } catch (pdfErr) {
         console.error('On-the-fly PDF generation error:', pdfErr);
       }
@@ -496,27 +620,24 @@ router.put('/:id', auth, checkPermission(['documents', 'letters'], 'update'), as
     if (placeholderData) document.placeholderData = new Map(Object.entries(placeholderData));
     if (metadata) document.metadata = { ...document.metadata, ...metadata };
 
-    // Regenerate PDF with updated content
+    // Regenerate PDF with updated content and upload to R2
     if (finalHtml) {
       const pdfFileName = `${document.documentNumber}.pdf`;
       
-      // Delete old PDF file if it exists
-      if (document.pdfPath) {
+      // Delete old file from R2 if exists
+      if (document.r2Key) {
         try {
-          const fs = require('fs');
-          if (fs.existsSync(document.pdfPath)) {
-            await fs.unlink(document.pdfPath);
-          }
+          await deleteFromR2(document.r2Key);
         } catch (err) {
-          console.error('Error deleting old PDF:', err);
-          // Continue execution even if old PDF deletion fails
+          console.warn('Could not delete old PDF from R2:', err);
         }
       }
       
-      // Generate new PDF
-      const pdfPath = await generatePDF(finalHtml, pdfFileName);
-      document.pdfPath = pdfPath;
-      document.pdfUrl = `/uploads/documents/generated/${pdfFileName}`;
+      // Generate new PDF and upload to R2
+      const r2Result = await generatePDFAndUploadToR2(finalHtml, pdfFileName, 'generated-documents');
+      document.pdfPath = r2Result.url;
+      document.pdfUrl = r2Result.url;
+      document.r2Key = r2Result.key;
     }
 
     await document.save();
@@ -526,6 +647,7 @@ router.put('/:id', auth, checkPermission(['documents', 'letters'], 'update'), as
       .populate('employee', 'firstName lastName email')
       .populate('generatedBy', 'firstName lastName');
 
+    console.log(`✅ Document updated and re-uploaded to R2: ${document.r2Key}`);
     res.json(populatedDoc);
   } catch (error) {
     console.error('Document update error:', error);
@@ -561,12 +683,20 @@ router.delete('/:id', auth, checkPermission(['documents', 'letters'], 'delete'),
       return res.status(404).json({ message: 'Document not found' });
     }
 
-    // Delete PDF file if exists
-    if (document.pdfPath) {
+    // Delete file from R2 if exists
+    if (document.r2Key) {
+      try {
+        await deleteFromR2(document.r2Key);
+        console.log(`✅ Deleted from R2: ${document.r2Key}`);
+      } catch (err) {
+        console.warn('Could not delete file from R2:', err);
+      }
+    } else if (document.pdfPath) {
+      // Legacy: Delete from local filesystem
       try {
         await fs.unlink(document.pdfPath);
       } catch (err) {
-        console.error('Error deleting PDF:', err);
+        console.warn('Could not delete local PDF:', err);
       }
     }
 
@@ -631,9 +761,9 @@ router.post('/generate-offer-letter', auth, checkPermission(['documents', 'lette
     });
 
     const pdfFileName = `offer-letter-${Date.now()}.pdf`;
-    const pdfPath = await generatePDF(finalHtml, pdfFileName);
+    const r2Result = await generatePDFAndUploadToR2(finalHtml, pdfFileName, 'offer-letters');
 
-    console.log('PDF generated with Puppeteer:', pdfPath);
+    console.log('PDF generated and uploaded to R2:', r2Result.key);
 
     // Create document record
     const document = new GeneratedDocument({
@@ -659,8 +789,9 @@ router.post('/generate-offer-letter', auth, checkPermission(['documents', 'lette
 
     await document.save();
 
-    document.pdfPath = pdfPath;
-    document.pdfUrl = `/uploads/documents/generated/${pdfFileName}`;
+    document.pdfPath = r2Result.url;
+    document.pdfUrl = r2Result.url;
+    document.r2Key = r2Result.key;
     document.status = 'generated';
     await document.save();
 
@@ -669,7 +800,7 @@ router.post('/generate-offer-letter', auth, checkPermission(['documents', 'lette
       .populate('employee', 'firstName lastName email')
       .populate('generatedBy', 'firstName lastName');
 
-    console.log('=== COMPLETED ===');
+    console.log('=== COMPLETED - Offer Letter in R2 ===');
     res.status(201).json(populatedDoc);
   } catch (error) {
     console.error('ERROR:', error);

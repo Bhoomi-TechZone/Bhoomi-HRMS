@@ -110,6 +110,14 @@ const assetSchema = new mongoose.Schema({
     sentOnDate: Date,
     updatedBy: String
   },
+  formPdfUrl: {
+    type: String,
+    default: null
+  },
+  formPdfR2Key: {
+    type: String,
+    default: null
+  },
   assignmentHistory: [{
     statusType: {
       type: String,
@@ -156,7 +164,15 @@ const assetSchema = new mongoose.Schema({
       updatedBy: String
     },
     assignedDate: Date,
-    returnedDate: Date
+    returnedDate: Date,
+    formPdfUrl: {
+      type: String,
+      default: null
+    },
+    formPdfR2Key: {
+      type: String,
+      default: null
+    }
   }]
 }, {
   timestamps: true

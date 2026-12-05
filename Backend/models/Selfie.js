@@ -16,8 +16,16 @@ const selfieSchema = new mongoose.Schema({
     required: false,
     default: ''
   },
+  imageR2Key: {
+    type: String, // R2 storage key for check-in selfie
+    required: false
+  },
   checkOutImage: {
     type: String,
+    required: false
+  },
+  checkOutImageR2Key: {
+    type: String, // R2 storage key for check-out selfie
     required: false
   },
   checkOutTime: {
@@ -27,7 +35,7 @@ const selfieSchema = new mongoose.Schema({
   createdAt: {
     type: Date,
     default: Date.now,
-    expires: 72000 // Automatically delete document after 20 hours (72000 seconds)
+    expires: 86400 // Automatically delete document after 24 hours (86400 seconds)
   }
 });
 

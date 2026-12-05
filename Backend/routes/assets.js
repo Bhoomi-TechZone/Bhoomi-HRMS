@@ -6,6 +6,8 @@ const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const Asset = require('../models/Asset');
 const User = require('../models/User');
+const { generateAssetFormPdf } = require('../utils/assetFormPdfGenerator');
+const { deleteFromR2 } = require('../utils/cloudflareStorage');
 
 // Helper to determine if user has admin/HR access to view and manage all assets
 const isUserAdminOrHR = (user) => {
@@ -426,11 +428,39 @@ router.post('/:id/acknowledge', auth, async (req, res) => {
     await asset.save();
 
     await asset.populate([
-      { path: 'assignedTo', select: 'firstName lastName employeeId username' },
-      { path: 'assignedBy', select: 'firstName lastName employeeId username' },
-      { path: 'assignmentHistory.employee', select: 'firstName lastName employeeId username' },
-      { path: 'assignmentHistory.assignedBy', select: 'firstName lastName employeeId username' }
+      { path: 'assignedTo', select: 'firstName lastName employeeId username designation department joiningDate' },
+      { path: 'assignedBy', select: 'firstName lastName employeeId username designation department' },
+      { path: 'assignmentHistory.employee', select: 'firstName lastName employeeId username designation department joiningDate' },
+      { path: 'assignmentHistory.assignedBy', select: 'firstName lastName employeeId username designation department' }
     ]);
+
+    // Generate asset form PDF and upload to R2 (async, non-blocking)
+    generateAssetFormPdf(asset, asset.assignedTo, asset.assignedBy)
+      .then(async (r2Result) => {
+        asset.formPdfUrl = r2Result.url;
+        asset.formPdfR2Key = r2Result.key;
+        
+        // Also update the current history record
+        if (asset.assignmentHistory && Array.isArray(asset.assignmentHistory) && asset.assignmentHistory.length > 0) {
+          const activeIdx = asset.assignmentHistory.findIndex(h => {
+            if (h.returnedDate) return false;
+            if (!h.employee || !asset.assignedTo) return false;
+            return h.employee.toString() === asset.assignedTo._id.toString();
+          });
+          if (activeIdx !== -1) {
+            asset.assignmentHistory[activeIdx].formPdfUrl = r2Result.url;
+            asset.assignmentHistory[activeIdx].formPdfR2Key = r2Result.key;
+            asset.markModified('assignmentHistory');
+          }
+        }
+        
+        await asset.save();
+        console.log(`✅ Asset form PDF generated and uploaded: ${r2Result.key}`);
+      })
+      .catch(err => {
+        console.error('❌ Error generating asset form PDF:', err);
+        // Don't fail the request, PDF generation is optional
+      });
 
     res.json(asset);
   } catch (error) {
@@ -442,15 +472,92 @@ router.post('/:id/acknowledge', auth, async (req, res) => {
 // Delete asset
 router.delete('/:id', auth, checkPermission('assets', 'delete'), async (req, res) => {
   try {
-    const asset = await Asset.findByIdAndDelete(req.params.id);
+    const asset = await Asset.findById(req.params.id);
     
     if (!asset) {
       return res.status(404).json({ message: 'Asset not found' });
     }
+
+    // Delete asset form PDF from R2 if it exists
+    if (asset.formPdfR2Key) {
+      await deleteFromR2(asset.formPdfR2Key).catch(err => 
+        console.error('Error deleting asset form PDF from R2:', err)
+      );
+    }
+
+    // Delete PDFs from assignment history
+    if (asset.assignmentHistory && Array.isArray(asset.assignmentHistory)) {
+      for (const history of asset.assignmentHistory) {
+        if (history.formPdfR2Key) {
+          await deleteFromR2(history.formPdfR2Key).catch(err => 
+            console.error('Error deleting history PDF from R2:', err)
+          );
+        }
+      }
+    }
+    
+    await Asset.findByIdAndDelete(req.params.id);
     
     res.json({ message: 'Asset deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Error deleting asset' });
+  }
+});
+
+// GET /api/assets/:id/download-form - Download asset handover form PDF
+router.get('/:id/download-form', auth, async (req, res) => {
+  try {
+    const asset = await Asset.findById(req.params.id)
+      .populate('assignedTo', 'firstName lastName employeeId username designation department joiningDate')
+      .populate('assignedBy', 'firstName lastName employeeId username designation department');
+
+    if (!asset) {
+      return res.status(404).json({ message: 'Asset not found' });
+    }
+
+    // Access control: Admin/HR can download, or the assigned employee
+    const hasFullAccess = isUserAdminOrHR(req.user);
+    if (!hasFullAccess) {
+      const assignedId = asset.assignedTo ? (asset.assignedTo._id || asset.assignedTo).toString() : '';
+      const currentUserId = (req.user._id || req.user.id || '').toString();
+      const currentUserEmpId = (req.user.employeeId || '').toString().trim().toLowerCase();
+      const currentUsername = (req.user.username || '').toString().trim().toLowerCase();
+
+      const assignedEmpId = (asset.assignedTo?.employeeId || '').toString().trim().toLowerCase();
+      const assignedUsername = (asset.assignedTo?.username || '').toString().trim().toLowerCase();
+
+      const isAssigned = (assignedId && currentUserId && assignedId === currentUserId) ||
+        (assignedEmpId && currentUserEmpId && assignedEmpId === currentUserEmpId) ||
+        (assignedUsername && currentUsername && assignedUsername === currentUsername);
+
+      if (!isAssigned) {
+        return res.status(403).json({ message: 'Access denied: You can only download asset forms assigned to you' });
+      }
+    }
+
+    // If PDF exists in R2, redirect to it
+    if (asset.formPdfUrl && asset.formPdfR2Key) {
+      return res.redirect(asset.formPdfUrl);
+    }
+
+    // Check if asset has been signed
+    if (!asset.signature || !asset.signedAt) {
+      return res.status(400).json({ message: 'Asset form has not been signed yet. Please sign the acknowledgement first.' });
+    }
+
+    // Generate PDF on-the-fly
+    const r2Result = await generateAssetFormPdf(asset, asset.assignedTo, asset.assignedBy);
+    
+    // Save PDF URL to database
+    asset.formPdfUrl = r2Result.url;
+    asset.formPdfR2Key = r2Result.key;
+    await asset.save();
+
+    // Redirect to R2 URL
+    res.redirect(r2Result.url);
+  } catch (error) {
+    console.error('Error downloading asset form:', error);
+    res.status(500).json({ message: 'Error downloading asset form', error: error.message });
   }
 });
 

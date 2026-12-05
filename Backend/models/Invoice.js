@@ -158,6 +158,14 @@ const invoiceSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
     default: null
+  },
+  pdfUrl: {
+    type: String,
+    default: null
+  },
+  pdfR2Key: {
+    type: String,
+    default: null
   }
 }, {
   timestamps: true

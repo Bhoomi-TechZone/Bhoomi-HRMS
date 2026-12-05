@@ -1044,6 +1044,7 @@ router.get('/', auth, async (req, res) => {
       })
       .populate('updatedBy', 'firstName lastName')
       .sort({ date: -1, loginTime: -1 })
+      .allowDiskUse(true)
       .lean();
 
     if (hasPagination) {
@@ -4317,6 +4318,7 @@ router.post('/run-missed-checkout-cron', auth, async (req, res) => {
 // @route   POST /api/attendance/upload-selfie
 // @desc    Upload selfie before checkin
 // @access  Private
+// OPTIMIZED: Async R2 upload for instant response
 router.post('/upload-selfie', auth, async (req, res) => {
   try {
     const { image, type, location } = req.body;
@@ -4397,7 +4399,34 @@ router.post('/upload-selfie', auth, async (req, res) => {
       }
     }
 
+    // ⚡ RESPOND IMMEDIATELY
     res.json({ message: 'Selfie uploaded successfully' });
+
+    // 🚀 BACKGROUND R2 UPLOAD (non-blocking)
+    setImmediate(async () => {
+      try {
+        const { uploadSelfieToR2 } = require('../utils/selfieHandler');
+        const result = await uploadSelfieToR2(image, req.user.employeeId || req.user._id.toString(), type);
+        
+        // Reload document to avoid conflicts
+        const selfieToUpdate = await Selfie.findById(existingSelfie._id);
+        if (selfieToUpdate) {
+          if (type === 'checkout') {
+            selfieToUpdate.checkOutImage = result.url;
+            selfieToUpdate.checkOutImageR2Key = result.key;
+          } else {
+            selfieToUpdate.image = result.url;
+            selfieToUpdate.imageR2Key = result.key;
+          }
+          await selfieToUpdate.save();
+          console.log(`✅ R2 upload completed for ${req.user.employeeId}`);
+        }
+      } catch (bgError) {
+        console.error(`❌ Background R2 upload failed:`, bgError);
+        // Base64 is already saved as fallback
+      }
+    });
+
   } catch (error) {
     console.error('Error uploading selfie:', error);
     return sendErrorResponse(res, error, 'Unable to upload selfie');
@@ -4405,7 +4434,7 @@ router.post('/upload-selfie', auth, async (req, res) => {
 });
 
 // @route   GET /api/attendance/my-selfie
-// @desc    Check if selfie is uploaded for today
+// @desc    Check if selfie is uploaded for today (OPTIMIZED with lean())
 // @access  Private
 router.get('/my-selfie', auth, async (req, res) => {
   try {
@@ -4417,7 +4446,7 @@ router.get('/my-selfie', auth, async (req, res) => {
     const existingSelfie = await Selfie.findOne({
       employee: req.user._id,
       createdAt: { $gte: startOfDay }
-    }).sort({ createdAt: -1 });
+    }).sort({ createdAt: -1 }).lean(); // OPTIMIZED: Use lean() for faster query
 
     if (existingSelfie) {
       return res.json({

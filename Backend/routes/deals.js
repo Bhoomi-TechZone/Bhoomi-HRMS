@@ -275,7 +275,11 @@ router.get('/', auth, async (req, res) => {
     const skip = (pageNum - 1) * limitNum;
 
     try {
+      // Selective field projection to reduce data transfer size
+      const selectFields = req.query.fields || '-__v -updatedAt';
+      
       let dealsQuery = Deal.find(query)
+        .select(selectFields)
         .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department isActive')
         .populate('createdBy', 'firstName lastName email')
         .populate('relatedLead', 'phone contactNumber requirement')
@@ -314,7 +318,7 @@ router.get('/', auth, async (req, res) => {
 
       res.json(sanitizedDeals || []);
     } catch (popError) {
-      let unpopQuery = Deal.find(query).sort({ createdAt: -1 }).allowDiskUse(true).lean();
+      let unpopQuery = Deal.find(query).select('-__v -updatedAt').sort({ createdAt: -1 }).allowDiskUse(true).lean();
       if (hasPagination) {
         unpopQuery = unpopQuery.skip(skip).limit(limitNum);
       }

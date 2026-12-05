@@ -146,4 +146,12 @@ goalSchema.pre('validate', function (next) {
   next();
 });
 
+// PERFORMANCE OPTIMIZATION: Add indexes for faster queries
+goalSchema.index({ employee: 1, createdAt: -1 }); // For user-specific queries sorted by date
+goalSchema.index({ createdAt: -1 }); // For general time-based queries
+goalSchema.index({ project: 1 }); // For project-based filtering
+goalSchema.index({ 'projects.projectId': 1 }); // For multi-project queries
+goalSchema.index({ 'goals.isCompleted': 1 }); // For completion status queries
+goalSchema.index({ employee: 1, 'goals.isCompleted': 1 }); // Compound index for stats queries
+
 module.exports = mongoose.model('Goal', goalSchema);

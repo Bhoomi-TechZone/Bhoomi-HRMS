@@ -33,6 +33,10 @@ const generatedDocumentSchema = new mongoose.Schema({
   pdfUrl: {
     type: String
   },
+  r2Key: {
+    type: String, // Cloudflare R2 object key (for deletion and direct access)
+    default: null
+  },
   status: {
     type: String,
     enum: ['draft', 'generated', 'sent', 'signed'],

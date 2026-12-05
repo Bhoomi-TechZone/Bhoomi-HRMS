@@ -492,10 +492,23 @@ function Leaves() {
 
   const fetchLeaves = async () => {
     try {
+      // NO pagination params = backend returns lightweight array (timeline excluded)
       const response = await api.get('/leaves');
-      setLeaves(response.data);
+      
+      // Handle both response formats for robustness
+      if (response.data && response.data.leaves && Array.isArray(response.data.leaves)) {
+        // Paginated response: { leaves: [], pagination: {} }
+        setLeaves(response.data.leaves);
+      } else if (Array.isArray(response.data)) {
+        // Legacy array response (expected format)
+        setLeaves(response.data);
+      } else {
+        console.error('[Leaves] Unexpected API response format:', response.data);
+        setLeaves([]);
+      }
     } catch (error) {
-      console.error('Error fetching leaves:', error);
+      console.error('[Leaves] Error fetching leaves:', error);
+      setLeaves([]);
     }
   };
 

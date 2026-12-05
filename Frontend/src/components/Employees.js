@@ -395,6 +395,13 @@ function Employees() {
     fetchAttendanceConfig();
   }, []);
 
+  // OPTIMIZATION: Refetch employees when status filter changes
+  useEffect(() => {
+    if (canReadEmployee) {
+      fetchEmployees();
+    }
+  }, [filterStatus]);
+
   useEffect(() => {
     if (!showViewModal && showClosureSide) {
       const timer = setTimeout(() => {
@@ -600,8 +607,19 @@ function Employees() {
       return;
     }
     try {
-      const response = await api.get("/employees");
+      // OPTIMIZATION: Add pagination and status filter support
+      const params = new URLSearchParams();
+      params.append('limit', '200'); // Load first 200 employees for fast loading
+      
+      // OPTIMIZATION: Fix status filter - only add filter if NOT 'all'
+      if (filterStatus && filterStatus !== 'all') {
+        params.append('status', filterStatus);
+      }
+      
+      const response = await api.get(`/employees?${params.toString()}`);
       console.log('========== FETCH EMPLOYEES ==========');
+      console.log('Loaded employees:', response.data.length);
+      console.log('Status filter:', filterStatus);
       console.log('First employee shift data:', {
         shiftStartTime: response.data[0]?.shiftStartTime,
         shiftEndTime: response.data[0]?.shiftEndTime,

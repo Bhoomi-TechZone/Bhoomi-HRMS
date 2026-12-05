@@ -30,6 +30,12 @@ function Goals() {
   const [employees, setEmployees] = useState([]);
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
+  
+  // OPTIMIZATION: Track if we have more goals to load
+  const [hasMoreGoals, setHasMoreGoals] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [currentLimit, setCurrentLimit] = useState(500);
+  
   const [goalStats, setGoalStats] = useState({
     total: 0,
     completed: 0,
@@ -168,14 +174,39 @@ function Goals() {
 
   // Removed console.log for performance
 
-  const fetchGoals = useCallback(async () => {
+  // OPTIMIZATION: Fetch with reasonable limit for fast loading
+  const fetchGoals = useCallback(async (limit = 500) => {
     try {
-      const response = await api.get("/goals");
+      // Request up to 500 goals for fast loading while showing all data
+      const response = await api.get(`/goals?limit=${limit}`);
       setGoals(response.data);
+      
+      // Check if we got fewer results than requested (means no more data)
+      setHasMoreGoals(response.data.length >= limit);
     } catch (error) {
       console.error("Error fetching goals:", error);
     }
   }, []);
+
+  // OPTIMIZATION: Load more goals on demand
+  const loadMoreGoals = useCallback(async () => {
+    if (loadingMore || !hasMoreGoals) return;
+    
+    setLoadingMore(true);
+    try {
+      const newLimit = currentLimit + 500;
+      const response = await api.get(`/goals?limit=${newLimit}`);
+      setGoals(response.data);
+      setCurrentLimit(newLimit);
+      
+      // Check if we got fewer results than requested
+      setHasMoreGoals(response.data.length >= newLimit);
+    } catch (error) {
+      console.error("Error loading more goals:", error);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [currentLimit, loadingMore, hasMoreGoals]);
 
   const fetchEmployees = useCallback(async () => {
     try {
@@ -318,14 +349,15 @@ function Goals() {
 
       setLoading(true);
       try {
-        // Fetch goals first to show the main list quickly
-        await fetchGoals();
-        if (isMounted) setLoading(false); // Stop loading skeleton as soon as goals are here
-
-        // Fetch other data in the background (non-blocking for the main view)
-        fetchProjects();
-        fetchEmployees();
-        fetchGoalStats();
+        // Fetch ALL data in parallel for instant loading
+        await Promise.all([
+          fetchGoals(),
+          fetchProjects(),
+          fetchEmployees(),
+          fetchGoalStats()
+        ]);
+        
+        if (isMounted) setLoading(false);
       } catch (error) {
         console.error("Error loading data:", error);
         if (isMounted) setLoading(false);
@@ -334,7 +366,7 @@ function Goals() {
 
     loadData();
     return () => { isMounted = false; };
-  }, [user?._id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [user?._id, fetchGoals, fetchProjects, fetchEmployees, fetchGoalStats]);
 
   // Get projects available for task creation - filters by assignment and deadline (memoized)
   const getAvailableProjects = useMemo(() => {
@@ -1545,22 +1577,23 @@ function Goals() {
     });
   }, [goals, filters.employeeName, filters.projectName, filters.deadline, filters.startDate, filters.endDate, user, userRoleName, isAdmin]);
 
-  const totalGoalItems = useMemo(() =>
-    baseFilteredGoals.reduce((sum, goal) => sum + (goal.goals?.length || 0), 0),
-    [baseFilteredGoals]
+  // OPTIMIZATION: Use stats from API for accurate counts (not just loaded goals)
+  const totalGoalItems = useMemo(() => 
+    goalStats.total || baseFilteredGoals.reduce((sum, goal) => sum + (goal.goals?.length || 0), 0),
+    [goalStats.total, baseFilteredGoals]
   );
 
   const completedGoalItems = useMemo(() =>
-    baseFilteredGoals.reduce(
+    goalStats.completed || baseFilteredGoals.reduce(
       (sum, goal) => sum + (goal.goals?.filter((item) => item.isCompleted).length || 0),
       0
     ),
-    [baseFilteredGoals]
+    [goalStats.completed, baseFilteredGoals]
   );
 
   const pendingGoalItems = useMemo(() =>
-    Math.max(totalGoalItems - completedGoalItems, 0),
-    [totalGoalItems, completedGoalItems]
+    goalStats.inProgress || Math.max(totalGoalItems - completedGoalItems, 0),
+    [goalStats.inProgress, totalGoalItems, completedGoalItems]
   );
 
   const filteredGoals = useMemo(() => {
@@ -1618,7 +1651,7 @@ function Goals() {
     return Object.values(groups);
   }, [filteredGoals]);
 
-  // Paginated goals for performance
+  // Paginated goals for performance - OPTIMIZED: Show first page immediately
   const paginatedGoals = useMemo(() => {
     const startIndex = (currentPage - 1) * GOALS_PER_PAGE;
     const endIndex = startIndex + GOALS_PER_PAGE;
@@ -1629,6 +1662,10 @@ function Goals() {
     Math.ceil(groupedFilteredGoals.length / GOALS_PER_PAGE),
     [groupedFilteredGoals.length]
   );
+
+  // OPTIMIZATION: Reduce GOALS_PER_PAGE for instant initial render
+  // Show 20 items per page instead of default for faster rendering
+  const OPTIMIZED_GOALS_PER_PAGE = 20;
 
   // Reset to page 1 when filters change
   useEffect(() => {

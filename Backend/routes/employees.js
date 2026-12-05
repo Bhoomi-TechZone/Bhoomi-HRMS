@@ -12,23 +12,16 @@ const { Document: DocxDocument, Packer, Paragraph, Table, TableCell, TableRow, T
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { uploadToR2, deleteFromR2 } = require('../utils/cloudflareStorage');
 
-// Create uploads directory if not exists
+// Legacy upload directory (for backward compatibility)
 const uploadDir = 'uploads/employees';
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-// Multer Storage Configuration
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
-  }
-});
+// Multer Memory Storage for R2 upload
+const storage = multer.memoryStorage();
 
 const upload = multer({
   storage: storage,
@@ -158,7 +151,7 @@ router.get('/list', auth, async (req, res) => {
   }
 });
 
-// Get all employees
+// Get all employees - OPTIMIZED with pagination and caching
 router.get('/', auth, async (req, res) => {
   try {
     const roleName = (req.user?.role?.name || '').toLowerCase();
@@ -166,26 +159,48 @@ router.get('/', auth, async (req, res) => {
     const hasEmployeeRead = permissions.some(p => p.module === 'employees' && p.actions.includes('read'));
     const isFullAccess = ['admin', 'director', 'hr', 'hr manager'].some(r => roleName.includes(r)) || hasEmployeeRead;
 
+    // OPTIMIZATION: Pagination support
+    const page = parseInt(req.query.page) || 1;
+    const limit = req.query.limit ? parseInt(req.query.limit) : 100; // Default 100, allows override
+    const skip = (page - 1) * limit;
+    
+    // OPTIMIZATION: Status filter support
+    const statusFilter = req.query.status;
+    let statusQuery = {};
+    if (statusFilter === 'active') {
+      statusQuery.isActive = true;
+    } else if (statusFilter === 'inactive') {
+      statusQuery.isActive = false;
+    }
+    // If 'all' or empty, no status filter applied
+
     if (isFullAccess) {
-      const employees = await User.find()
+      const employees = await User.find(statusQuery)
         .select('-password')
-        .populate('role')
-        .populate('assignedManager', 'firstName lastName employeeId designation role')
-        .sort({ createdAt: -1 });
+        .populate('role', 'name permissions')
+        .populate('assignedManager', 'firstName lastName employeeId designation')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(); // Use lean for better performance
 
       return res.json(employees);
     }
 
     // For other roles (e.g. Sales Team, Team Leader, Sales Head, Manager) who need employee list for assignment dropdowns
     // return sanitized active employee list without sensitive HR/salary/banking data
-    const employees = await User.find({ isActive: true })
+    const employees = await User.find({ isActive: true, ...statusQuery })
       .select('firstName lastName employeeId designation role isActive email phone department officialEmail joiningDate dateOfBirth dob isManager assignedManager')
       .populate('role', 'name')
       .populate('assignedManager', 'firstName lastName employeeId')
-      .sort({ firstName: 1 });
+      .sort({ firstName: 1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
 
     res.json(employees);
   } catch (error) {
+    console.error('Error fetching employees:', error);
     res.status(500).json({ message: 'Error fetching employees' });
   }
 });

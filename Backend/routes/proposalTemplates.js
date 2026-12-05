@@ -195,7 +195,9 @@ router.get('/', auth, checkPermission('proposals', 'read'), async (req, res) => 
     try {
         const templates = await ProposalTemplate.find()
             .populate('createdBy', 'firstName lastName')
-            .sort({ createdAt: -1 });
+            .sort({ createdAt: -1 })
+            .allowDiskUse(true)
+            .lean();
         res.json(templates);
     } catch (error) {
         console.error('Error fetching templates:', error);

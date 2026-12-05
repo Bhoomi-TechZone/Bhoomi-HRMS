@@ -324,9 +324,27 @@ function Letters() {
 
   const fetchDocuments = useCallback(async () => {
     setLoading(true);
-    try { const res = await api.get('/document-generator'); setDocuments(res.data); }
-    catch (e) { console.error(e); }
-    finally { setLoading(false); }
+    try {
+      //  NO pagination params = backend returns lightweight array (finalHtml excluded) 
+      const res = await api.get('/document-generator');
+      
+      // Handle both response formats for robustness
+      if (res.data && res.data.documents && Array.isArray(res.data.documents)) {
+        // Paginated response: { documents: [], pagination: {} }
+        setDocuments(res.data.documents);
+      } else if (Array.isArray(res.data)) {
+        // Legacy array response (expected format)
+        setDocuments(res.data);
+      } else {
+        console.error('[Letters] Unexpected API response format:', res.data);
+        setDocuments([]);
+      }
+    } catch (e) {
+      console.error('[Letters] Error fetching documents:', e);
+      setDocuments([]);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   const handleSaveEdit = async () => {

@@ -6,35 +6,24 @@ const fs = require('fs');
 const auth = require('../middleware/auth');
 const ClientDocument = require('../models/ClientDocument');
 const Client = require('../models/Client');
+const { createR2Multer, uploadMultipleR2Middleware, deleteFromR2, getSignedUrlForR2 } = require('../utils/cloudflareStorage');
 
-// Configure multer for client document uploads
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const uploadPath = path.join(__dirname, '../uploads/client-documents');
-    if (!fs.existsSync(uploadPath)) {
-      fs.mkdirSync(uploadPath, { recursive: true });
-    }
-    cb(null, uploadPath);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + '-' + file.originalname);
-  }
-});
-
-const upload = multer({
-  storage,
+// Configure multer for R2 upload
+const upload = createR2Multer('client-documents', {
   limits: { fileSize: 15 * 1024 * 1024 }, // 15MB limit
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = /pdf|doc|docx|xls|xlsx|jpg|jpeg|png|webp|zip/;
-    const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-    const mimetype = allowedTypes.test(file.mimetype) || file.mimetype === 'application/pdf' || file.mimetype.startsWith('image/');
-
-    if (extname || mimetype) {
-      return cb(null, true);
-    }
-    cb(new Error('Invalid file type. Allowed: PDF, DOC, DOCX, XLS, XLSX, JPG, PNG, WEBP, ZIP.'));
-  }
+  allowedMimeTypes: [
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'application/zip',
+    'application/x-zip-compressed'
+  ]
 });
 
 // GET all client documents
@@ -71,32 +60,36 @@ router.post('/', auth, (req, res, next) => {
     }
     next();
   });
-}, async (req, res) => {
-  const files = req.files || (req.file ? [req.file] : []);
-
+}, uploadMultipleR2Middleware('client-documents'), async (req, res) => {
   try {
-    if (!files || files.length === 0) {
+    if (!req.r2Files || req.r2Files.length === 0) {
       return res.status(400).json({ message: 'No file uploaded' });
     }
 
     const { clientId, category, title, description, metadata } = req.body;
 
     if (!clientId) {
-      files.forEach(f => {
-        if (f.path && fs.existsSync(f.path)) {
-          try { fs.unlinkSync(f.path); } catch (e) {}
+      // Cleanup R2 files
+      for (const r2File of req.r2Files) {
+        try {
+          await deleteFromR2(r2File.key);
+        } catch (err) {
+          console.error('Failed to cleanup R2 file:', err);
         }
-      });
+      }
       return res.status(400).json({ message: 'Client ID is required' });
     }
 
     const client = await Client.findById(clientId);
     if (!client) {
-      files.forEach(f => {
-        if (f.path && fs.existsSync(f.path)) {
-          try { fs.unlinkSync(f.path); } catch (e) {}
+      // Cleanup R2 files
+      for (const r2File of req.r2Files) {
+        try {
+          await deleteFromR2(r2File.key);
+        } catch (err) {
+          console.error('Failed to cleanup R2 file:', err);
         }
-      });
+      }
       return res.status(404).json({ message: 'Client not found' });
     }
 
@@ -112,8 +105,8 @@ router.post('/', auth, (req, res, next) => {
     const validCategories = ['Aadhar Card', 'PAN Card', 'Agreement', 'Receipts', 'Other'];
     const createdDocs = [];
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
+    for (let i = 0; i < req.r2Files.length; i++) {
+      const r2File = req.r2Files[i];
       const itemMeta = (Array.isArray(parsedMeta) && parsedMeta[i]) ? parsedMeta[i] : {};
 
       let docCategory = itemMeta.category || category || 'Other';
@@ -121,9 +114,9 @@ router.post('/', auth, (req, res, next) => {
         docCategory = 'Other';
       }
 
-      const defaultTitle = files.length === 1 && title
+      const defaultTitle = req.r2Files.length === 1 && title
         ? title
-        : (itemMeta.title || `${docCategory} - ${file.originalname}`);
+        : (itemMeta.title || `${docCategory} - ${r2File.originalName}`);
       const docDescription = itemMeta.description !== undefined ? itemMeta.description : (description || '');
 
       const document = await ClientDocument.create({
@@ -131,10 +124,11 @@ router.post('/', auth, (req, res, next) => {
         title: defaultTitle,
         category: docCategory,
         description: docDescription,
-        filename: file.originalname,
-        filepath: file.path,
-        filesize: file.size,
-        mimetype: file.mimetype,
+        filename: r2File.originalName,
+        filepath: r2File.url,
+        r2Key: r2File.key,
+        filesize: r2File.size,
+        mimetype: r2File.mimeType,
         uploadedBy: req.user._id,
         status: 'approved'
       });

@@ -1,0 +1,283 @@
+const { PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const { r2Client, R2_BUCKET, R2_PUBLIC_URL } = require('../config/cloudflare');
+const multer = require('multer');
+const path = require('path');
+const crypto = require('crypto');
+
+/**
+ * Upload file buffer to Cloudflare R2
+ * @param {Buffer} fileBuffer - The file buffer to upload
+ * @param {string} folder - The folder path in R2 (e.g., 'documents', 'invoices')
+ * @param {string} originalName - Original filename
+ * @param {string} mimeType - File MIME type
+ * @returns {Promise<{key: string, url: string, bucket: string}>}
+ */
+async function uploadToR2(fileBuffer, folder, originalName, mimeType) {
+    try {
+        // Generate unique filename
+        const timestamp = Date.now();
+        const randomString = crypto.randomBytes(8).toString('hex');
+        const ext = path.extname(originalName);
+        const baseName = path.basename(originalName, ext).replace(/[^a-zA-Z0-9]/g, '-');
+        const fileName = `${timestamp}-${randomString}-${baseName}${ext}`;
+        
+        // Construct the key (path in R2)
+        const key = `${folder}/${fileName}`;
+
+        const command = new PutObjectCommand({
+            Bucket: R2_BUCKET,
+            Key: key,
+            Body: fileBuffer,
+            ContentType: mimeType,
+            Metadata: {
+                originalName: originalName,
+                uploadedAt: new Date().toISOString(),
+            },
+        });
+
+        await r2Client.send(command);
+
+        // Construct public URL
+        const url = R2_PUBLIC_URL 
+            ? `${R2_PUBLIC_URL}/${key}` 
+            : `https://${R2_BUCKET}.r2.cloudflarestorage.com/${key}`;
+
+        console.log(`✅ File uploaded to R2: ${key}`);
+
+        return {
+            key,
+            url,
+            bucket: R2_BUCKET,
+            fileName,
+            folder,
+        };
+    } catch (error) {
+        console.error('❌ Error uploading to R2:', error);
+        throw new Error(`Failed to upload file to Cloudflare R2: ${error.message}`);
+    }
+}
+
+/**
+ * Delete file from Cloudflare R2
+ * @param {string} key - The file key/path in R2
+ * @returns {Promise<boolean>}
+ */
+async function deleteFromR2(key) {
+    try {
+        const command = new DeleteObjectCommand({
+            Bucket: R2_BUCKET,
+            Key: key,
+        });
+
+        await r2Client.send(command);
+        console.log(`✅ File deleted from R2: ${key}`);
+        return true;
+    } catch (error) {
+        console.error('❌ Error deleting from R2:', error);
+        throw new Error(`Failed to delete file from Cloudflare R2: ${error.message}`);
+    }
+}
+
+/**
+ * Generate signed URL for temporary access to private files
+ * @param {string} key - The file key/path in R2
+ * @param {number} expiresIn - URL expiration time in seconds (default: 3600)
+ * @returns {Promise<string>}
+ */
+async function getSignedUrlForR2(key, expiresIn = 3600) {
+    try {
+        const command = new GetObjectCommand({
+            Bucket: R2_BUCKET,
+            Key: key,
+        });
+
+        const signedUrl = await getSignedUrl(r2Client, command, { expiresIn });
+        return signedUrl;
+    } catch (error) {
+        console.error('❌ Error generating signed URL:', error);
+        throw new Error(`Failed to generate signed URL: ${error.message}`);
+    }
+}
+
+/**
+ * Check if file exists in R2
+ * @param {string} key - The file key/path in R2
+ * @returns {Promise<boolean>}
+ */
+async function fileExistsInR2(key) {
+    try {
+        const command = new HeadObjectCommand({
+            Bucket: R2_BUCKET,
+            Key: key,
+        });
+
+        await r2Client.send(command);
+        return true;
+    } catch (error) {
+        if (error.name === 'NotFound') {
+            return false;
+        }
+        throw error;
+    }
+}
+
+/**
+ * Multer configuration for Cloudflare R2 storage
+ * @param {string} folder - The folder path in R2
+ * @param {object} options - Additional options (fileFilter, limits, etc.)
+ * @returns {multer.Multer}
+ */
+function createR2Multer(folder, options = {}) {
+    const storage = multer.memoryStorage(); // Store in memory before uploading to R2
+
+    const fileFilter = options.fileFilter || ((req, file, cb) => {
+        // Default: allow common document and image types
+        const allowedMimes = [
+            'application/pdf',
+            'application/msword',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'application/vnd.ms-excel',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'image/jpeg',
+            'image/jpg',
+            'image/png',
+            'image/webp',
+            'image/gif',
+            'text/plain',
+            'application/zip',
+            'application/x-zip-compressed',
+        ];
+
+        if (options.allowedMimeTypes) {
+            if (options.allowedMimeTypes.includes(file.mimetype)) {
+                cb(null, true);
+            } else {
+                cb(new Error(`Invalid file type. Allowed types: ${options.allowedMimeTypes.join(', ')}`));
+            }
+        } else if (allowedMimes.includes(file.mimetype)) {
+            cb(null, true);
+        } else {
+            cb(new Error('Invalid file type. Only documents and images are allowed.'));
+        }
+    });
+
+    return multer({
+        storage,
+        fileFilter,
+        limits: options.limits || { fileSize: 10 * 1024 * 1024 }, // Default: 10MB
+    });
+}
+
+/**
+ * Middleware to upload file to R2 after multer processes it
+ * @param {string} folder - The folder path in R2
+ * @param {string} fieldName - The field name from the form (default: 'file')
+ * @returns {Function} Express middleware
+ */
+function uploadR2Middleware(folder, fieldName = 'file') {
+    return async (req, res, next) => {
+        try {
+            const file = req.file;
+            
+            if (!file) {
+                return next();
+            }
+
+            const result = await uploadToR2(
+                file.buffer,
+                folder,
+                file.originalname,
+                file.mimetype
+            );
+
+            // Attach R2 info to request for downstream use
+            req.r2File = {
+                ...result,
+                originalName: file.originalname,
+                mimeType: file.mimetype,
+                size: file.size,
+            };
+
+            next();
+        } catch (error) {
+            console.error('❌ R2 upload middleware error:', error);
+            return res.status(500).json({ 
+                message: 'Failed to upload file to storage', 
+                error: error.message 
+            });
+        }
+    };
+}
+
+/**
+ * Middleware to upload multiple files to R2
+ * @param {string} folder - The folder path in R2
+ * @param {string} fieldName - The field name from the form (default: 'files')
+ * @returns {Function} Express middleware
+ */
+function uploadMultipleR2Middleware(folder, fieldName = 'files') {
+    return async (req, res, next) => {
+        try {
+            const files = req.files;
+            
+            if (!files || files.length === 0) {
+                return next();
+            }
+
+            const uploadPromises = files.map(file => 
+                uploadToR2(file.buffer, folder, file.originalname, file.mimetype)
+            );
+
+            const results = await Promise.all(uploadPromises);
+
+            // Attach R2 info to request
+            req.r2Files = results.map((result, index) => ({
+                ...result,
+                originalName: files[index].originalname,
+                mimeType: files[index].mimetype,
+                size: files[index].size,
+            }));
+
+            next();
+        } catch (error) {
+            console.error('❌ R2 multiple upload middleware error:', error);
+            return res.status(500).json({ 
+                message: 'Failed to upload files to storage', 
+                error: error.message 
+            });
+        }
+    };
+}
+
+/**
+ * Extract R2 key from URL
+ * @param {string} url - The R2 file URL
+ * @returns {string|null} - The extracted key or null
+ */
+function extractKeyFromUrl(url) {
+    if (!url) return null;
+    
+    try {
+        // Handle both custom domain and R2 URLs
+        const urlObj = new URL(url);
+        const pathname = urlObj.pathname;
+        
+        // Remove leading slash
+        return pathname.startsWith('/') ? pathname.substring(1) : pathname;
+    } catch (error) {
+        console.error('Error extracting key from URL:', error);
+        return null;
+    }
+}
+
+module.exports = {
+    uploadToR2,
+    deleteFromR2,
+    getSignedUrlForR2,
+    fileExistsInR2,
+    createR2Multer,
+    uploadR2Middleware,
+    uploadMultipleR2Middleware,
+    extractKeyFromUrl,
+};

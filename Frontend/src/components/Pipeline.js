@@ -2825,6 +2825,7 @@ function Pipeline() {
     const [deals, setDeals] = useState([]);
     const [contacts, setContacts] = useState([]);
     const [employees, setEmployees] = useState([]);
+    const [employeesLoaded, setEmployeesLoaded] = useState(false);
 
     // Compute pipeline view scope ('public' | 'team' | 'private')
     const pipelineViewScope = useMemo(() => {
@@ -3229,6 +3230,23 @@ function Pipeline() {
     const setDetailActiveTab = useCallback((detailTab) => setQueryState({ detailTab }), [setQueryState]);
     const setSelectedStageFilter = useCallback((stage) => setQueryState({ stage }), [setQueryState]);
 
+    // Track which tabs have been loaded to prevent redundant API calls
+    const [loadedTabs, setLoadedTabs] = useState(new Set());
+    const [tabLoadingStates, setTabLoadingStates] = useState({});
+
+    // Function to manually refresh current tab data
+    const refreshCurrentTabData = useCallback(() => {
+        if (activeTab) {
+            console.log(`[Pipeline] Manually refreshing ${activeTab} data...`);
+            setLoadedTabs(prev => {
+                const newSet = new Set(prev);
+                newSet.delete(activeTab);
+                return newSet;
+            });
+            // The useEffect will automatically reload the data
+        }
+    }, [activeTab]);
+
     // Restrict contacts tab to admin only; automatically redirect non-admin users to deals
     useEffect(() => {
         if (!isAdmin && activeTab === 'contacts') {
@@ -3500,6 +3518,34 @@ function Pipeline() {
             };
         }
     }, [detailedDealId, activeTab]);
+
+    // Lazy load employees data only when needed (when viewing deal details or assigning)
+    useEffect(() => {
+        let isMounted = true;
+        
+        // Load employees if deals tab is active and employees not yet loaded
+        const shouldLoadEmployees = (
+            (activeTab === 'deals' && deals.length > 0 && !employeesLoaded) ||
+            (detailedDealId && !employeesLoaded)
+        );
+
+        if (shouldLoadEmployees) {
+            console.log('[Pipeline] Lazy loading employees data...');
+            api.get('/employees')
+                .catch(() => api.get('/employees/list'))
+                .then(res => {
+                    if (isMounted && Array.isArray(res?.data)) {
+                        setEmployees(res.data);
+                        setEmployeesLoaded(true);
+                        console.log('[Pipeline] Employees loaded lazily');
+                    }
+                })
+                .catch(err => console.warn('[Pipeline] Employees load failed:', err.message));
+        }
+
+        return () => { isMounted = false; };
+    }, [activeTab, deals.length, detailedDealId, employeesLoaded]);
+
     const [dealActivities, setDealActivities] = useState({});
 
     const [newActivityType, setNewActivityType] = useState('note'); // 'note' | 'email' | 'message' | 'call'
@@ -4032,10 +4078,12 @@ function Pipeline() {
         return newActivity;
     }, [contacts, deals, user]);
 
-    // Initial Backend Data Fetching
+    // Tab-Based Backend Data Fetching (Performance Optimized with Caching)
     useEffect(() => {
         let isMounted = true;
-        // Clear legacy mock/static localStorage caches so only live database records are used
+        let deletedStagesCache = [];
+        
+        // Clear legacy mock/static localStorage caches
         try {
             localStorage.removeItem('crm_deals');
             localStorage.removeItem('crm_contacts');
@@ -4049,238 +4097,301 @@ function Pipeline() {
             }
         } catch (e) { }
 
-        const fetchAllData = async () => {
-            setIsLoading(true);
-            let loadedDeals = [];
-            let deletedStagesCache = [];
-
-            const applyPipelineConfig = (cfg, dealsList) => {
-                if (!cfg) return;
-                const deletedStages = Array.isArray(cfg.deletedStages) ? cfg.deletedStages : [];
-                deletedStagesCache = deletedStages;
-                const deletedPipelines = Array.isArray(cfg.deletedPipelines) ? cfg.deletedPipelines : [];
-                if (deletedStages.length > 0) {
-                    try { localStorage.setItem('crm_deleted_stages', JSON.stringify(deletedStages)); } catch (e) { }
-                }
-                if (deletedPipelines.length > 0) {
-                    try { localStorage.setItem('crm_deleted_pipelines', JSON.stringify(deletedPipelines)); } catch (e) { }
-                }
-                const legacyDummyNames = ['marketing qualified (mql)', 'marketing qualified', 'sales qualified (sql)', 'sales qualified', 'opportunity', 'opportunity stage', 'customer', 'retention & customer'];
-                if (Array.isArray(cfg.contactStages)) {
-                    const cleanedContactStages = cfg.contactStages.filter(s =>
-                        !deletedStages.includes((s.name || s.id || '').toLowerCase()) &&
-                        !legacyDummyNames.includes((s.name || s.id || '').toLowerCase())
-                    );
-                    setContactStages(cleanedContactStages);
-                    try { localStorage.setItem('crm_contact_stages', JSON.stringify(cleanedContactStages)); } catch (e) { }
-                }
-                if (Array.isArray(cfg.leadStages) && cfg.leadStages.length > 0) {
-                    const cleanedLeadStages = cfg.leadStages.filter(s => !deletedStages.includes(String(s).toLowerCase()));
-                    setLeadStages(cleanedLeadStages);
-                    try { localStorage.setItem('crm_lead_stages', JSON.stringify(cleanedLeadStages)); } catch (e) { }
-                }
-                if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) {
-                    const seen = new Set();
-                    let cleanedPipelines = cfg.pipelines
-                        .filter(p => !deletedPipelines.includes((p.name || p.id || '').toLowerCase()))
-                        .map((p, idx) => ({
-                            ...p,
-                            id: p.id || p.name || `pipeline-${idx}`,
-                            name: p.name || p.id || `Stage ${idx + 1}`
-                        }))
-                        .filter(p => {
-                            const key = (p.name || p.id || '').toLowerCase().trim();
-                            if (!key || seen.has(key)) return false;
-                            seen.add(key);
-                            return true;
-                        });
-                    if (!cleanedPipelines.some(p => (p.name || p.id || '').toLowerCase() === 'lost') && !deletedPipelines.includes('lost')) {
-                        cleanedPipelines = [{ id: 'Lost', name: 'Lost', badgeClass: 'lost', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedPipelines];
-                    }
-                    if (!cleanedPipelines.some(p => (p.name || p.id || '').toLowerCase() === 'new lead') && !deletedPipelines.includes('new lead')) {
-                        cleanedPipelines = [{ id: 'New Lead', name: 'New Lead', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedPipelines];
-                    }
-                    if (!cleanedPipelines.some(p => (p.name || p.id || '').toLowerCase() === 'initial') && !deletedPipelines.includes('initial')) {
-                        cleanedPipelines = [...cleanedPipelines, { id: 'Initial', name: 'Initial', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }];
-                    }
-                    setPipelines(cleanedPipelines);
-                    try { localStorage.setItem('crm_pipelines', JSON.stringify(cleanedPipelines)); } catch (e) { }
-                }
-                if (Array.isArray(cfg.stages) && cfg.stages.length > 0) {
-                    let cleanedStages = [...cfg.stages];
-                    if (!cleanedStages.some(s => (s.name || s.id || '').toLowerCase() === 'lost')) {
-                        cleanedStages = [{ id: 'Lost', name: 'Lost', badgeClass: 'lost', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedStages];
-                    }
-                    if (!cleanedStages.some(s => (s.name || s.id || '').toLowerCase() === 'new lead')) {
-                        cleanedStages = [{ id: 'New Lead', name: 'New Lead', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedStages];
-                    }
-                    if (!cleanedStages.some(s => (s.name || s.id || '').toLowerCase() === 'initial')) {
-                        cleanedStages = [...cleanedStages, { id: 'Initial', name: 'Initial', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }];
-                    }
-                    setStages(cleanedStages);
-                    try { localStorage.setItem('crm_stages', JSON.stringify(cleanedStages)); } catch (e) { }
-                }
-                if (Array.isArray(cfg.pipelineOptions) && cfg.pipelineOptions.length > 0) {
-                    let cleanedPipelineOptions = cfg.pipelineOptions.filter(p => !deletedPipelines.includes(String(p).toLowerCase()));
-                    if (!cleanedPipelineOptions.some(p => p.toLowerCase() === 'lost') && !deletedPipelines.includes('lost')) {
-                        cleanedPipelineOptions = ['Lost', ...cleanedPipelineOptions];
-                    }
-                    if (!cleanedPipelineOptions.some(p => p.toLowerCase() === 'new lead') && !deletedPipelines.includes('new lead')) {
-                        cleanedPipelineOptions = ['New Lead', ...cleanedPipelineOptions];
-                    }
-                    if (!cleanedPipelineOptions.some(p => p.toLowerCase() === 'initial') && !deletedPipelines.includes('initial')) {
-                        cleanedPipelineOptions = [...cleanedPipelineOptions, 'Initial'];
-                    }
-                    setPipelineOptions(cleanedPipelineOptions);
-                    try { localStorage.setItem('crm_pipeline_options', JSON.stringify(cleanedPipelineOptions)); } catch (e) { }
-                }
-
-                // Dynamically discover any pipelines and stages from loaded deals
-                if (dealsList && dealsList.length > 0) {
-                    const dealPipelines = Array.from(new Set(dealsList.map(d => d.pipeline).filter(Boolean)));
-                    setPipelines(prev => {
-                        const current = prev || [];
-                        const names = new Set(current.map(p => (p.name || p.id || '').toLowerCase()));
-                        const toAdd = dealPipelines.filter(dp => !names.has(dp.toLowerCase())).map(dp => {
-                            const matchedDeal = dealsList.find(d => (d.pipeline || '').toLowerCase() === dp.toLowerCase());
-                            const dDate = matchedDeal ? getItemCreationDate(matchedDeal) : null;
-                            const isPostCutoff = dDate && dDate >= DATA_CUTOFF_DATE;
-                            return {
-                                id: dp,
-                                name: dp,
-                                createdAt: isPostCutoff ? (matchedDeal.createdAt || new Date().toISOString()) : '2026-09-01T00:00:00+05:30'
-                            };
-                        });
-                        return toAdd.length > 0 ? [...current, ...toAdd] : current;
+        const applyPipelineConfig = (cfg, dealsList) => {
+            if (!cfg) return;
+            const deletedStages = Array.isArray(cfg.deletedStages) ? cfg.deletedStages : [];
+            deletedStagesCache = deletedStages;
+            const deletedPipelines = Array.isArray(cfg.deletedPipelines) ? cfg.deletedPipelines : [];
+            if (deletedStages.length > 0) {
+                try { localStorage.setItem('crm_deleted_stages', JSON.stringify(deletedStages)); } catch (e) { }
+            }
+            if (deletedPipelines.length > 0) {
+                try { localStorage.setItem('crm_deleted_pipelines', JSON.stringify(deletedPipelines)); } catch (e) { }
+            }
+            const legacyDummyNames = ['marketing qualified (mql)', 'marketing qualified', 'sales qualified (sql)', 'sales qualified', 'opportunity', 'opportunity stage', 'customer', 'retention & customer'];
+            if (Array.isArray(cfg.contactStages)) {
+                const cleanedContactStages = cfg.contactStages.filter(s =>
+                    !deletedStages.includes((s.name || s.id || '').toLowerCase()) &&
+                    !legacyDummyNames.includes((s.name || s.id || '').toLowerCase())
+                );
+                setContactStages(cleanedContactStages);
+                try { localStorage.setItem('crm_contact_stages', JSON.stringify(cleanedContactStages)); } catch (e) { }
+            }
+            if (Array.isArray(cfg.leadStages) && cfg.leadStages.length > 0) {
+                const cleanedLeadStages = cfg.leadStages.filter(s => !deletedStages.includes(String(s).toLowerCase()));
+                setLeadStages(cleanedLeadStages);
+                try { localStorage.setItem('crm_lead_stages', JSON.stringify(cleanedLeadStages)); } catch (e) { }
+            }
+            if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) {
+                const seen = new Set();
+                let cleanedPipelines = cfg.pipelines
+                    .filter(p => !deletedPipelines.includes((p.name || p.id || '').toLowerCase()))
+                    .map((p, idx) => ({
+                        ...p,
+                        id: p.id || p.name || `pipeline-${idx}`,
+                        name: p.name || p.id || `Stage ${idx + 1}`
+                    }))
+                    .filter(p => {
+                        const key = (p.name || p.id || '').toLowerCase().trim();
+                        if (!key || seen.has(key)) return false;
+                        seen.add(key);
+                        return true;
                     });
-                    setPipelineOptions(prev => {
-                        const current = prev || [];
-                        const lower = new Set(current.map(p => String(p).toLowerCase()));
-                        const toAdd = dealPipelines.filter(dp => !lower.has(dp.toLowerCase()));
-                        return toAdd.length > 0 ? [...current, ...toAdd] : current;
-                    });
-
-                    const dealStages = Array.from(new Set(dealsList.map(d => d.stage).filter(Boolean)));
-                    setStages(prev => {
-                        const current = prev || [];
-                        const names = new Set(current.map(s => (s.name || s.id || '').toLowerCase()));
-                        const toAdd = dealStages.filter(ds => !names.has(ds.toLowerCase())).map(ds => {
-                            const matchedDeal = dealsList.find(d => (d.stage || '').toLowerCase() === ds.toLowerCase());
-                            const dDate = matchedDeal ? getItemCreationDate(matchedDeal) : null;
-                            const isPostCutoff = dDate && dDate >= DATA_CUTOFF_DATE;
-                            return {
-                                id: ds,
-                                name: ds,
-                                badgeClass: 'new',
-                                isCustom: true,
-                                createdAt: isPostCutoff ? (matchedDeal.createdAt || new Date().toISOString()) : '2026-09-01T00:00:00+05:30'
-                            };
-                        });
-                        return toAdd.length > 0 ? [...current, ...toAdd] : current;
-                    });
+                if (!cleanedPipelines.some(p => (p.name || p.id || '').toLowerCase() === 'lost') && !deletedPipelines.includes('lost')) {
+                    cleanedPipelines = [{ id: 'Lost', name: 'Lost', badgeClass: 'lost', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedPipelines];
                 }
-            };
-
-            // 1. Fire background non-blocking requests in parallel immediately
-            const bgPromise = Promise.allSettled([
-                api.get('/pipeline-contacts'),
-                api.get('/pipeline-companies'),
-                api.get('/pipeline-tasks'),
-                api.get('/payment-records'),
-                api.get('/employees').catch(() => api.get('/employees/list'))
-            ]);
-
-            // 2. Fetch critical Deals + Pipeline Configs in parallel and render Deals immediately!
-            try {
-                const dealsParams = isAdmin ? { dataViewMode: adminDataViewMode } : {};
-                const [dealsResult, configResult] = await Promise.allSettled([
-                    api.get('/deals', { params: dealsParams }),
-                    api.get('/pipeline-configs')
-                ]);
-
-                if (isMounted) {
-                    if (dealsResult.status === 'fulfilled' && Array.isArray(dealsResult.value?.data)) {
-                        loadedDeals = dealsResult.value.data;
-                        setDeals(loadedDeals);
-                    } else {
-                        if (dealsResult.status === 'rejected') {
-                            console.warn('Deals API load:', dealsResult.reason?.message);
-                        }
-                        setDeals([]);
-                    }
-
-                    if (configResult.status === 'fulfilled' && configResult.value?.data) {
-                        applyPipelineConfig(configResult.value.data, loadedDeals);
-                    } else if (configResult.status === 'rejected') {
-                        console.warn('Pipeline configs API load:', configResult.reason?.message);
-                    }
+                if (!cleanedPipelines.some(p => (p.name || p.id || '').toLowerCase() === 'new lead') && !deletedPipelines.includes('new lead')) {
+                    cleanedPipelines = [{ id: 'New Lead', name: 'New Lead', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedPipelines];
                 }
-            } finally {
-                if (isMounted) setIsLoading(false);
+                if (!cleanedPipelines.some(p => (p.name || p.id || '').toLowerCase() === 'initial') && !deletedPipelines.includes('initial')) {
+                    cleanedPipelines = [...cleanedPipelines, { id: 'Initial', name: 'Initial', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }];
+                }
+                setPipelines(cleanedPipelines);
+                try { localStorage.setItem('crm_pipelines', JSON.stringify(cleanedPipelines)); } catch (e) { }
+            }
+            if (Array.isArray(cfg.stages) && cfg.stages.length > 0) {
+                let cleanedStages = [...cfg.stages];
+                if (!cleanedStages.some(s => (s.name || s.id || '').toLowerCase() === 'lost')) {
+                    cleanedStages = [{ id: 'Lost', name: 'Lost', badgeClass: 'lost', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedStages];
+                }
+                if (!cleanedStages.some(s => (s.name || s.id || '').toLowerCase() === 'new lead')) {
+                    cleanedStages = [{ id: 'New Lead', name: 'New Lead', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }, ...cleanedStages];
+                }
+                if (!cleanedStages.some(s => (s.name || s.id || '').toLowerCase() === 'initial')) {
+                    cleanedStages = [...cleanedStages, { id: 'Initial', name: 'Initial', badgeClass: 'new', createdAt: '2026-10-17T00:00:00+05:30' }];
+                }
+                setStages(cleanedStages);
+                try { localStorage.setItem('crm_stages', JSON.stringify(cleanedStages)); } catch (e) { }
+            }
+            if (Array.isArray(cfg.pipelineOptions) && cfg.pipelineOptions.length > 0) {
+                let cleanedPipelineOptions = cfg.pipelineOptions.filter(p => !deletedPipelines.includes(String(p).toLowerCase()));
+                if (!cleanedPipelineOptions.some(p => p.toLowerCase() === 'lost') && !deletedPipelines.includes('lost')) {
+                    cleanedPipelineOptions = ['Lost', ...cleanedPipelineOptions];
+                }
+                if (!cleanedPipelineOptions.some(p => p.toLowerCase() === 'new lead') && !deletedPipelines.includes('new lead')) {
+                    cleanedPipelineOptions = ['New Lead', ...cleanedPipelineOptions];
+                }
+                if (!cleanedPipelineOptions.some(p => p.toLowerCase() === 'initial') && !deletedPipelines.includes('initial')) {
+                    cleanedPipelineOptions = [...cleanedPipelineOptions, 'Initial'];
+                }
+                setPipelineOptions(cleanedPipelineOptions);
+                try { localStorage.setItem('crm_pipeline_options', JSON.stringify(cleanedPipelineOptions)); } catch (e) { }
             }
 
-            // 3. Process background results (contacts, companies, tasks, payments, employees)
-            const [contactsRes, compRes, tasksRes, payRes, empRes] = await bgPromise;
-            if (!isMounted) return;
-
-            if (contactsRes.status === 'fulfilled' && Array.isArray(contactsRes.value?.data)) {
-                const initialContacts = contactsRes.value.data;
-                setContacts(initialContacts);
-
-                if (initialContacts.length > 0) {
-                    const contactLeadStages = Array.from(new Set(initialContacts.map(c => c.leadStage).filter(Boolean)));
-                    setContactStages(prev => {
-                        const current = prev || [];
-                        const names = new Set(current.map(s => (s.name || s.id || '').toLowerCase()));
-                        const toAdd = contactLeadStages
-                            .filter(st => !names.has(st.toLowerCase()) && !deletedStagesCache.includes(st.toLowerCase()))
-                            .map((st, i) => {
-                                const matchedContact = initialContacts.find(c => (c.leadStage || '').toLowerCase() === st.toLowerCase());
-                                const cDate = matchedContact ? getItemCreationDate(matchedContact) : null;
-                                const isPostCutoff = cDate && cDate >= DATA_CUTOFF_DATE;
-                                return {
-                                    id: st,
-                                    name: st,
-                                    badgeClass: ['new', 'hot', 'cold', 'won', 'custom'][i % 5],
-                                    createdAt: isPostCutoff ? (matchedContact.createdAt || new Date().toISOString()) : '2026-09-01T00:00:00+05:30'
-                                };
-                            });
-                        return toAdd.length > 0 ? [...current, ...toAdd] : current;
+            // Dynamically discover pipelines/stages from loaded deals
+            if (dealsList && dealsList.length > 0) {
+                const dealPipelines = Array.from(new Set(dealsList.map(d => d.pipeline).filter(Boolean)));
+                setPipelines(prev => {
+                    const current = prev || [];
+                    const names = new Set(current.map(p => (p.name || p.id || '').toLowerCase()));
+                    const toAdd = dealPipelines.filter(dp => !names.has(dp.toLowerCase())).map(dp => {
+                        const matchedDeal = dealsList.find(d => (d.pipeline || '').toLowerCase() === dp.toLowerCase());
+                        const dDate = matchedDeal ? getItemCreationDate(matchedDeal) : null;
+                        const isPostCutoff = dDate && dDate >= DATA_CUTOFF_DATE;
+                        return {
+                            id: dp,
+                            name: dp,
+                            createdAt: isPostCutoff ? (matchedDeal.createdAt || new Date().toISOString()) : '2026-09-01T00:00:00+05:30'
+                        };
                     });
-                    setLeadStages(prev => {
-                        const current = prev || [];
-                        const lower = new Set(current.map(s => String(s).toLowerCase()));
-                        const toAdd = contactLeadStages.filter(st => !lower.has(st.toLowerCase()) && !deletedStagesCache.includes(st.toLowerCase()));
-                        return toAdd.length > 0 ? [...current, ...toAdd] : current;
-                    });
-                }
-            } else {
-                setContacts([]);
-            }
-
-            if (compRes.status === 'fulfilled' && Array.isArray(compRes.value?.data)) {
-                setCompanies(compRes.value.data);
-            }
-            if (tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value?.data)) {
-                setTasks(tasksRes.value.data);
-            }
-            if (payRes.status === 'fulfilled' && Array.isArray(payRes.value?.data)) {
-                const grouped = {};
-                payRes.value.data.forEach(r => {
-                    const key = r.dealId || r.contactId || 'general';
-                    if (!grouped[key]) grouped[key] = [];
-                    grouped[key].push(r);
+                    return toAdd.length > 0 ? [...current, ...toAdd] : current;
                 });
-                setPaymentRecords(grouped);
-            }
-            if (empRes.status === 'fulfilled' && Array.isArray(empRes.value?.data)) {
-                setEmployees(empRes.value.data);
+                setPipelineOptions(prev => {
+                    const current = prev || [];
+                    const lower = new Set(current.map(p => String(p).toLowerCase()));
+                    const toAdd = dealPipelines.filter(dp => !lower.has(dp.toLowerCase()));
+                    return toAdd.length > 0 ? [...current, ...toAdd] : current;
+                });
+
+                const dealStages = Array.from(new Set(dealsList.map(d => d.stage).filter(Boolean)));
+                setStages(prev => {
+                    const current = prev || [];
+                    const names = new Set(current.map(s => (s.name || s.id || '').toLowerCase()));
+                    const toAdd = dealStages.filter(ds => !names.has(ds.toLowerCase())).map(ds => {
+                        const matchedDeal = dealsList.find(d => (d.stage || '').toLowerCase() === ds.toLowerCase());
+                        const dDate = matchedDeal ? getItemCreationDate(matchedDeal) : null;
+                        const isPostCutoff = dDate && dDate >= DATA_CUTOFF_DATE;
+                        return {
+                            id: ds,
+                            name: ds,
+                            badgeClass: 'new',
+                            isCustom: true,
+                            createdAt: isPostCutoff ? (matchedDeal.createdAt || new Date().toISOString()) : '2026-09-01T00:00:00+05:30'
+                        };
+                    });
+                    return toAdd.length > 0 ? [...current, ...toAdd] : current;
+                });
             }
         };
 
-        fetchAllData();
+        const loadTabData = async () => {
+            if (!activeTab) return;
+            
+            // Skip loading if tab data is already loaded (unless it's deals and admin mode changed)
+            const shouldReload = activeTab === 'deals' && isAdmin;
+            if (loadedTabs.has(activeTab) && !shouldReload) {
+                console.log(`[Pipeline] ${activeTab} data already loaded, skipping`);
+                return;
+            }
+            
+            // Set loading state for this specific tab
+            setTabLoadingStates(prev => ({ ...prev, [activeTab]: true }));
+            setIsLoading(true);
+            console.log(`[Pipeline] Loading data for tab: ${activeTab}`);
+            const startTime = Date.now();
+
+            try {
+                switch(activeTab) {
+                    case 'deals': {
+                        // Load deals + pipeline configs (employees loaded separately when needed)
+                        const dealsParams = isAdmin ? { dataViewMode: adminDataViewMode } : {};
+                        const [dealsResult, configResult] = await Promise.allSettled([
+                            api.get('/deals', { params: dealsParams }),
+                            api.get('/pipeline-configs')
+                        ]);
+
+                        if (isMounted) {
+                            let loadedDeals = [];
+                            if (dealsResult.status === 'fulfilled' && Array.isArray(dealsResult.value?.data)) {
+                                loadedDeals = dealsResult.value.data;
+                                setDeals(loadedDeals);
+                            } else {
+                                console.warn('[Pipeline] Deals load failed:', dealsResult.reason?.message);
+                                setDeals([]);
+                            }
+
+                            if (configResult.status === 'fulfilled' && configResult.value?.data) {
+                                applyPipelineConfig(configResult.value.data, loadedDeals);
+                            }
+
+                            // Mark tab as loaded
+                            setLoadedTabs(prev => new Set([...prev, 'deals']));
+                            console.log(`[Pipeline] Deals tab loaded in ${Date.now() - startTime}ms`);
+                        }
+                        break;
+                    }
+
+                    case 'contacts': {
+                        // Load contacts + pipeline configs
+                        const [contactsResult, configResult] = await Promise.allSettled([
+                            api.get('/pipeline-contacts'),
+                            api.get('/pipeline-configs')
+                        ]);
+
+                        if (isMounted) {
+                            if (contactsResult.status === 'fulfilled' && Array.isArray(contactsResult.value?.data)) {
+                                const initialContacts = contactsResult.value.data;
+                                setContacts(initialContacts);
+
+                                if (initialContacts.length > 0) {
+                                    const contactLeadStages = Array.from(new Set(initialContacts.map(c => c.leadStage).filter(Boolean)));
+                                    setContactStages(prev => {
+                                        const current = prev || [];
+                                        const names = new Set(current.map(s => (s.name || s.id || '').toLowerCase()));
+                                        const toAdd = contactLeadStages
+                                            .filter(st => !names.has(st.toLowerCase()) && !deletedStagesCache.includes(st.toLowerCase()))
+                                            .map((st, i) => {
+                                                const matchedContact = initialContacts.find(c => (c.leadStage || '').toLowerCase() === st.toLowerCase());
+                                                const cDate = matchedContact ? getItemCreationDate(matchedContact) : null;
+                                                const isPostCutoff = cDate && cDate >= DATA_CUTOFF_DATE;
+                                                return {
+                                                    id: st,
+                                                    name: st,
+                                                    badgeClass: ['new', 'hot', 'cold', 'won', 'custom'][i % 5],
+                                                    createdAt: isPostCutoff ? (matchedContact.createdAt || new Date().toISOString()) : '2026-09-01T00:00:00+05:30'
+                                                };
+                                            });
+                                        return toAdd.length > 0 ? [...current, ...toAdd] : current;
+                                    });
+                                    setLeadStages(prev => {
+                                        const current = prev || [];
+                                        const lower = new Set(current.map(s => String(s).toLowerCase()));
+                                        const toAdd = contactLeadStages.filter(st => !lower.has(st.toLowerCase()) && !deletedStagesCache.includes(st.toLowerCase()));
+                                        return toAdd.length > 0 ? [...current, ...toAdd] : current;
+                                    });
+                                }
+                            } else {
+                                setContacts([]);
+                            }
+
+                            if (configResult.status === 'fulfilled' && configResult.value?.data) {
+                                const cfg = configResult.value.data;
+                                if (Array.isArray(cfg.contactStages)) {
+                                    const legacyDummyNames = ['marketing qualified (mql)', 'marketing qualified', 'sales qualified (sql)', 'sales qualified', 'opportunity', 'opportunity stage', 'customer', 'retention & customer'];
+                                    const cleanedContactStages = cfg.contactStages.filter(s =>
+                                        !deletedStagesCache.includes((s.name || s.id || '').toLowerCase()) &&
+                                        !legacyDummyNames.includes((s.name || s.id || '').toLowerCase())
+                                    );
+                                    setContactStages(cleanedContactStages);
+                                }
+                            }
+
+                            // Mark tab as loaded
+                            setLoadedTabs(prev => new Set([...prev, 'contacts']));
+                            console.log(`[Pipeline] Contacts tab loaded in ${Date.now() - startTime}ms`);
+                        }
+                        break;
+                    }
+
+                    case 'companies': {
+                        // Load companies only
+                        const compResult = await api.get('/pipeline-companies');
+                        if (isMounted && Array.isArray(compResult?.data)) {
+                            setCompanies(compResult.data);
+                            setLoadedTabs(prev => new Set([...prev, 'companies']));
+                            console.log(`[Pipeline] Companies tab loaded in ${Date.now() - startTime}ms`);
+                        }
+                        break;
+                    }
+
+                    case 'tasks': {
+                        // Load tasks only
+                        const tasksResult = await api.get('/pipeline-tasks');
+                        if (isMounted && Array.isArray(tasksResult?.data)) {
+                            setTasks(tasksResult.data);
+                            setLoadedTabs(prev => new Set([...prev, 'tasks']));
+                            console.log(`[Pipeline] Tasks tab loaded in ${Date.now() - startTime}ms`);
+                        }
+                        break;
+                    }
+
+                    case 'reminders': {
+                        // Reminders use tasks data - load if not already loaded
+                        if (!loadedTabs.has('tasks') && tasks.length === 0) {
+                            const tasksResult = await api.get('/pipeline-tasks');
+                            if (isMounted && Array.isArray(tasksResult?.data)) {
+                                setTasks(tasksResult.data);
+                                setLoadedTabs(prev => new Set([...prev, 'tasks']));
+                            }
+                        }
+                        setLoadedTabs(prev => new Set([...prev, 'reminders']));
+                        console.log(`[Pipeline] Reminders tab ready in ${Date.now() - startTime}ms`);
+                        break;
+                    }
+
+                    case 'integration':
+                    case 'ai-sensy':
+                        // These tabs don't need heavy data loads
+                        setLoadedTabs(prev => new Set([...prev, activeTab]));
+                        console.log(`[Pipeline] ${activeTab} tab - no data load needed`);
+                        break;
+
+                    default:
+                        console.log(`[Pipeline] Unknown tab: ${activeTab}`);
+                }
+            } catch (error) {
+                console.error(`[Pipeline] Error loading ${activeTab} data:`, error);
+            } finally {
+                if (isMounted) {
+                    setIsLoading(false);
+                    setTabLoadingStates(prev => ({ ...prev, [activeTab]: false }));
+                }
+            }
+        };
+
+        loadTabData();
         return () => { isMounted = false; };
-    }, []);
+    }, [activeTab, adminDataViewMode]);
 
 
     const detailedContact = useMemo(() => {

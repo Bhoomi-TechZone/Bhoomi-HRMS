@@ -7,8 +7,9 @@ const Attendance = require('../models/Attendance');
 const User = require('../models/User');
 const Role = require('../models/Role');
 const { sendNotification } = require('../utils/socketNotifier');
+const dashboardCache = require('../utils/dashboardCache');
 
-// Get all goals (admin can see all, employee sees their own)
+// Get all goals (admin can see all, employee sees their own) - OPTIMIZED with caching
 router.get('/', auth, async (req, res) => {
   try {
     let query = {};
@@ -31,9 +32,9 @@ router.get('/', auth, async (req, res) => {
       query.employee = req.user._id;
     }
 
-    // Pagination support
+    // OPTIMIZATION: Smart pagination - if limit not specified, return all with max 500
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 1000; // Default limit to 1000 to improve performance
+    const limit = req.query.limit ? parseInt(req.query.limit) : 500; // Allow frontend to request all
     const skip = (page - 1) * limit;
 
     // Date range filter support
@@ -59,44 +60,55 @@ router.get('/', auth, async (req, res) => {
       };
     }
 
+    // OPTIMIZATION: Cache key based on user and filters
+    const cacheKey = `goals:${hasFullAccess ? 'all' : req.user._id}:${page}:${limit}:${JSON.stringify(query)}`;
+    const cached = dashboardCache.get(cacheKey);
+    
+    if (cached) {
+      console.log(`[Goals API] ⚡ Returned ${cached.length} goals from CACHE (instant)`);
+      return res.json(cached);
+    }
+
+    console.log('[Goals API] Loading goals from database...');
+    const startTime = Date.now();
+
+    // OPTIMIZED: Use lean() for better performance, select only needed fields
     const goals = await Goal.find(query)
       .populate({
         path: 'employee',
         select: 'firstName lastName employeeId department designation',
-        populate: {
-          path: 'role',
-          select: 'name'
-        }
+        options: { lean: true }
       })
       .populate({
         path: 'project',
-        select: 'name startDate deadline status'
+        select: 'name startDate deadline status',
+        options: { lean: true }
       })
       .populate({
         path: 'projects.projectId',
-        select: 'name startDate deadline status'
+        select: 'name startDate deadline status',
+        options: { lean: true }
       })
-      .populate('createdBy', 'firstName lastName')
+      .populate({
+        path: 'createdBy',
+        select: 'firstName lastName',
+        options: { lean: true }
+      })
       .populate({
         path: 'reviewRequest.teamLeader',
-        select: 'firstName lastName role',
-        populate: {
-          path: 'role',
-          select: 'name'
-        }
-      })
-      .populate({
-        path: 'reviewRequest.history.teamLeader',
-        select: 'firstName lastName role',
-        populate: {
-          path: 'role',
-          select: 'name'
-        }
+        select: 'firstName lastName',
+        options: { lean: true }
       })
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
       .lean(); // Use lean for better performance
+
+    const duration = Date.now() - startTime;
+    console.log(`[Goals API] Loaded ${goals.length} goals in ${duration}ms`);
+
+    // OPTIMIZATION: Cache the results for 2 minutes (instant subsequent loads)
+    dashboardCache.set(cacheKey, goals, 120); // 120 seconds = 2 minutes
 
     res.json(goals);
   } catch (error) {
@@ -125,6 +137,26 @@ router.get('/stats', auth, async (req, res) => {
       // Regular users can only see their own tasks stats
       query.employee = req.user._id;
     }
+
+    // OPTIMIZATION: Use aggregation pipeline for counts (much faster than loading all docs)
+    const taskCounts = await Goal.aggregate([
+      { $match: query },
+      { $unwind: '$goals' },
+      {
+        $group: {
+          _id: null,
+          totalTasks: { $sum: 1 },
+          completedTasks: {
+            $sum: { $cond: ['$goals.isCompleted', 1, 0] }
+          },
+          pendingTasks: {
+            $sum: { $cond: ['$goals.isCompleted', 0, 1] }
+          }
+        }
+      }
+    ]);
+
+    const counts = taskCounts[0] || { totalTasks: 0, completedTasks: 0, pendingTasks: 0 };
 
     // 1. Get stats for Today's Activities (for Completed, In Progress, No Check-in)
     const today = new Date();
@@ -221,10 +253,10 @@ router.get('/stats', auth, async (req, res) => {
       inProgressEmployees: inProgressEmployeesCount,
       delayedEmployees: delayedEmployeeIds.size,
       noCheckInEmployees: noCheckInCount,
-      // Keep legacy fields just in case types depend on them, though likely unused now
-      total: 0,
-      completed: 0,
-      inProgress: 0,
+      // OPTIMIZATION: Return actual task counts (not just loaded ones)
+      total: counts.totalTasks,
+      completed: counts.completedTasks,
+      inProgress: counts.pendingTasks,
       delayed: 0
     });
   } catch (error) {

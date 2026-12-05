@@ -7,50 +7,26 @@ const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const Document = require('../models/Document');
 const User = require('../models/User');
+const { createR2Multer, uploadR2Middleware, deleteFromR2, extractKeyFromUrl, getSignedUrlForR2 } = require('../utils/cloudflareStorage');
 
-// Configure multer for file uploads
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const uploadPath = path.join(__dirname, '../uploads/documents');
-    if (!fs.existsSync(uploadPath)) {
-      fs.mkdirSync(uploadPath, { recursive: true });
-    }
-    cb(null, uploadPath);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + '-' + file.originalname);
-  }
-});
-
-const upload = multer({ 
-  storage,
+// Configure multer for R2 upload
+const upload = createR2Multer('documents', {
   limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
-  fileFilter: (req, file, cb) => {
-    const allowedExtensions = ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.jpg', '.jpeg', '.png'];
-    const ext = path.extname(file.originalname).toLowerCase();
-    
-    const allowedMimeTypes = [
-      'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'application/vnd.ms-excel',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'application/x-zip-compressed',
-      'application/zip',
-      'application/octet-stream',
-      'image/jpeg',
-      'image/jpg',
-      'image/pjpeg',
-      'image/png',
-      'image/x-png'
-    ];
-
-    if (allowedExtensions.includes(ext) || allowedMimeTypes.includes((file.mimetype || '').toLowerCase())) {
-      return cb(null, true);
-    }
-    cb(new Error('Invalid file type. Only PDF, DOC, DOCX, XLS, XLSX, JPG, PNG are allowed.'));
-  }
+  allowedMimeTypes: [
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/x-zip-compressed',
+    'application/zip',
+    'application/octet-stream',
+    'image/jpeg',
+    'image/jpg',
+    'image/pjpeg',
+    'image/png',
+    'image/x-png'
+  ]
 });
 
 // Auto-sync helper to ensure User profile documents are reflected in Document collection
@@ -117,58 +93,174 @@ const syncUserDocuments = async (userId) => {
   }
 };
 
-// Get all documents
+// Get all documents (Optimized with pagination - Backward Compatible)
 router.get('/', auth, checkPermission('documents', 'read'), async (req, res) => {
   try {
-    const documents = await Document.find()
+    // Check if pagination is requested
+    const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
+
+    // LOG: Debug pagination detection
+    console.log('[Documents API] Query params:', { 
+      page: req.query.page, 
+      limit: req.query.limit, 
+      usePagination,
+      allParams: req.query 
+    });
+
+    // Parse filters
+    const filters = {};
+    if (req.query.category) filters.category = req.query.category;
+    if (req.query.status) filters.status = req.query.status;
+    if (req.query.userId) filters.user = req.query.userId;
+    if (req.query.search) {
+      filters.$or = [
+        { title: { $regex: req.query.search, $options: 'i' } },
+        { filename: { $regex: req.query.search, $options: 'i' } },
+        { category: { $regex: req.query.search, $options: 'i' } }
+      ];
+    }
+
+    if (!usePagination) {
+      console.log('[Documents API] Using LEGACY mode (no pagination) - loading ALL records');
+      // Legacy support: Return array directly
+      const documents = await Document.find(filters)
+        .populate('uploadedBy', 'firstName lastName email')
+        .populate('user', 'firstName lastName email')
+        .populate('approvedBy', 'firstName lastName')
+        .sort({ createdAt: -1 })
+        .lean();
+      
+      console.log(`[Documents API] Returned ${documents.length} documents (legacy array format)`);
+      return res.json(documents);
+    }
+
+    // Pagination mode
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
+    const skip = (page - 1) * limit;
+
+    console.log(`[Documents API] Using PAGINATION mode - Page ${page}, Limit ${limit}, Skip ${skip}`);
+
+    const startTime = Date.now();
+    const total = await Document.countDocuments(filters);
+    console.log(`[Documents API] Total documents: ${total} (counted in ${Date.now() - startTime}ms)`);
+
+    const fetchStart = Date.now();
+    const documents = await Document.find(filters)
       .populate('uploadedBy', 'firstName lastName email')
       .populate('user', 'firstName lastName email')
       .populate('approvedBy', 'firstName lastName')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
     
-    res.json(documents);
+    console.log(`[Documents API] Fetched ${documents.length} documents in ${Date.now() - fetchStart}ms`);
+    
+    res.json({
+      documents,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        hasMore: skip + documents.length < total
+      }
+    });
   } catch (error) {
+    console.error('[Documents API] Error fetching documents:', error);
     res.status(500).json({ message: 'Error fetching documents' });
   }
 });
 
-// Get my documents (for employees)
+// Get my documents (for employees) - Optimized with pagination - Backward Compatible
 router.get('/my-documents', auth, checkPermission(['my-documents', 'documents'], 'read'), async (req, res) => {
   try {
     // Auto-sync profile docs if any are registered on the user record
     await syncUserDocuments(req.user._id);
 
-    const documents = await Document.find({ $or: [{ uploadedBy: req.user._id }, { user: req.user._id }] })
+    // Check if pagination is requested
+    const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
+
+    console.log('[My-Documents API] Query params:', { 
+      page: req.query.page, 
+      limit: req.query.limit, 
+      usePagination 
+    });
+
+    // Parse filters
+    const filters = { $or: [{ uploadedBy: req.user._id }, { user: req.user._id }] };
+    if (req.query.category) filters.category = req.query.category;
+    if (req.query.status) filters.status = req.query.status;
+
+    if (!usePagination) {
+      console.log('[My-Documents API] Using LEGACY mode (no pagination)');
+      // Legacy support: Return array directly
+      const documents = await Document.find(filters)
+        .populate('uploadedBy', 'firstName lastName email')
+        .populate('user', 'firstName lastName email')
+        .populate('approvedBy', 'firstName lastName')
+        .sort({ createdAt: -1 })
+        .lean();
+      
+      console.log(`[My-Documents API] Returned ${documents.length} documents (legacy array)`);
+      return res.json(documents);
+    }
+
+    // Pagination mode
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
+    const skip = (page - 1) * limit;
+
+    console.log(`[My-Documents API] Using PAGINATION - Page ${page}, Limit ${limit}`);
+
+    const total = await Document.countDocuments(filters);
+    console.log(`[My-Documents API] Total: ${total}`);
+
+    const documents = await Document.find(filters)
       .populate('uploadedBy', 'firstName lastName email')
       .populate('user', 'firstName lastName email')
       .populate('approvedBy', 'firstName lastName')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
     
-    res.json(documents);
+    console.log(`[My-Documents API] Fetched ${documents.length} documents`);
+    
+    res.json({
+      documents,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        hasMore: skip + documents.length < total
+      }
+    });
   } catch (error) {
-    console.error('Error fetching my-documents:', error);
+    console.error('[My-Documents API] Error:', error);
     res.status(500).json({ message: 'Error fetching documents' });
   }
 });
 
 // Upload document
-router.post('/', auth, checkPermission(['my-documents', 'documents'], ['create', 'read']), upload.single('document'), async (req, res) => {
+router.post('/', auth, checkPermission(['my-documents', 'documents'], ['create', 'read']), upload.single('document'), uploadR2Middleware('documents'), async (req, res) => {
   try {
-    if (!req.file) {
+    if (!req.r2File) {
       return res.status(400).json({ message: 'No file uploaded' });
     }
 
-    const normalizedPath = req.file.path.replace(/\\/g, '/');
-
     const document = await Document.create({
-      title: req.body.title || req.file.originalname,
+      title: req.body.title || req.r2File.originalName,
       description: req.body.description || '',
       category: req.body.category || 'Other',
       subCategory: req.body.subCategory || '',
-      filename: req.file.originalname,
-      filepath: normalizedPath,
-      filesize: req.file.size,
-      mimetype: req.file.mimetype,
+      filename: req.r2File.originalName,
+      filepath: req.r2File.url, // Store R2 URL
+      r2Key: req.r2File.key, // Store R2 key for deletion
+      filesize: req.r2File.size,
+      mimetype: req.r2File.mimeType,
       uploadedBy: req.user._id,
       user: req.user._id,
       status: 'pending'
@@ -178,9 +270,13 @@ router.post('/', auth, checkPermission(['my-documents', 'documents'], ['create',
     await document.populate('user', 'firstName lastName email');
     res.status(201).json(document);
   } catch (error) {
-    // Delete uploaded file if database save fails
-    if (req.file && fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
+    // Delete from R2 if database save fails
+    if (req.r2File && req.r2File.key) {
+      try {
+        await deleteFromR2(req.r2File.key);
+      } catch (delErr) {
+        console.error('Failed to cleanup R2 file:', delErr);
+      }
     }
     console.error('Upload error:', error);
     res.status(500).json({ message: 'Error uploading document', error: error.message });
@@ -360,7 +456,7 @@ router.get('/:id/preview', auth, async (req, res) => {
       return res.status(404).json({ message: 'Document not found' });
     }
 
-    // Permission check — Admin always allowed; or owner (uploadedBy / user) or documents/my-documents read permission
+    // Permission check
     const isAdmin = req.user.role && (req.user.role.name === 'Admin' || req.user.role === 'Admin');
     const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
                     (document.user && document.user.toString() === req.user._id.toString());
@@ -372,16 +468,23 @@ router.get('/:id/preview', auth, async (req, res) => {
       return res.status(403).json({ message: 'You do not have permission to view this document' });
     }
 
+    // Check if document is stored in R2
+    if (document.r2Key) {
+      // Generate signed URL for preview
+      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600); // 1 hour expiry
+      return res.redirect(signedUrl);
+    }
+
+    // Legacy: Check local filesystem
     const absFilePath = resolveDocumentPath(document.filepath);
     if (!absFilePath) {
-      return res.status(404).json({ message: 'File not found on server' });
+      return res.status(404).json({ message: 'File not found' });
     }
 
     const stat = fs.statSync(absFilePath);
     const mimeType = document.mimetype || 'application/octet-stream';
     const downloadFilename = document.filename || path.basename(absFilePath);
 
-    // Set headers so the browser renders inline instead of downloading
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadFilename)}"`);
     res.setHeader('Content-Length', stat.size);
@@ -403,8 +506,7 @@ router.get('/:id/download', auth, async (req, res) => {
       return res.status(404).json({ message: 'Document not found' });
     }
     
-    // Check if user has permission to download
-    // Admin always allowed; or owner (uploadedBy / user) or documents/my-documents read permission
+    // Permission check
     const isAdmin = req.user.role && (req.user.role.name === 'Admin' || req.user.role === 'Admin');
     const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
                     (document.user && document.user.toString() === req.user._id.toString());
@@ -416,6 +518,14 @@ router.get('/:id/download', auth, async (req, res) => {
       return res.status(403).json({ message: 'You do not have permission to download this document' });
     }
     
+    // Check if document is stored in R2
+    if (document.r2Key) {
+      // Generate signed URL for download
+      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600); // 1 hour expiry
+      return res.redirect(signedUrl);
+    }
+
+    // Legacy: Check local filesystem
     const absFilePath = resolveDocumentPath(document.filepath);
     if (!absFilePath) {
       return res.status(404).json({ message: 'File not found on server' });
@@ -430,12 +540,18 @@ router.get('/:id/download', auth, async (req, res) => {
 });
 
 // Update own document (for employees) - with optional file re-upload/replacement
-router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'documents'], ['update', 'create', 'read']), upload.single('document'), async (req, res) => {
+router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'documents'], ['update', 'create', 'read']), upload.single('document'), uploadR2Middleware('documents'), async (req, res) => {
   try {
     const document = await Document.findById(req.params.id);
     
     if (!document) {
-      if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      if (req.r2File && req.r2File.key) {
+        try {
+          await deleteFromR2(req.r2File.key);
+        } catch (delErr) {
+          console.error('Failed to cleanup R2 file:', delErr);
+        }
+      }
       return res.status(404).json({ message: 'Document not found' });
     }
     
@@ -444,13 +560,25 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
     const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
                     (document.user && document.user.toString() === req.user._id.toString());
     if (!isAdmin && !isOwner) {
-      if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      if (req.r2File && req.r2File.key) {
+        try {
+          await deleteFromR2(req.r2File.key);
+        } catch (delErr) {
+          console.error('Failed to cleanup R2 file:', delErr);
+        }
+      }
       return res.status(403).json({ message: 'Not authorized to edit this document' });
     }
     
     // Only allow editing if document is pending or rejected
     if (document.status === 'approved' && !isAdmin) {
-      if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      if (req.r2File && req.r2File.key) {
+        try {
+          await deleteFromR2(req.r2File.key);
+        } catch (delErr) {
+          console.error('Failed to cleanup R2 file:', delErr);
+        }
+      }
       return res.status(400).json({ message: 'Cannot edit approved documents' });
     }
     
@@ -461,22 +589,31 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
     document.category = category || document.category;
     if (subCategory !== undefined) document.subCategory = subCategory;
 
-    // If new file was uploaded, safely replace the old file and reset status to pending
-    if (req.file) {
-      const oldFilePath = resolveDocumentPath(document.filepath);
-      if (oldFilePath && fs.existsSync(oldFilePath)) {
+    // If new file was uploaded, replace the old file and reset status to pending
+    if (req.r2File) {
+      // Delete old file from R2 or filesystem
+      if (document.r2Key) {
         try {
-          fs.unlinkSync(oldFilePath);
+          await deleteFromR2(document.r2Key);
         } catch (e) {
-          console.warn('Could not remove old document file:', e.message);
+          console.warn('Could not remove old document from R2:', e.message);
+        }
+      } else {
+        const oldFilePath = resolveDocumentPath(document.filepath);
+        if (oldFilePath && fs.existsSync(oldFilePath)) {
+          try {
+            fs.unlinkSync(oldFilePath);
+          } catch (e) {
+            console.warn('Could not remove old document file:', e.message);
+          }
         }
       }
 
-      const normalizedPath = req.file.path.replace(/\\/g, '/');
-      document.filename = req.file.originalname;
-      document.filepath = normalizedPath;
-      document.filesize = req.file.size;
-      document.mimetype = req.file.mimetype;
+      document.filename = req.r2File.originalName;
+      document.filepath = req.r2File.url;
+      document.r2Key = req.r2File.key;
+      document.filesize = req.r2File.size;
+      document.mimetype = req.r2File.mimeType;
 
       // Reset status to pending for review and clear any previous rejection note
       document.status = 'pending';
@@ -491,8 +628,12 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
     
     res.json(document);
   } catch (error) {
-    if (req.file && fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
+    if (req.r2File && req.r2File.key) {
+      try {
+        await deleteFromR2(req.r2File.key);
+      } catch (delErr) {
+        console.error('Failed to cleanup R2 file:', delErr);
+      }
     }
     console.error('Update error:', error);
     res.status(500).json({ message: 'Error updating document', error: error.message });
@@ -520,13 +661,21 @@ router.delete('/my-documents/:id', auth, checkPermission(['my-documents', 'docum
       return res.status(400).json({ message: 'Cannot delete approved documents' });
     }
     
-    // Delete file from filesystem
-    const absFilePath = resolveDocumentPath(document.filepath);
-    if (absFilePath && fs.existsSync(absFilePath)) {
+    // Delete file from R2 or filesystem
+    if (document.r2Key) {
       try {
-        fs.unlinkSync(absFilePath);
+        await deleteFromR2(document.r2Key);
       } catch (e) {
-        console.warn('Could not remove file on delete:', e.message);
+        console.warn('Could not remove file from R2:', e.message);
+      }
+    } else {
+      const absFilePath = resolveDocumentPath(document.filepath);
+      if (absFilePath && fs.existsSync(absFilePath)) {
+        try {
+          fs.unlinkSync(absFilePath);
+        } catch (e) {
+          console.warn('Could not remove file on delete:', e.message);
+        }
       }
     }
     
@@ -549,13 +698,21 @@ router.delete('/:id', auth, checkPermission('documents', 'delete'), async (req, 
       return res.status(404).json({ message: 'Document not found' });
     }
     
-    // Delete file from filesystem
-    const absFilePath = resolveDocumentPath(document.filepath);
-    if (absFilePath && fs.existsSync(absFilePath)) {
+    // Delete file from R2 or filesystem
+    if (document.r2Key) {
       try {
-        fs.unlinkSync(absFilePath);
+        await deleteFromR2(document.r2Key);
       } catch (e) {
-        console.warn('Could not remove file on delete:', e.message);
+        console.warn('Could not remove file from R2:', e.message);
+      }
+    } else {
+      const absFilePath = resolveDocumentPath(document.filepath);
+      if (absFilePath && fs.existsSync(absFilePath)) {
+        try {
+          fs.unlinkSync(absFilePath);
+        } catch (e) {
+          console.warn('Could not remove file on delete:', e.message);
+        }
       }
     }
     
@@ -569,7 +726,7 @@ router.delete('/:id', auth, checkPermission('documents', 'delete'), async (req, 
 });
 
 // Upload document for any employee (HR/Manager only)
-router.post('/upload-for-employee', auth, upload.single('document'), async (req, res) => {
+router.post('/upload-for-employee', auth, upload.single('document'), uploadR2Middleware('documents'), async (req, res) => {
   try {
     // Check if user is HR, Manager, or HR Manager
     const user = await User.findById(req.user._id).populate('role');
@@ -577,13 +734,17 @@ router.post('/upload-for-employee', auth, upload.single('document'), async (req,
     
     if (!isAuthorized) {
       // Clean up uploaded file if not authorized
-      if (req.file) {
-        fs.unlinkSync(req.file.path);
+      if (req.r2File && req.r2File.key) {
+        try {
+          await deleteFromR2(req.r2File.key);
+        } catch (delErr) {
+          console.error('Failed to cleanup R2 file:', delErr);
+        }
       }
       return res.status(403).json({ message: 'Only HR, Manager, and Admin can upload documents for employees' });
     }
 
-    if (!req.file) {
+    if (!req.r2File) {
       return res.status(400).json({ message: 'No file uploaded' });
     }
 
@@ -591,7 +752,13 @@ router.post('/upload-for-employee', auth, upload.single('document'), async (req,
 
     if (!employeeId) {
       // Clean up uploaded file
-      fs.unlinkSync(req.file.path);
+      if (req.r2File && req.r2File.key) {
+        try {
+          await deleteFromR2(req.r2File.key);
+        } catch (delErr) {
+          console.error('Failed to cleanup R2 file:', delErr);
+        }
+      }
       return res.status(400).json({ message: 'Employee ID is required' });
     }
 
@@ -599,19 +766,26 @@ router.post('/upload-for-employee', auth, upload.single('document'), async (req,
     const employee = await User.findById(employeeId);
     if (!employee) {
       // Clean up uploaded file
-      fs.unlinkSync(req.file.path);
+      if (req.r2File && req.r2File.key) {
+        try {
+          await deleteFromR2(req.r2File.key);
+        } catch (delErr) {
+          console.error('Failed to cleanup R2 file:', delErr);
+        }
+      }
       return res.status(404).json({ message: 'Employee not found' });
     }
 
     const document = await Document.create({
-      title: title || req.file.originalname,
+      title: title || req.r2File.originalName,
       description: description || `Uploaded by ${user.firstName} ${user.lastName} (${user.role.name})`,
       category: category || 'Other',
       subCategory: subCategory || '',
-      filename: req.file.originalname,
-      filepath: req.file.path,
-      filesize: req.file.size,
-      mimetype: req.file.mimetype,
+      filename: req.r2File.originalName,
+      filepath: req.r2File.url,  // R2 URL
+      r2Key: req.r2File.key,     // R2 key for deletion
+      filesize: req.r2File.size,
+      mimetype: req.r2File.mimeType,
       uploadedBy: req.user._id, // Admin / HR / Manager who performed the upload
       user: employeeId,         // The employee for whom the document was uploaded
       status: 'approved'        // Auto-approve since HR/Manager is uploading
@@ -621,9 +795,13 @@ router.post('/upload-for-employee', auth, upload.single('document'), async (req,
     await document.populate('user', 'firstName lastName email');
     res.status(201).json(document);
   } catch (error) {
-    // Delete uploaded file if database save fails
-    if (req.file && fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
+    // Delete from R2 if database save fails
+    if (req.r2File && req.r2File.key) {
+      try {
+        await deleteFromR2(req.r2File.key);
+      } catch (delErr) {
+        console.error('Failed to cleanup R2 file:', delErr);
+      }
     }
     console.error('Upload for employee error:', error);
     res.status(500).json({ message: 'Error uploading document', error: error.message });
