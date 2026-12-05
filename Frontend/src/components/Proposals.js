@@ -270,26 +270,13 @@ function Proposals() {
     };
 
     const handleEdit = async (id) => {
+        // Show modal immediately with existing data for fast UI response
         const prop = proposals.find(p => p._id === id);
         if (prop) {
             setCurrentEditData({ ...prop });
             setIsEditModalOpen(true);
         }
-        try {
-            setLoadingEdit(true);
-            const res = await api.get(`/proposals/${id}`);
-            if (res.data) {
-                setCurrentEditData(res.data);
-                setIsEditModalOpen(true);
-            }
-        } catch (error) {
-            console.error('Error loading proposal for edit:', error);
-            if (!prop) {
-                alert(getProfessionalErrorMessage(error, 'Unable to load proposal details right now. Please try again.'));
-            }
-        } finally {
-            setLoadingEdit(false);
-        }
+        // Skip fetching full data since we already have it in the list
     };
 
     const isInternationalProposal = (prop) => {
@@ -344,23 +331,12 @@ function Proposals() {
 
     const downloadPDF = async (id) => {
         try {
-            // Fetch proposal to see if it has a custom generated base64 PDF
-            // Added timestamp to bypass browser caching when regenerating proposal
-            const propRes = await api.get(`/proposals/${id}?t=${Date.now()}`);
-            const titleName = propRes.data?.title?.trim() || propRes.data?.proposalNumber || `proposal-${id}`;
+            // Skip proposal fetch, go directly to PDF endpoint
+            // If custom PDF exists, backend will handle it
+            const titleMatch = proposals.find(p => p._id === id);
+            const titleName = titleMatch?.title?.trim() || titleMatch?.proposalNumber || `proposal-${id}`;
             const safeFileName = `${titleName.replace(/[/\\?%*:|"<>]/g, '_').trim()}.pdf`;
 
-            if (propRes.data && propRes.data.pdfEditorState && propRes.data.pdfEditorState.base64Pdf) {
-                const link = document.createElement('a');
-                link.href = propRes.data.pdfEditorState.base64Pdf;
-                link.setAttribute('download', safeFileName);
-                document.body.appendChild(link);
-                link.click();
-                link.remove();
-                return;
-            }
-
-            // Fallback to backend generated PDF template
             const response = await api.get(`/proposals/${id}/pdf`, {
                 responseType: 'blob'
             });
@@ -371,6 +347,7 @@ function Proposals() {
             document.body.appendChild(link);
             link.click();
             link.remove();
+            window.URL.revokeObjectURL(url);
         } catch (error) {
             console.error('Error downloading PDF:', error);
             alert(getProfessionalErrorMessage(error, 'Unable to download the proposal PDF right now. Please try again.'));

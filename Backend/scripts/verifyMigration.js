@@ -130,13 +130,18 @@ async function verifyProposalSignatures() {
   console.log('\n\n📄 Proposal Signatures');
   console.log('='.repeat(70));
   
-  const totalProposals = await Proposal.countDocuments({
+  // Total proposals in system
+  const allProposals = await Proposal.countDocuments();
+  
+  // Proposals with any signature (authorized OR client)
+  const totalProposalsWithSigs = await Proposal.countDocuments({
     $or: [
       { authorizedSignature: { $exists: true, $ne: null, $ne: '' } },
       { clientSignature: { $exists: true, $ne: null, $ne: '' } }
     ]
   });
   
+  // Proposals with migrated signatures
   const migratedProposals = await Proposal.countDocuments({
     $or: [
       { authorizedSignatureR2Key: { $exists: true, $ne: null } },
@@ -144,6 +149,7 @@ async function verifyProposalSignatures() {
     ]
   });
   
+  // Proposals with local signatures (not URLs, not migrated)
   const pendingProposals = await Proposal.countDocuments({
     $or: [
       { 
@@ -157,11 +163,54 @@ async function verifyProposalSignatures() {
     ]
   });
   
-  console.log(`Total Proposals with Signatures: ${totalProposals}`);
-  console.log(`Already Migrated: ${migratedProposals} ✅`);
-  console.log(`Pending Migration: ${pendingProposals} ⏳`);
+  // Proposals without any signatures
+  const proposalsWithoutSigs = allProposals - totalProposalsWithSigs;
   
-  return { total: totalProposals, migrated: migratedProposals, pending: pendingProposals };
+  console.log(`Total Proposals in System: ${allProposals}`);
+  console.log(`  ├─ With Signatures: ${totalProposalsWithSigs}`);
+  console.log(`  │   ├─ Migrated to R2: ${migratedProposals} ✅`);
+  console.log(`  │   └─ Pending Migration: ${pendingProposals} ⏳`);
+  console.log(`  └─ Without Signatures: ${proposalsWithoutSigs} (not needed)`);
+  
+  // LIST ALL PROPOSALS WITH DETAILS
+  console.log('\n📋 LISTING ALL PROPOSALS:');
+  console.log('-'.repeat(70));
+  
+  const allProposalsList = await Proposal.find()
+    .select('proposalNumber clientName status authorizedSignature clientSignature authorizedSignatureR2Key clientSignatureR2Key createdAt')
+    .sort({ createdAt: -1 })
+    .lean();
+  
+  console.log(`\nShowing all ${allProposalsList.length} proposals:\n`);
+  
+  allProposalsList.forEach((p, index) => {
+    const hasAuth = p.authorizedSignature && p.authorizedSignature.trim() !== '';
+    const hasClient = p.clientSignature && p.clientSignature.trim() !== '';
+    const authMigrated = p.authorizedSignatureR2Key && p.authorizedSignatureR2Key.trim() !== '';
+    const clientMigrated = p.clientSignatureR2Key && p.clientSignatureR2Key.trim() !== '';
+    
+    let sigStatus = '';
+    if (!hasAuth && !hasClient) {
+      sigStatus = 'No signatures';
+    } else if (authMigrated || clientMigrated) {
+      sigStatus = '✅ Migrated';
+    } else if (hasAuth || hasClient) {
+      const authIsUrl = hasAuth && p.authorizedSignature.startsWith('http');
+      const clientIsUrl = hasClient && p.clientSignature.startsWith('http');
+      if (authIsUrl || clientIsUrl) {
+        sigStatus = 'Already URL';
+      } else {
+        sigStatus = '⏳ Needs migration';
+      }
+    }
+    
+    console.log(`${(index + 1).toString().padStart(3)}. ${p.proposalNumber?.padEnd(15) || 'N/A'.padEnd(15)} | ${(p.clientName || 'N/A').substring(0, 25).padEnd(25)} | ${(p.status || 'draft').padEnd(10)} | ${sigStatus}`);
+  });
+  
+  console.log('\n' + '-'.repeat(70));
+  console.log(`Total listed: ${allProposalsList.length} proposals`);
+  
+  return { total: totalProposalsWithSigs, migrated: migratedProposals, pending: pendingProposals };
 }
 
 async function verifyInvoices() {

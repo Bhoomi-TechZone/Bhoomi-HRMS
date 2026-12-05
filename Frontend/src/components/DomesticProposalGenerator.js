@@ -373,6 +373,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     const fetchProposal = useCallback(async () => {
         if (!proposalId) return;
         try {
+            // Don't include template content initially for faster load
             const res = await api.get(`/proposals/${proposalId}`);
             const p = res.data;
             setForm({

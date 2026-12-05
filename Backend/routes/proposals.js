@@ -120,7 +120,7 @@ router.get('/', auth, checkPermission('proposals', 'read'), async (req, res) => 
 
         const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
         const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
-        const limitNum = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 10));
+        const limitNum = Math.max(1, Math.min(500, parseInt(req.query.limit, 10) || 500)); // Changed from 10 to 500
         const skip = (pageNum - 1) * limitNum;
 
         const listProjection = '_id proposalNumber title clientName clientEmail clientPhone date validTill total status proposalType createdBy deal template createdAt updatedAt';
@@ -128,10 +128,11 @@ router.get('/', auth, checkPermission('proposals', 'read'), async (req, res) => 
         let listQuery = Proposal.find(filterQuery)
             .select(listProjection)
             .populate('deal', 'dealName clientName')
-            .populate('template', 'name')
+            .populate('template', 'name') // Only populate name, not content for list view
             .populate('createdBy', 'firstName lastName role email phone')
             .sort({ createdAt: -1 })
-            .lean();
+            .lean()
+            .maxTimeMS(10000); // Add timeout to prevent long queries
 
         if (hasPagination) {
             listQuery = listQuery.skip(skip).limit(limitNum);
@@ -197,10 +198,13 @@ router.get('/', auth, checkPermission('proposals', 'read'), async (req, res) => 
 // Get single proposal (requires read permission and viewScope check)
 router.get('/:id', auth, checkPermission('proposals', 'read'), async (req, res) => {
     try {
+        // Check if user wants full content or just metadata
+        const includeTemplate = req.query.includeTemplate === 'true';
+        
         const proposal = await Proposal.findById(req.params.id)
             .populate('deal', 'dealName clientName')
             .populate('createdBy', 'firstName lastName role email phone')
-            .populate('template', 'name content')
+            .populate('template', includeTemplate ? 'name content' : 'name')
             .lean();
 
         if (!proposal) {
@@ -368,9 +372,12 @@ router.patch('/:id/status', auth, checkPermission('proposals', 'update'), async 
 // Generate PDF for proposal - Bhoomi Techzone Professional Template (requires read permission and ownership check)
 router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, res) => {
     try {
+        // Only fetch necessary fields for PDF generation - avoid loading large template content
         const proposal = await Proposal.findById(req.params.id)
+            .select('-template') // Exclude template content
             .populate('createdBy', 'firstName lastName role email phone')
-            .populate('deal', 'dealName clientName');
+            .populate('deal', 'dealName clientName')
+            .lean();
 
         if (!proposal) {
             return res.status(404).json({ message: 'Proposal not found' });
@@ -394,6 +401,7 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
             const pdfBuffer = Buffer.from(rawBase64, 'base64');
             res.setHeader('Content-Type', 'application/pdf');
             res.setHeader('Content-Disposition', `attachment; filename=proposal-${proposal.proposalNumber || proposal._id}.pdf`);
+            res.setHeader('Cache-Control', 'private, max-age=3600'); // Cache for 1 hour
             return res.send(pdfBuffer);
         }
 
@@ -414,6 +422,7 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
 
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename=proposal-${proposal.proposalNumber}.pdf`);
+        res.setHeader('Cache-Control', 'private, max-age=1800'); // Cache for 30 minutes
         doc.pipe(res);
 
         // Try backend assets first, then fallback to frontend path

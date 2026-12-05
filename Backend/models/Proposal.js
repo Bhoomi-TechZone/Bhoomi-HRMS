@@ -189,6 +189,10 @@ proposalSchema.index({ createdAt: -1 });
 proposalSchema.index({ createdBy: 1, createdAt: -1 });
 proposalSchema.index({ status: 1, createdAt: -1 });
 proposalSchema.index({ date: -1 });
+proposalSchema.index({ proposalNumber: 1 });
+proposalSchema.index({ clientName: 1 });
+proposalSchema.index({ clientEmail: 1 });
+proposalSchema.index({ title: 'text', clientName: 'text', clientEmail: 'text', proposalNumber: 'text' }); // Text index for search
 
 // ✅ FIXED: Auto-generate proposal number without duplicate conflict
 proposalSchema.pre('save', async function (next) {
