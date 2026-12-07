@@ -200,19 +200,32 @@ router.get('/:id', auth, checkPermission('proposals', 'read'), async (req, res) 
     try {
         // Check if user wants full content or just metadata
         const includeTemplate = req.query.includeTemplate === 'true';
-        
-        const proposal = await Proposal.findById(req.params.id)
-            .populate('deal', 'dealName clientName')
-            .populate('createdBy', 'firstName lastName role email phone')
-            .populate('template', includeTemplate ? 'name content' : 'name')
-            .lean();
+        const includePdf = req.query.includePdf === 'true';
+        const excludePdfState = req.query.excludePdfState === 'true';
+        const lightweight = req.query.lightweight === 'true';
+
+        let query = Proposal.findById(req.params.id);
+        if (excludePdfState) {
+            query = query.select('-pdfEditorState');
+        } else if (!includePdf) {
+            query = query.select('-pdfEditorState.base64Pdf');
+        }
+
+        if (!lightweight) {
+            query = query
+                .populate('deal', 'dealName clientName')
+                .populate('createdBy', 'firstName lastName role email phone')
+                .populate('template', includeTemplate ? 'name content' : 'name');
+        }
+
+        const proposal = await query.lean();
 
         if (!proposal) {
             return res.status(404).json({ message: 'Proposal not found' });
         }
 
         // Manually populate role to avoid circular references
-        if (proposal.createdBy?.role) {
+        if (!lightweight && proposal.createdBy?.role) {
             const role = await Role.findById(proposal.createdBy.role).select('name').lean();
             if (role) {
                 proposal.createdBy.role = role;
@@ -272,7 +285,13 @@ router.post('/', auth, checkPermission('proposals', 'create'), async (req, res) 
             }
         }
 
-        res.status(201).json(proposal);
+        const proposalObj = proposal.toObject ? proposal.toObject() : { ...proposal };
+        if (proposalObj.pdfEditorState && proposalObj.pdfEditorState.base64Pdf) {
+            const { base64Pdf, ...restPdfState } = proposalObj.pdfEditorState;
+            proposalObj.pdfEditorState = restPdfState;
+        }
+
+        res.status(201).json(proposalObj);
     } catch (error) {
         console.error('Error creating proposal:', error);
         return sendErrorResponse(res, error, 'Unable to create proposal');
@@ -294,11 +313,24 @@ router.put('/:id', auth, checkPermission('proposals', 'update'), async (req, res
         const updateData = { ...req.body };
         delete updateData.createdBy; // Prevent transferring ownership
 
+        const contentFields = [
+            'title', 'proposalNumber', 'date', 'validTill',
+            'clientName', 'clientEmail', 'clientPhone', 'clientAddress', 'contactName',
+            'projectSections', 'projectTimeline', 'items',
+            'subtotal', 'taxPercentage', 'taxAmount', 'discount', 'total',
+            'paymentTerms', 'termsAndConditions', 'notes'
+        ];
+        const modifiesContent = contentFields.some(f => Object.prototype.hasOwnProperty.call(updateData, f));
+        const updatePayload = (modifiesContent && updateData.pdfEditorState === undefined)
+            ? { $set: updateData, $unset: { 'pdfEditorState.base64Pdf': 1 } }
+            : updateData;
+
         const proposal = await Proposal.findByIdAndUpdate(
             req.params.id,
-            updateData,
+            updatePayload,
             { new: true }
         )
+            .select('-pdfEditorState.base64Pdf')
             .populate('deal', 'dealName clientName')
             .populate('template', 'name')
             .populate('createdBy', 'firstName lastName role email phone');
@@ -369,26 +401,41 @@ router.patch('/:id/status', auth, checkPermission('proposals', 'update'), async 
     }
 });
 
+// Helper to convert stored HTML rich text to clean plain text for PDFKit fallback
+const stripHtmlToText = (raw) => {
+    if (!raw || typeof raw !== 'string') return '';
+    return raw
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+        .replace(/<li[^>]*>/gi, '• ')
+        .replace(/<\/(td|th)>/gi, '  ')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'")
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+};
+
 // Generate PDF for proposal - Bhoomi Techzone Professional Template (requires read permission and ownership check)
 router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, res) => {
     try {
-        // Only fetch necessary fields for PDF generation - avoid loading large template content
+        const onlySaved = req.query.onlySaved === 'true';
+
+        // Avoid populating unused relations or template content
+        const selectFields = onlySaved
+            ? 'createdBy proposalNumber title pdfEditorState.base64Pdf'
+            : '-template';
+
         const proposal = await Proposal.findById(req.params.id)
-            .select('-template') // Exclude template content
-            .populate('createdBy', 'firstName lastName role email phone')
-            .populate('deal', 'dealName clientName')
+            .select(selectFields)
             .lean();
 
         if (!proposal) {
             return res.status(404).json({ message: 'Proposal not found' });
-        }
-
-        // Manually populate role
-        if (proposal.createdBy?.role) {
-            const role = await Role.findById(proposal.createdBy.role).select('name').lean();
-            if (role) {
-                proposal.createdBy.role = role;
-            }
         }
 
         if (!(await isProposalAccessible(proposal, req.user))) {
@@ -397,12 +444,19 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
 
         // If high-fidelity base64 PDF is saved from the live preview, stream it directly!
         if (proposal.pdfEditorState && proposal.pdfEditorState.base64Pdf) {
-            const rawBase64 = proposal.pdfEditorState.base64Pdf.replace(/^data:application\/pdf;[^;]*;base64,/, '').replace(/^data:application\/pdf;base64,/, '');
+            const rawBase64 = proposal.pdfEditorState.base64Pdf
+                .replace(/^data:application\/pdf;[^;]*;base64,/, '')
+                .replace(/^data:application\/pdf;base64,/, '');
             const pdfBuffer = Buffer.from(rawBase64, 'base64');
             res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Length', pdfBuffer.length);
             res.setHeader('Content-Disposition', `attachment; filename=proposal-${proposal.proposalNumber || proposal._id}.pdf`);
-            res.setHeader('Cache-Control', 'private, max-age=3600'); // Cache for 1 hour
+            res.setHeader('Cache-Control', 'private, max-age=3600');
             return res.send(pdfBuffer);
+        }
+
+        if (onlySaved) {
+            return res.status(204).end();
         }
 
         const companyName = 'BHOOMI TECHZONE PRIVATE LIMITED';
@@ -681,22 +735,20 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
             };
 
             // Helper: render a paragraph that may be longer than a single page.
-            // Splits word-by-word so each chunk fits before calling addSectionPage().
+            // Uses binary search on word boundaries so each page chunk fits in O(log N) measurements.
             const renderParagraphSafe = (text, x, opts, bottomPad) => {
+                if (!text) return;
                 doc.fontSize(opts.fontSize || 9).fillColor(opts.color || '#333').font(opts.font || 'Helvetica');
                 const availH = safeBottom - y;
                 const fullH = doc.heightOfString(text, { width: opts.width, align: opts.align, lineGap: opts.lineGap });
 
                 if (fullH <= availH) {
-                    // Fits on current page
                     doc.text(text, x, y, { width: opts.width, align: opts.align, lineGap: opts.lineGap });
                     y = doc.y + bottomPad;
                     return;
                 }
 
-                // Check if it fits on a fresh page
-                const freshH = doc.heightOfString(text, { width: opts.width, align: opts.align, lineGap: opts.lineGap });
-                if (freshH <= safeBottom - 95) {
+                if (fullH <= safeBottom - 95) {
                     addSectionPage();
                     doc.fontSize(opts.fontSize || 9).fillColor(opts.color || '#333').font(opts.font || 'Helvetica');
                     doc.text(text, x, y, { width: opts.width, align: opts.align, lineGap: opts.lineGap });
@@ -704,59 +756,70 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
                     return;
                 }
 
-                // Paragraph is bigger than one page – split word by word into chunks
-                const words = text.split(' ');
-                let chunk = '';
-                words.forEach((word) => {
-                    const candidate = chunk ? chunk + ' ' + word : word;
-                    doc.fontSize(opts.fontSize || 9).font(opts.font || 'Helvetica');
-                    const candidateH = doc.heightOfString(candidate, { width: opts.width, lineGap: opts.lineGap });
-                    if (y + candidateH + bottomPad > safeBottom && chunk) {
-                        doc.fillColor(opts.color || '#333')
-                            .text(chunk, x, y, { width: opts.width, align: opts.align, lineGap: opts.lineGap });
-                        y = doc.y + 4;
+                const words = text.split(/\s+/).filter(Boolean);
+                let startIdx = 0;
+                while (startIdx < words.length) {
+                    const maxPageH = safeBottom - y - 4;
+                    if (maxPageH < 20) {
                         addSectionPage();
-                        doc.fontSize(opts.fontSize || 9).fillColor(opts.color || '#333').font(opts.font || 'Helvetica');
-                        chunk = word;
-                    } else {
-                        chunk = candidate;
+                        continue;
                     }
-                });
-                if (chunk) {
-                    doc.fillColor(opts.color || '#333')
+                    let lo = startIdx + 1;
+                    let hi = words.length;
+                    let best = startIdx + 1;
+                    doc.fontSize(opts.fontSize || 9).font(opts.font || 'Helvetica');
+                    while (lo <= hi) {
+                        const mid = Math.floor((lo + hi) / 2);
+                        const candidate = words.slice(startIdx, mid).join(' ');
+                        const h = doc.heightOfString(candidate, { width: opts.width, lineGap: opts.lineGap });
+                        if (h <= maxPageH) {
+                            best = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    const chunk = words.slice(startIdx, best).join(' ');
+                    const isLastChunk = best >= words.length;
+                    doc.fontSize(opts.fontSize || 9).fillColor(opts.color || '#333').font(opts.font || 'Helvetica')
                         .text(chunk, x, y, { width: opts.width, align: opts.align, lineGap: opts.lineGap });
-                    y = doc.y + bottomPad;
+                    y = doc.y + (isLastChunk ? bottomPad : 4);
+                    startIdx = best;
+                    if (!isLastChunk) {
+                        addSectionPage();
+                    }
                 }
             };
 
             if (proposal.projectSections) {
                 proposal.projectSections.forEach(sec => {
-                    if (!sec.content || !sec.content.trim()) return;
+                    const cleanSecContent = stripHtmlToText(sec.content);
+                    if (!cleanSecContent) return;
                 if (sec.type === 'page-heading') {
                     if (y + 44 > safeBottom) addSectionPage();
                     // Green background bar
                     doc.rect(boxX, y, boxW, 18).fill('#e8f5e9');
                     doc.rect(boxX, y, 3, 18).fill(GREEN);
                     doc.fontSize(10).fillColor(GREEN_DARK).font('Helvetica-Bold')
-                        .text(sec.content, boxX + 10, y + 4, { width: boxW - 14, lineBreak: false });
+                        .text(cleanSecContent, boxX + 10, y + 4, { width: boxW - 14, lineBreak: false });
                     y += 26;
                 } else if (sec.type === 'heading') {
                     doc.fontSize(9.5).fillColor('#1e293b').font('Helvetica-Bold');
-                    const headingHeight = doc.heightOfString(sec.content, { width: boxW - 12 });
+                    const headingHeight = doc.heightOfString(cleanSecContent, { width: boxW - 12 });
                     if (y + headingHeight + 18 > safeBottom) addSectionPage();
-                    doc.text(sec.content, boxX + 6, y, { width: boxW - 12, lineBreak: false });
+                    doc.text(cleanSecContent, boxX + 6, y, { width: boxW - 12, lineBreak: false });
                     const lineY = doc.y + 2;
-                    const lineW = doc.widthOfString(sec.content);
+                    const lineW = doc.widthOfString(cleanSecContent);
                     doc.moveTo(boxX + 6, lineY).lineTo(boxX + 6 + Math.min(lineW, boxW - 12), lineY).strokeColor(GREEN).lineWidth(0.5).stroke();
                     y = lineY + 8;
                 } else if (sec.type === 'sub-heading') {
                     doc.fontSize(8.5).fillColor('#475569').font('Helvetica-Bold');
-                    const subHeight = doc.heightOfString(sec.content, { width: boxW - 18 });
+                    const subHeight = doc.heightOfString(cleanSecContent, { width: boxW - 18 });
                     if (y + subHeight + 15 > safeBottom) addSectionPage();
-                    doc.text(sec.content, boxX + 12, y, { width: boxW - 18 });
+                    doc.text(cleanSecContent, boxX + 12, y, { width: boxW - 18 });
                     y = doc.y + 7;
                 } else if (sec.type === 'bullet') {
-                    const lines = sec.content.split('\n').filter(l => l.trim());
+                    const lines = cleanSecContent.split('\n').filter(l => l.trim());
                     lines.forEach(line => {
                         doc.fontSize(8).fillColor('#444').font('Helvetica');
                         const bulletHeight = doc.heightOfString('• ' + line.trim(), { width: boxW - 24 });
@@ -768,7 +831,7 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
                 } else {
                     // paragraph – use safe renderer that handles multi-page overflow
                     renderParagraphSafe(
-                        sec.content,
+                        cleanSecContent,
                         boxX + 6,
                         { fontSize: 9, color: '#333', font: 'Helvetica', width: boxW - 12, align: 'justify', lineGap: 2 },
                         10
@@ -996,12 +1059,16 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
         const sigImgY = sigY + 16;
         const sigImgH = 50;
 
-        const authSigPath = proposal.authorizedSignature ? path.join(__dirname, '..', proposal.authorizedSignature) : null;
+        const authSigPath = (proposal.authorizedSignature && !/^https?:\/\//i.test(proposal.authorizedSignature))
+            ? path.join(__dirname, '..', proposal.authorizedSignature)
+            : null;
         if (authSigPath && fs.existsSync(authSigPath)) {
             doc.image(authSigPath, margin, sigImgY, { fit: [150, sigImgH] });
         }
 
-        const clientSigPath = proposal.clientSignature ? path.join(__dirname, '..', proposal.clientSignature) : null;
+        const clientSigPath = (proposal.clientSignature && !/^https?:\/\//i.test(proposal.clientSignature))
+            ? path.join(__dirname, '..', proposal.clientSignature)
+            : null;
         if (clientSigPath && fs.existsSync(clientSigPath)) {
             doc.image(clientSigPath, margin + contentW / 2, sigImgY, { fit: [150, sigImgH] });
         }

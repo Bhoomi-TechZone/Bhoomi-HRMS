@@ -121,7 +121,7 @@ function parseDocxIntoSemanticElements(html) {
     // List parsing with multi-line item calculation and splitting into manageable chunks
     if (tagName === 'ul' || tagName === 'ol') {
       const items = Array.from(node.querySelectorAll('li'));
-      
+
       const calcItemsHeight = (liList) => {
         let h = 12;
         for (const li of liList) {
@@ -392,7 +392,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
   const quillRef = useRef(null);
   const [rotationTooltip, setRotationTooltip] = useState({ visible: false, angle: 0 });
   const [activeHandle, setActiveHandle] = useState(null); // 'rotate' | 'move' | null
-  
+
   const [history, setHistory] = useState([[]]);
   const [historyIndex, setHistoryIndex] = useState(0);
   const isHistoryUpdate = useRef(false);
@@ -455,7 +455,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       setIsDownloading(false);
       setProposalTitle('Custom Generated Proposal');
       setIsLoadingProposal(true);
-      
+
       if (proposalId) {
         axios.get(`/proposals/${proposalId}?t=${Date.now()}`).then(res => {
           if (res.data) {
@@ -537,7 +537,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
     const pageObj = pageSequence[selectedPageToAdd];
     const pageEl = document.getElementById(`pdf-page-container-${pageObj.id}`);
     let centerX = 100; // fallback
-    
+
     if (pageEl) {
       const pageWidth = pageEl.offsetWidth || PAGE_WIDTH;
       const textBoxWidth = 250;
@@ -588,8 +588,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
     try {
       const arrayBuffer = await file.arrayBuffer();
       const options = {
-        convertImage: mammoth.images.imgElement(function(image) {
-          return image.read("base64").then(function(imageBuffer) {
+        convertImage: mammoth.images.imgElement(function (image) {
+          return image.read("base64").then(function (imageBuffer) {
             return {
               src: "data:" + image.contentType + ";base64," + imageBuffer
             };
@@ -745,27 +745,27 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
     const reader = new FileReader();
     reader.onload = (event) => {
       const base64 = event.target.result;
-      
+
       // Get page dimensions to center the image box
       const pageObj = pageSequence[selectedPageToAdd];
       const pageEl = document.getElementById(`pdf-page-container-${pageObj.id}`);
       let centerX = 100; // fallback
-      
+
       if (pageEl) {
         const pageWidth = pageEl.offsetWidth || PAGE_WIDTH;
         const imageBoxWidth = 400;
         centerX = (pageWidth - imageBoxWidth) / 2; // Center horizontally
       }
-      
+
       const newBox = {
         id: Date.now().toString(),
         type: 'text',
         pageId: pageSequence[selectedPageToAdd].id,
         text: `<img src="${base64}" />`,
-        x: centerX, 
-        y: getSpawnY(), 
-        width: 400, 
-        height: 300, 
+        x: centerX,
+        y: getSpawnY(),
+        width: 400,
+        height: 300,
         fontSize: 16
       };
       setTextBoxes(prev => [...prev, newBox]);
@@ -842,7 +842,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
   const handlePointerUp = (e) => {
     setIsDragging(false);
     if (e && e.target && e.target.releasePointerCapture && e.pointerId !== undefined) {
-      try { e.target.releasePointerCapture(e.pointerId); } catch(err) {}
+      try { e.target.releasePointerCapture(e.pointerId); } catch (err) { }
     }
   };
 
@@ -1036,7 +1036,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
         const canvas = await renderPageToCanvas(pageElement, pageObj, captureHeight);
 
-        const imgData = canvas.toDataURL('image/jpeg', 0.95);
+        const imgData = canvas.toDataURL('image/jpeg', 0.85);
         const isLandscape = canvas.width > canvas.height;
         const orientation = isLandscape ? 'l' : 'p';
 
@@ -1076,10 +1076,10 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
       if (proposalId) {
         try {
-          const res = await axios.put(`/proposals/${proposalId}`, { 
+          const res = await axios.put(`/proposals/${proposalId}`, {
             title: proposalTitle || 'Custom Generated Proposal',
             proposalType: 'international',
-            pdfEditorState 
+            pdfEditorState
           });
           if (onSuccess) onSuccess(res.data);
         } catch (e) {
@@ -1095,7 +1095,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           status: 'draft',
           pdfEditorState
         };
-        
+
         try {
           const res = await axios.post('/proposals', proposalData);
           if (onSuccess) onSuccess(res.data);
@@ -1125,18 +1125,43 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       .replace(/\s+/g, ' ')
       .trim();
 
-    // Render directly from the live DOM canvas so preview matches download 100%
+    // Fast path in read-only View mode: download the saved server PDF directly without re-running html2canvas
     setIsDownloading(true);
+    if (readOnly && proposalId) {
+      try {
+        const savedRes = await axios.get(`/proposals/${proposalId}/pdf?onlySaved=true`, {
+          responseType: 'blob'
+        });
+        if (savedRes.status === 200 && savedRes.data && savedRes.data.size > 0) {
+          const blobUrl = window.URL.createObjectURL(new Blob([savedRes.data], { type: 'application/pdf' }));
+          const link = document.createElement('a');
+          link.href = blobUrl;
+          link.setAttribute('download', `${safeTitle}.pdf`);
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.URL.revokeObjectURL(blobUrl);
+          setIsDownloading(false);
+          return;
+        }
+      } catch (fastErr) {
+        console.warn('Saved PDF fast-path unavailable, falling back to client render:', fastErr?.message);
+      }
+    }
+
+    // Render directly from the live DOM canvas so preview matches download 100%
     const scrollContainer = document.getElementById('pdf-scroll-container');
     const originalScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
 
     try {
       const oldActiveBoxId = activeBoxId;
       const oldEditingBoxId = editingBoxId;
-      setActiveBoxId(null);
-      setEditingBoxId(null);
+      if (oldActiveBoxId !== null) setActiveBoxId(null);
+      if (oldEditingBoxId !== null) setEditingBoxId(null);
 
-      await new Promise(r => setTimeout(r, 60));
+      if (oldActiveBoxId !== null || oldEditingBoxId !== null) {
+        await new Promise(r => requestAnimationFrame(r));
+      }
 
       let pdf = null;
 
@@ -1148,8 +1173,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
         // Bring page into full view to guarantee accurate coordinates and paint
         if (scrollContainer) {
           scrollContainer.scrollTop = pageElement.offsetTop;
+          await new Promise(r => requestAnimationFrame(r));
         }
-        await new Promise(r => setTimeout(r, 60));
 
         // Measure true maximum bottom of all rendered boxes on this page to prevent any content clipping
         const boxEls = pageElement.querySelectorAll('.text-box-wrapper');
@@ -1167,7 +1192,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
         const canvas = await renderPageToCanvas(pageElement, pageObj, captureHeight);
 
-        const imgData = canvas.toDataURL('image/jpeg', 0.95);
+        const imgData = canvas.toDataURL('image/jpeg', 0.85);
         const isLandscape = canvas.width > canvas.height;
         const orientation = isLandscape ? 'l' : 'p';
 
@@ -1191,12 +1216,12 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       }
 
       if (pdf) {
-        const base64Pdf = pdf.output('datauristring');
-        setSavedBase64Pdf(base64Pdf);
         pdf.save(`${safeTitle}.pdf`);
 
         // Sync fresh complete PDF state back to database if proposalId exists
         if (proposalId) {
+          const base64Pdf = pdf.output('datauristring');
+          setSavedBase64Pdf(base64Pdf);
           axios.put(`/proposals/${proposalId}`, {
             title: proposalTitle || 'Custom Generated Proposal',
             proposalType: 'international',
@@ -1360,12 +1385,12 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                   }}
                   title="Import Word document (.docx)"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /><polyline points="10 9 9 9 8 9" /></svg>
                   Import DOCX
                 </button>
-                <button onClick={addTextBox} style={{ padding: '6px 12px', background: '#10b981', color: 'white', border: textBoxes.find(b=>b.id===activeBoxId)?.type==='text' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b=>b.id===activeBoxId)?.type==='text' ? '0 0 8px rgba(16,185,129,0.8)' : 'none' }}>+ Text</button>
-                <button onClick={addImageBox} style={{ padding: '6px 12px', background: '#8b5cf6', color: 'white', border: textBoxes.find(b=>b.id===activeBoxId)?.type==='image' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b=>b.id===activeBoxId)?.type==='image' ? '0 0 8px rgba(139,92,246,0.8)' : 'none' }}>+ Image</button>
-                <button onClick={addTableBox} style={{ padding: '6px 12px', background: '#f59e0b', color: 'white', border: textBoxes.find(b=>b.id===activeBoxId)?.type==='table' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b=>b.id===activeBoxId)?.type==='table' ? '0 0 8px rgba(245,158,11,0.8)' : 'none' }}>+ Table</button>
+                <button onClick={addTextBox} style={{ padding: '6px 12px', background: '#10b981', color: 'white', border: textBoxes.find(b => b.id === activeBoxId)?.type === 'text' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b => b.id === activeBoxId)?.type === 'text' ? '0 0 8px rgba(16,185,129,0.8)' : 'none' }}>+ Text</button>
+                <button onClick={addImageBox} style={{ padding: '6px 12px', background: '#8b5cf6', color: 'white', border: textBoxes.find(b => b.id === activeBoxId)?.type === 'image' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b => b.id === activeBoxId)?.type === 'image' ? '0 0 8px rgba(139,92,246,0.8)' : 'none' }}>+ Image</button>
+                <button onClick={addTableBox} style={{ padding: '6px 12px', background: '#f59e0b', color: 'white', border: textBoxes.find(b => b.id === activeBoxId)?.type === 'table' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b => b.id === activeBoxId)?.type === 'table' ? '0 0 8px rgba(245,158,11,0.8)' : 'none' }}>+ Table</button>
                 <button onClick={duplicatePage} style={{ padding: '6px 12px', background: '#14b8a6', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600 }} title="Duplicate Current Page">Copy Page</button>
                 <button onClick={deletePage} style={{ padding: '6px 12px', background: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600 }} title="Delete Current Page">Delete Page</button>
               </div>
@@ -1542,37 +1567,37 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                       }
                       e.stopPropagation();
                       e.preventDefault();
-                      
+
                       // Don't prevent scrolling during move - we want auto-scroll
                       // document.body.classList.add('is-resizing'); // REMOVED
-                      
+
                       if (e.target.setPointerCapture && e.pointerId !== undefined) {
-                        try { e.target.setPointerCapture(e.pointerId); } catch(err) {}
+                        try { e.target.setPointerCapture(e.pointerId); } catch (err) { }
                       }
                       setActiveBoxId(box.id);
                       setIsDragging(true);
                       draggingRef.current = true;
-                      
+
                       let lastX = e.clientX;
                       let lastY = e.clientY;
                       let autoScrollAnimationId = null;
-                      
+
                       // Auto-scroll function using requestAnimationFrame
                       const performAutoScroll = () => {
                         const mouseY = lastY;
                         const viewportHeight = window.innerHeight;
                         const scrollThreshold = 200; // Increased for easier triggering
                         const toolbarHeight = 0; // No toolbar blocking now
-                        
+
                         let shouldScroll = false;
-                        
+
                         // Calculate distance-based speed (faster when closer to edge)
                         const calculateSpeed = (distance, threshold) => {
                           // Speed ranges from 8 (far) to 25 (close to edge)
                           const normalizedDistance = Math.max(0, Math.min(1, distance / threshold));
                           return Math.round(8 + (1 - normalizedDistance) * 17);
                         };
-                        
+
                         // Scroll down when near bottom
                         if (mouseY > viewportHeight - scrollThreshold) {
                           const distanceFromBottom = viewportHeight - mouseY;
@@ -1592,7 +1617,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                             shouldScroll = true;
                           }
                         }
-                        
+
                         // Continue animation if we're still in scroll zone
                         if (shouldScroll && draggingRef.current) {
                           autoScrollAnimationId = requestAnimationFrame(performAutoScroll);
@@ -1600,27 +1625,27 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                           autoScrollAnimationId = null;
                         }
                       };
-                      
+
                       const onMove = (moveEvent) => {
                         moveEvent.preventDefault();
                         moveEvent.stopPropagation();
-                        
+
                         const dx = moveEvent.clientX - lastX;
                         const dy = moveEvent.clientY - lastY;
                         console.log('Moving:', { dx, dy, newX: box.x + dx, newY: box.y + dy }); // DEBUG
                         setTextBoxes(prev => prev.map(b => b.id === box.id ? { ...b, x: b.x + dx, y: b.y + dy } : b));
                         lastX = moveEvent.clientX;
                         lastY = moveEvent.clientY;
-                        
+
                         // Start or restart auto-scroll
                         const mouseY = moveEvent.clientY;
                         const viewportHeight = window.innerHeight;
                         const scrollThreshold = 200;
                         const toolbarHeight = 0; // No toolbar blocking now
-                        
+
                         // Check if we're in a scroll zone (account for toolbar at top)
                         const inScrollZone = (mouseY < scrollThreshold + toolbarHeight) || (mouseY > viewportHeight - scrollThreshold);
-                        
+
                         if (inScrollZone && !autoScrollAnimationId) {
                           // Start auto-scroll animation
                           autoScrollAnimationId = requestAnimationFrame(performAutoScroll);
@@ -1630,26 +1655,26 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                           autoScrollAnimationId = null;
                         }
                       };
-                      
+
                       const onUp = (upEvent) => {
                         // Clear auto-scroll animation
                         if (autoScrollAnimationId) {
                           cancelAnimationFrame(autoScrollAnimationId);
                           autoScrollAnimationId = null;
                         }
-                        
+
                         // Remove the class to re-enable scrolling
                         // document.body.classList.remove('is-resizing'); // REMOVED
-                        
+
                         if (e.target.releasePointerCapture && upEvent.pointerId !== undefined) {
-                          try { e.target.releasePointerCapture(upEvent.pointerId); } catch(err) {}
+                          try { e.target.releasePointerCapture(upEvent.pointerId); } catch (err) { }
                         }
                         setIsDragging(false);
                         draggingRef.current = false;
                         document.removeEventListener('pointermove', onMove);
                         document.removeEventListener('pointerup', onUp);
                       };
-                      
+
                       document.addEventListener('pointermove', onMove, { passive: false });
                       document.addEventListener('pointerup', onUp);
                     }}
@@ -1685,32 +1710,32 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                               onPointerDown={(e) => {
                                 e.stopPropagation();
                                 e.preventDefault();
-                                
+
                                 // Add class to body to prevent scrolling during rotation
                                 document.body.classList.add('is-resizing');
-                                
+
                                 if (e.target.setPointerCapture && e.pointerId !== undefined) {
-                                  try { e.target.setPointerCapture(e.pointerId); } catch(err) {}
+                                  try { e.target.setPointerCapture(e.pointerId); } catch (err) { }
                                 }
                                 setIsDragging(true);
                                 draggingRef.current = true;
                                 setActiveHandle('rotate');
-                                
+
                                 // Lock the element's center in PAGE coordinates at drag-start
                                 const wrapperEl = e.target.closest('.text-box-wrapper');
                                 const wrapperRect = wrapperEl.getBoundingClientRect();
                                 const centerXClient = wrapperRect.left + wrapperRect.width / 2;
                                 const centerYClient = wrapperRect.top + wrapperRect.height / 2;
-                                
+
                                 // Store the locked center relative to the page container
                                 const pageContainer = wrapperEl.parentElement;
                                 const pageRect = pageContainer.getBoundingClientRect();
                                 const lockedCenterPageX = centerXClient - pageRect.left;
                                 const lockedCenterPageY = centerYClient - pageRect.top;
-                                
+
                                 const startAngle = Math.atan2(e.clientY - centerYClient, e.clientX - centerXClient) * (180 / Math.PI);
                                 const startRotation = box.rotation || 0;
-                                
+
                                 setRotationTooltip({ visible: true, angle: Math.round(startRotation) });
 
                                 const onMove = (moveEvent) => {
@@ -1719,35 +1744,35 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                                   const currentAngle = Math.atan2(moveEvent.clientY - centerYClient, moveEvent.clientX - centerXClient) * (180 / Math.PI);
                                   let delta = currentAngle - startAngle;
                                   let newRotation = (startRotation + delta) % 360;
-                                  
+
                                   // Normalize rotation to -180 to 180 range
                                   if (newRotation > 180) newRotation -= 360;
                                   if (newRotation < -180) newRotation += 360;
-                                  
+
                                   // Snap to straight (0°) when within 5 degrees
                                   const snapThreshold = 5;
                                   let isSnapped = false;
-                                  
+
                                   if (Math.abs(newRotation) <= snapThreshold) {
                                     newRotation = 0;
                                     isSnapped = true;
-                                    
+
                                     // Haptic feedback on mobile devices
                                     if (navigator.vibrate) {
                                       navigator.vibrate(50); // 50ms vibration
                                     }
                                   }
-                                  
+
                                   if (moveEvent.shiftKey) {
                                     newRotation = Math.round(newRotation / 45) * 45;
                                   }
-                                  
-                                  setRotationTooltip({ 
-                                    visible: true, 
+
+                                  setRotationTooltip({
+                                    visible: true,
                                     angle: Math.round(newRotation),
                                     isSnapped: isSnapped // Pass snap status to tooltip
                                   });
-                                  
+
                                   // Recalculate x/y so the center stays at lockedCenter
                                   setTextBoxes(prev => prev.map(b => {
                                     if (b.id !== box.id) return b;
@@ -1760,9 +1785,9 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                                 const onUp = (upEvent) => {
                                   // Remove the class to re-enable scrolling
                                   document.body.classList.remove('is-resizing');
-                                  
+
                                   if (e.target.releasePointerCapture && upEvent.pointerId !== undefined) {
-                                    try { e.target.releasePointerCapture(upEvent.pointerId); } catch(err) {}
+                                    try { e.target.releasePointerCapture(upEvent.pointerId); } catch (err) { }
                                   }
                                   setIsDragging(false);
                                   draggingRef.current = false;
@@ -1784,7 +1809,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                               </div>
                             )}
                           </div>
-                          
+
                           {/* Move Handle */}
                           <div
                             style={{
@@ -1800,16 +1825,16 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                               e.stopPropagation();
                               e.preventDefault();
                               if (e.target.setPointerCapture && e.pointerId !== undefined) {
-                                try { e.target.setPointerCapture(e.pointerId); } catch(err) {}
+                                try { e.target.setPointerCapture(e.pointerId); } catch (err) { }
                               }
                               setActiveBoxId(box.id);
                               setIsDragging(true);
                               draggingRef.current = true;
                               setActiveHandle('move');
-                              
+
                               let lastX = e.clientX;
                               let lastY = e.clientY;
-                              
+
                               const onMove = (moveEvent) => {
                                 moveEvent.preventDefault();
                                 const dx = moveEvent.clientX - lastX;
@@ -1818,10 +1843,10 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                                 lastX = moveEvent.clientX;
                                 lastY = moveEvent.clientY;
                               };
-                              
+
                               const onUp = (upEvent) => {
                                 if (e.target.releasePointerCapture && upEvent.pointerId !== undefined) {
-                                  try { e.target.releasePointerCapture(upEvent.pointerId); } catch(err) {}
+                                  try { e.target.releasePointerCapture(upEvent.pointerId); } catch (err) { }
                                 }
                                 setIsDragging(false);
                                 draggingRef.current = false;
@@ -1829,7 +1854,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                                 document.removeEventListener('pointermove', onMove);
                                 document.removeEventListener('pointerup', onUp);
                               };
-                              
+
                               document.addEventListener('pointermove', onMove, { passive: false });
                               document.addEventListener('pointerup', onUp);
                             }}
@@ -1865,15 +1890,15 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                             onPointerDown={(e) => {
                               e.preventDefault(); // Prevent page scroll/movement
                               e.stopPropagation();
-                              
+
                               // Add class to body to prevent scrolling during resize
                               document.body.classList.add('is-resizing');
-                              
+
                               // Capture the pointer to ensure smooth dragging
                               if (e.target.setPointerCapture && e.pointerId !== undefined) {
-                                try { e.target.setPointerCapture(e.pointerId); } catch(err) {}
+                                try { e.target.setPointerCapture(e.pointerId); } catch (err) { }
                               }
-                              
+
                               setIsDragging(true);
                               draggingRef.current = true;
                               const startX = e.clientX;
@@ -1886,7 +1911,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                               const onMove = (moveEvent) => {
                                 moveEvent.preventDefault(); // Always prevent default to stop page scrolling
                                 moveEvent.stopPropagation();
-                                
+
                                 let dx = moveEvent.clientX - startX;
                                 let dy = moveEvent.clientY - startY;
 
@@ -1933,9 +1958,9 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                               const onUp = (upEvent) => {
                                 // Remove the class to re-enable scrolling
                                 document.body.classList.remove('is-resizing');
-                                
+
                                 if (e.target.releasePointerCapture && upEvent.pointerId !== undefined) {
-                                  try { e.target.releasePointerCapture(upEvent.pointerId); } catch(err) {}
+                                  try { e.target.releasePointerCapture(upEvent.pointerId); } catch (err) { }
                                 }
                                 setIsDragging(false);
                                 draggingRef.current = false;
@@ -2003,9 +2028,9 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                           {/* Size */}
                           <div style={{ display: 'flex', alignItems: 'center', background: '#f3f4f6', padding: '2px 8px', borderRadius: '6px' }}>
                             <span style={{ fontSize: '12px', marginRight: '4px', color: '#6b7280', fontWeight: 500 }}>Size</span>
-                            <input 
-                              type="number" 
-                              value={box.fontSize || 16} 
+                            <input
+                              type="number"
+                              value={box.fontSize || 16}
                               onChange={(e) => updateTextBox(box.id, 'fontSize', parseInt(e.target.value) || 16)}
                               style={{ width: '36px', border: 'none', background: 'transparent', outline: 'none', fontSize: '13px', fontWeight: 600, color: '#111827' }}
                             />
@@ -2014,8 +2039,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                           {/* Font */}
                           <div style={{ display: 'flex', alignItems: 'center', background: '#f3f4f6', padding: '2px 8px', borderRadius: '6px' }}>
                             <span style={{ fontSize: '12px', marginRight: '4px', color: '#6b7280', fontWeight: 500 }}>Font</span>
-                            <select 
-                              value={box.fontFamily || 'Arial, sans-serif'} 
+                            <select
+                              value={box.fontFamily || 'Arial, sans-serif'}
                               onChange={(e) => updateTextBox(box.id, 'fontFamily', e.target.value)}
                               style={{ border: 'none', background: 'transparent', outline: 'none', fontSize: '13px', fontWeight: 600, color: '#111827', cursor: 'pointer', maxWidth: '120px' }}
                             >
@@ -2109,16 +2134,16 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                           </tbody>
                         </table>
                       ) : editingBoxId === box.id ? (
-                          <div style={{ position: 'relative' }}>
-                            <ReactQuill
-                              ref={quillRef}
-                              theme="snow"
-                              value={box.text}
-                              onChange={(content) => updateTextBox(box.id, 'text', content)}
-                              modules={{ toolbar: false }}
-                              style={{ background: 'white', borderRadius: '4px', minHeight: '80px', border: '1px solid #c4b5fd' }}
-                            />
-                          </div>
+                        <div style={{ position: 'relative' }}>
+                          <ReactQuill
+                            ref={quillRef}
+                            theme="snow"
+                            value={box.text}
+                            onChange={(content) => updateTextBox(box.id, 'text', content)}
+                            modules={{ toolbar: false }}
+                            style={{ background: 'white', borderRadius: '4px', minHeight: '80px', border: '1px solid #c4b5fd' }}
+                          />
+                        </div>
                       ) : (
                         <div
                           className="ql-editor"

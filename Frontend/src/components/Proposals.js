@@ -157,6 +157,7 @@ function Proposals() {
     const [stats, setStats] = useState({ total: 0, draft: 0, sent: 0, accepted: 0 });
     const [debouncedSearch, setDebouncedSearch] = useState('');
     const [loadingEdit, setLoadingEdit] = useState(false);
+    const [downloadingProposalId, setDownloadingProposalId] = useState(null);
     const [activeDropdown, setActiveDropdown] = useState(null);
     const [isReadOnly, setIsReadOnly] = useState(false);
     const [initialTab, setInitialTab] = useState('form');
@@ -167,7 +168,7 @@ function Proposals() {
     const [filterStatus, setFilterStatus] = useState('');
     const [filterDate, setFilterDate] = useState('');
     const [filterEndDate, setFilterEndDate] = useState('');
-    
+
     const [openStatusDrop, setOpenStatusDrop] = useState(null);
     const [statusDropPos, setStatusDropPos] = useState({ top: 0, left: 0 });
     const statusDropRef = useRef(null);
@@ -296,9 +297,9 @@ function Proposals() {
         setInitialTab('form'); // Start in edit mode
         const prop = proposals.find(p => p._id === id);
         if (isInternationalProposal(prop)) {
-             setIsInternationalGeneratorOpen(true);
+            setIsInternationalGeneratorOpen(true);
         } else {
-             setIsDomesticGeneratorOpen(true);
+            setIsDomesticGeneratorOpen(true);
         }
     };
 
@@ -308,9 +309,9 @@ function Proposals() {
         setInitialTab('preview'); // Start in preview mode
         const prop = proposals.find(p => p._id === id);
         if (isInternationalProposal(prop)) {
-             setIsInternationalGeneratorOpen(true);
+            setIsInternationalGeneratorOpen(true);
         } else {
-             setIsDomesticGeneratorOpen(true);
+            setIsDomesticGeneratorOpen(true);
         }
     };
 
@@ -330,17 +331,20 @@ function Proposals() {
     };
 
     const downloadPDF = async (id) => {
+        if (downloadingProposalId === id) return;
+        setDownloadingProposalId(id);
         try {
             // Skip proposal fetch, go directly to PDF endpoint
             // If custom PDF exists, backend will handle it
             const titleMatch = proposals.find(p => p._id === id);
             const titleName = titleMatch?.title?.trim() || titleMatch?.proposalNumber || `proposal-${id}`;
             const safeFileName = `${titleName.replace(/[/\\?%*:|"<>]/g, '_').trim()}.pdf`;
+            const versionParam = titleMatch?.updatedAt ? `?v=${encodeURIComponent(titleMatch.updatedAt)}` : '';
 
-            const response = await api.get(`/proposals/${id}/pdf`, {
+            const response = await api.get(`/proposals/${id}/pdf${versionParam}`, {
                 responseType: 'blob'
             });
-            const url = window.URL.createObjectURL(new Blob([response.data]));
+            const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }));
             const link = document.createElement('a');
             link.href = url;
             link.setAttribute('download', safeFileName);
@@ -351,6 +355,8 @@ function Proposals() {
         } catch (error) {
             console.error('Error downloading PDF:', error);
             alert(getProfessionalErrorMessage(error, 'Unable to download the proposal PDF right now. Please try again.'));
+        } finally {
+            setDownloadingProposalId(null);
         }
     };
 
@@ -398,20 +404,20 @@ function Proposals() {
                         {activeDropdown === 'generate' && (
                             <div style={{ position: 'absolute', right: 0, top: '100%', marginTop: '8px', background: '#fff', borderRadius: '12px', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1), 0 8px 10px -6px rgba(0,0,0,0.1)', border: '1px solid #e5e7eb', zIndex: 100, minWidth: '230px', padding: '6px', overflow: 'hidden' }}>
                                 <div style={{ padding: '8px 10px 6px', fontSize: '11px', fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Select Template</div>
-                                
+
                                 <button onClick={() => { setEditingProposalId(null); setIsReadOnly(false); setInitialTab('form'); setIsDomesticGeneratorOpen(true); setActiveDropdown(null); }} className="dropdown-item-btn" style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px', borderRadius: '8px', width: '100%', marginBottom: '2px' }}>
                                     <div style={{ width: '34px', height: '34px', borderRadius: '8px', background: '#f0fdf4', color: '#16a34a', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-3"/><path d="M9 9v.01"/><path d="M9 13v.01"/><path d="M9 17v.01"/></svg>
+                                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 21h18" /><path d="M5 21V7l8-4v18" /><path d="M19 21V11l-6-3" /><path d="M9 9v.01" /><path d="M9 13v.01" /><path d="M9 17v.01" /></svg>
                                     </div>
                                     <div style={{ textAlign: 'left' }}>
                                         <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#111827' }}>Domestic</div>
                                         <div style={{ fontSize: '11.5px', color: '#6b7280', marginTop: '2px' }}>Standard Web Proposal</div>
                                     </div>
                                 </button>
-                                
+
                                 <button onClick={() => { setEditingProposalId(null); setIsReadOnly(false); setInitialTab('form'); setIsInternationalGeneratorOpen(true); setActiveDropdown(null); }} className="dropdown-item-btn" style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px', borderRadius: '8px', width: '100%' }}>
                                     <div style={{ width: '34px', height: '34px', borderRadius: '8px', background: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+                                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /><path d="M2 12h20" /></svg>
                                     </div>
                                     <div style={{ textAlign: 'left' }}>
                                         <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#111827' }}>International</div>
@@ -481,101 +487,101 @@ function Proposals() {
 
                     {/* Filters — card dropdowns */}
                     <div ref={filterDropRef} style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-                            {/* Status */}
-                            {(() => {
-                                const label = filterStatus ? (statusTones[filterStatus]?.label || filterStatus) : 'All Statuses';
-                                const isActive = !!filterStatus;
-                                return (
-                                    <div style={{ position: 'relative' }}>
-                                        <button
-                                            onClick={() => { setOpenFilterDrop(p => p === 'status' ? null : 'status'); }}
-                                            style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 9px', border: `1px solid ${isActive ? '#3b775e' : '#e2e8f0'}`, borderRadius: '8px', fontSize: '11px', color: isActive ? '#3b775e' : '#475569', background: isActive ? '#f0fdf4' : '#fff', cursor: 'pointer', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", fontWeight: 500, transition: 'all 0.15s', whiteSpace: 'nowrap' }}
-                                        >
-                                            {label}
-                                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="6 9 12 15 18 9" /></svg>
-                                        </button>
-                                        {openFilterDrop === 'status' && (
-                                            <div style={{ position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 1000, background: '#fff', border: '1px solid #e2e8f0', borderRadius: '14px', boxShadow: '0 8px 32px rgba(15,23,42,0.13)', padding: '10px', minWidth: '200px' }}>
-                                                <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '8px', padding: '0 4px' }}>Status</div>
+                        {/* Status */}
+                        {(() => {
+                            const label = filterStatus ? (statusTones[filterStatus]?.label || filterStatus) : 'All Statuses';
+                            const isActive = !!filterStatus;
+                            return (
+                                <div style={{ position: 'relative' }}>
+                                    <button
+                                        onClick={() => { setOpenFilterDrop(p => p === 'status' ? null : 'status'); }}
+                                        style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 9px', border: `1px solid ${isActive ? '#3b775e' : '#e2e8f0'}`, borderRadius: '8px', fontSize: '11px', color: isActive ? '#3b775e' : '#475569', background: isActive ? '#f0fdf4' : '#fff', cursor: 'pointer', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", fontWeight: 500, transition: 'all 0.15s', whiteSpace: 'nowrap' }}
+                                    >
+                                        {label}
+                                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="6 9 12 15 18 9" /></svg>
+                                    </button>
+                                    {openFilterDrop === 'status' && (
+                                        <div style={{ position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 1000, background: '#fff', border: '1px solid #e2e8f0', borderRadius: '14px', boxShadow: '0 8px 32px rgba(15,23,42,0.13)', padding: '10px', minWidth: '200px' }}>
+                                            <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '8px', padding: '0 4px' }}>Status</div>
+                                            <button
+                                                onClick={() => { setFilterStatus(''); setOpenFilterDrop(null); }}
+                                                className={`filter-option-btn ${!filterStatus ? 'active' : ''}`}
+                                                style={{ background: !filterStatus ? '#f0fdf4' : '', color: !filterStatus ? '#15803d' : '#475569', fontWeight: !filterStatus ? 600 : 400 }}
+                                            >All Statuses</button>
+                                            {['draft', 'sent', 'accepted', 'rejected'].map(s => (
                                                 <button
-                                                    onClick={() => { setFilterStatus(''); setOpenFilterDrop(null); }}
-                                                    className={`filter-option-btn ${!filterStatus ? 'active' : ''}`}
-                                                    style={{ background: !filterStatus ? '#f0fdf4' : '', color: !filterStatus ? '#15803d' : '#475569', fontWeight: !filterStatus ? 600 : 400 }}
-                                                >All Statuses</button>
-                                                {['draft', 'sent', 'accepted', 'rejected'].map(s => (
+                                                    key={s}
+                                                    onClick={() => { setFilterStatus(s); setOpenFilterDrop(null); }}
+                                                    className={`filter-option-btn ${filterStatus === s ? 'active' : ''}`}
+                                                    style={{ background: filterStatus === s ? '#f0fdf4' : '', color: filterStatus === s ? '#15803d' : '#475569', fontWeight: filterStatus === s ? 600 : 400 }}
+                                                >{statusTones[s].label}</button>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })()}
+
+                        {/* Date Filter */}
+                        {(() => {
+                            const label = filterDate && filterEndDate
+                                ? `${new Date(filterDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} - ${new Date(filterEndDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}`
+                                : filterDate
+                                    ? `>= ${new Date(filterDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}`
+                                    : filterEndDate
+                                        ? `<= ${new Date(filterEndDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}`
+                                        : 'Any Date';
+                            const isActive = !!filterDate || !!filterEndDate;
+                            return (
+                                <div style={{ position: 'relative' }}>
+                                    <button
+                                        onClick={() => { setOpenFilterDrop(p => p === 'date' ? null : 'date'); }}
+                                        style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 9px', border: `1px solid ${isActive ? '#3b775e' : '#e2e8f0'}`, borderRadius: '8px', fontSize: '11px', color: isActive ? '#3b775e' : '#475569', background: isActive ? '#f0fdf4' : '#fff', cursor: 'pointer', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", fontWeight: 500, transition: 'all 0.15s', whiteSpace: 'nowrap' }}
+                                    >
+                                        {label}
+                                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="6 9 12 15 18 9" /></svg>
+                                    </button>
+                                    {openFilterDrop === 'date' && (
+                                        <div style={{ position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 1000, background: '#fff', border: '1px solid #e2e8f0', borderRadius: '14px', boxShadow: '0 8px 32px rgba(15,23,42,0.13)', padding: '12px', minWidth: '200px' }}>
+                                            <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '8px', padding: '0 2px' }}>Start Date</div>
+                                            <input
+                                                type="date"
+                                                value={filterDate}
+                                                onChange={e => setFilterDate(e.target.value)}
+                                                style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '12px', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", outline: 'none', marginBottom: '8px', boxSizing: 'border-box' }}
+                                            />
+                                            <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '8px', padding: '0 2px' }}>End Date</div>
+                                            <input
+                                                type="date"
+                                                value={filterEndDate}
+                                                onChange={e => setFilterEndDate(e.target.value)}
+                                                style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '12px', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", outline: 'none', marginBottom: '12px', boxSizing: 'border-box' }}
+                                            />
+                                            <div style={{ display: 'flex', gap: '6px' }}>
+                                                <button onClick={() => setOpenFilterDrop(null)} style={{ flex: 1, padding: '6px', border: '1px solid #e2e8f0', borderRadius: '8px', background: '#3b775e', color: '#fff', fontSize: '11px', fontWeight: 600, cursor: 'pointer', textAlign: 'center', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif" }}>Apply</button>
+                                                {(filterDate || filterEndDate) && (
                                                     <button
-                                                        key={s}
-                                                        onClick={() => { setFilterStatus(s); setOpenFilterDrop(null); }}
-                                                        className={`filter-option-btn ${filterStatus === s ? 'active' : ''}`}
-                                                        style={{ background: filterStatus === s ? '#f0fdf4' : '', color: filterStatus === s ? '#15803d' : '#475569', fontWeight: filterStatus === s ? 600 : 400 }}
-                                                    >{statusTones[s].label}</button>
-                                                ))}
+                                                        onClick={() => {
+                                                            setFilterDate('');
+                                                            setFilterEndDate('');
+                                                            setOpenFilterDrop(null);
+                                                        }}
+                                                        style={{ flex: 1, padding: '6px', border: '1px solid #e2e8f0', borderRadius: '8px', background: '#f8fafc', color: '#dc2626', fontSize: '11px', fontWeight: 600, cursor: 'pointer', textAlign: 'center', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif" }}
+                                                    >
+                                                        Clear
+                                                    </button>
+                                                )}
                                             </div>
-                                        )}
-                                    </div>
-                                );
-                            })()}
-                            
-                            {/* Date Filter */}
-                            {(() => {
-                                const label = filterDate && filterEndDate
-                                    ? `${new Date(filterDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} - ${new Date(filterEndDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}`
-                                    : filterDate
-                                        ? `>= ${new Date(filterDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}`
-                                        : filterEndDate
-                                            ? `<= ${new Date(filterEndDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}`
-                                            : 'Any Date';
-                                const isActive = !!filterDate || !!filterEndDate;
-                                return (
-                                    <div style={{ position: 'relative' }}>
-                                        <button
-                                            onClick={() => { setOpenFilterDrop(p => p === 'date' ? null : 'date'); }}
-                                            style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 9px', border: `1px solid ${isActive ? '#3b775e' : '#e2e8f0'}`, borderRadius: '8px', fontSize: '11px', color: isActive ? '#3b775e' : '#475569', background: isActive ? '#f0fdf4' : '#fff', cursor: 'pointer', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", fontWeight: 500, transition: 'all 0.15s', whiteSpace: 'nowrap' }}
-                                        >
-                                            {label}
-                                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="6 9 12 15 18 9" /></svg>
-                                        </button>
-                                        {openFilterDrop === 'date' && (
-                                            <div style={{ position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 1000, background: '#fff', border: '1px solid #e2e8f0', borderRadius: '14px', boxShadow: '0 8px 32px rgba(15,23,42,0.13)', padding: '12px', minWidth: '200px' }}>
-                                                <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '8px', padding: '0 2px' }}>Start Date</div>
-                                                <input
-                                                    type="date"
-                                                    value={filterDate}
-                                                    onChange={e => setFilterDate(e.target.value)}
-                                                    style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '12px', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", outline: 'none', marginBottom: '8px', boxSizing: 'border-box' }}
-                                                />
-                                                <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '8px', padding: '0 2px' }}>End Date</div>
-                                                <input
-                                                    type="date"
-                                                    value={filterEndDate}
-                                                    onChange={e => setFilterEndDate(e.target.value)}
-                                                    style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '12px', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", outline: 'none', marginBottom: '12px', boxSizing: 'border-box' }}
-                                                />
-                                                <div style={{ display: 'flex', gap: '6px' }}>
-                                                    <button onClick={() => setOpenFilterDrop(null)} style={{ flex: 1, padding: '6px', border: '1px solid #e2e8f0', borderRadius: '8px', background: '#3b775e', color: '#fff', fontSize: '11px', fontWeight: 600, cursor: 'pointer', textAlign: 'center', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif" }}>Apply</button>
-                                                    {(filterDate || filterEndDate) && (
-                                                        <button
-                                                            onClick={() => {
-                                                                setFilterDate('');
-                                                                setFilterEndDate('');
-                                                                setOpenFilterDrop(null);
-                                                            }}
-                                                            style={{ flex: 1, padding: '6px', border: '1px solid #e2e8f0', borderRadius: '8px', background: '#f8fafc', color: '#dc2626', fontSize: '11px', fontWeight: 600, cursor: 'pointer', textAlign: 'center', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif" }}
-                                                        >
-                                                            Clear
-                                                        </button>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        )}
-                                    </div>
-                                );
-                            })()}
-                        </div>
-                        
-                        {(searchTerm || filterStatus || filterDate || filterEndDate) && (
-                            <button className="prop-action-btn" onClick={() => { setSearchTerm(''); setFilterStatus(''); setFilterDate(''); setFilterEndDate(''); }} style={{ padding: '7px 12px', fontSize: '11px', width: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px', color: '#475569', fontWeight: 600 }}>Clear</button>
-                        )}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })()}
+                    </div>
+
+                    {(searchTerm || filterStatus || filterDate || filterEndDate) && (
+                        <button className="prop-action-btn" onClick={() => { setSearchTerm(''); setFilterStatus(''); setFilterDate(''); setFilterEndDate(''); }} style={{ padding: '7px 12px', fontSize: '11px', width: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px', color: '#475569', fontWeight: 600 }}>Clear</button>
+                    )}
 
                     <span style={{ fontSize: '12px', color: '#94a3b8', marginLeft: 'auto', fontFamily: "'Inter','Poppins','Segoe UI',sans-serif", fontWeight: 600 }}>
                         {currentProposals.length} of {totalRecords}
@@ -698,8 +704,22 @@ function Proposals() {
                                                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
                                                     </button>
                                                     {hasPermission('proposals', 'update') && (
-                                                        <button className="prop-action-btn" onClick={() => downloadPDF(proposal._id)} title="Download">
-                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                                                        <button
+                                                            className="prop-action-btn"
+                                                            onClick={() => downloadPDF(proposal._id)}
+                                                            disabled={downloadingProposalId === proposal._id}
+                                                            title={downloadingProposalId === proposal._id ? 'Downloading...' : 'Download'}
+                                                            style={{ opacity: downloadingProposalId === proposal._id ? 0.6 : 1, cursor: downloadingProposalId === proposal._id ? 'wait' : 'pointer' }}
+                                                        >
+                                                            {downloadingProposalId === proposal._id ? (
+                                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2.5">
+                                                                    <path d="M12 2a10 10 0 1 0 10 10" strokeLinecap="round">
+                                                                        <animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="0.8s" repeatCount="indefinite" />
+                                                                    </path>
+                                                                </svg>
+                                                            ) : (
+                                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                                                            )}
                                                         </button>
                                                     )}
                                                     {(hasPermission('proposals', 'update') || hasPermission('proposals', 'delete')) && (

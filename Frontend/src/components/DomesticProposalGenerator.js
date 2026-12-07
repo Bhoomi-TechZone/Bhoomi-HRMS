@@ -267,8 +267,6 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     const previewRef = useRef(null);
 
     const [clients, setClients] = useState([]);
-    const [deals, setDeals] = useState([]);
-    const [templates, setTemplates] = useState([]);
     const [saving, setSaving] = useState(false);
     const [isLoadingProposal, setIsLoadingProposal] = useState(false);
     const [activeTab, setActiveTab] = useState(initialTab);
@@ -351,19 +349,9 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
 
     const fetchData = useCallback(async () => {
         try {
-            const [cRes, dRes, tRes] = await Promise.allSettled([
-                api.get('/clients'),
-                api.get('/deals'),
-                api.get('/proposal-templates'),
-            ]);
-            if (cRes.status === 'fulfilled' && Array.isArray(cRes.value?.data)) {
-                setClients(cRes.value.data);
-            }
-            if (dRes.status === 'fulfilled' && Array.isArray(dRes.value?.data)) {
-                setDeals(dRes.value.data);
-            }
-            if (tRes.status === 'fulfilled' && Array.isArray(tRes.value?.data)) {
-                setTemplates(tRes.value.data);
+            const cRes = await api.get('/clients');
+            if (Array.isArray(cRes?.data)) {
+                setClients(cRes.data);
             }
         } catch (err) {
             console.error('Error fetching data:', err);
@@ -373,8 +361,8 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     const fetchProposal = useCallback(async () => {
         if (!proposalId) return;
         try {
-            // Don't include template content initially for faster load
-            const res = await api.get(`/proposals/${proposalId}`);
+            // Exclude heavy pdfEditorState and unnecessary populates for instant open
+            const res = await api.get(`/proposals/${proposalId}?excludePdfState=true&lightweight=true`);
             const p = res.data;
             setForm({
                 title: p.title || '',
@@ -403,9 +391,13 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             });
             if (p.authorizedSignature) {
                 setAuthorizedSigPreview(p.authorizedSignature.startsWith('http') ? p.authorizedSignature : `${process.env.REACT_APP_API_URL || ''}${p.authorizedSignature}`);
+            } else {
+                setAuthorizedSigPreview(null);
             }
             if (p.clientSignature) {
                 setClientSigPreview(p.clientSignature.startsWith('http') ? p.clientSignature : `${process.env.REACT_APP_API_URL || ''}${p.clientSignature}`);
+            } else {
+                setClientSigPreview(null);
             }
             setClientMode(p.client ? 'select' : 'manual');
         } catch (err) {
@@ -417,9 +409,11 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
 
     useEffect(() => {
         if (hasAccess && isOpen) {
-            setIsLoadingProposal(true);
-            fetchData();
+            if (!readOnly) {
+                fetchData();
+            }
             if (proposalId) {
+                setIsLoadingProposal(true);
                 fetchProposal().finally(() => {
                     setIsLoadingProposal(false);
                 });
@@ -454,22 +448,23 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                 setClientSigFile(null);
                 setAuthorizedSigPreview(null);
                 setClientSigPreview(null);
-
-                setTimeout(() => {
-                    setIsLoadingProposal(false);
-                }, 500);
+                setIsLoadingProposal(false);
             }
         } else if (!isOpen) {
             setIsLoadingProposal(false);
         }
-    }, [fetchData, fetchProposal, hasAccess, isOpen, proposalId]);
+    }, [fetchData, fetchProposal, hasAccess, isOpen, proposalId, readOnly]);
 
     // Auto calculate
     useEffect(() => {
         const subtotal = form.items.reduce((s, i) => s + (i.amount || 0), 0);
         const taxAmount = Math.round(subtotal * form.taxPercentage / 100 * 100) / 100;
         const total = subtotal + taxAmount - (form.discount || 0);
-        setForm(p => ({ ...p, subtotal, taxAmount, total }));
+        setForm(p => (
+            p.subtotal === subtotal && p.taxAmount === taxAmount && p.total === total
+                ? p
+                : { ...p, subtotal, taxAmount, total }
+        ));
     }, [form.items, form.taxPercentage, form.discount]);
 
     const set = (name, value) => setForm(p => ({ ...p, [name]: value }));
@@ -1231,7 +1226,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
 
         const renderSafePage = async (pageEl, pageKey) => {
             const canvas = await html2canvas(pageEl, {
-                scale: 2,
+                scale: 1.5,
                 useCORS: true,
                 allowTaint: true,
                 backgroundColor: '#ffffff',
@@ -1353,11 +1348,15 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         const originalPageKeys = [];
 
         try {
-            if (prevTab !== 'preview') setActiveTab('preview');
-            if (prevZoom !== 1) setPreviewZoom(1);
+            const tabChanged = prevTab !== 'preview';
+            const zoomChanged = prevZoom !== 1;
+            if (tabChanged) setActiveTab('preview');
+            if (zoomChanged) setPreviewZoom(1);
 
-            await waitForFrames(3);
-            await waitForPaint();
+            if (tabChanged || zoomChanged) {
+                await waitForFrames(2);
+                await waitForPaint();
+            }
 
             const previewRoot = previewRef.current;
             if (!previewRoot) throw new Error('Preview root not found');
@@ -1372,9 +1371,14 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             if (zoomArea) {
                 originalZoomAreaTransform = zoomArea.style.transform;
                 originalZoomAreaTransformOrigin = zoomArea.style.transformOrigin;
-                zoomArea.style.transform = 'none';
-                zoomArea.style.transformOrigin = 'top left';
-                await waitForFrames(2);
+                if (originalZoomAreaTransform && originalZoomAreaTransform !== 'none' && originalZoomAreaTransform !== 'scale(1)') {
+                    zoomArea.style.transform = 'none';
+                    zoomArea.style.transformOrigin = 'top left';
+                    await nextFrame();
+                } else {
+                    zoomArea.style.transform = 'none';
+                    zoomArea.style.transformOrigin = 'top left';
+                }
             }
 
             const pages = Array.from(previewRoot.querySelectorAll('.pg-page'));
@@ -1411,7 +1415,9 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                 }
             }
 
-            await waitForFrames(2);
+            if (convertedImages.length > 0) {
+                await nextFrame();
+            }
 
             const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4' });
             const pdfW = 210;
@@ -1420,7 +1426,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             for (let i = 0; i < pages.length; i++) {
                 const page = pages[i];
                 const canvas = await renderSafePage(page, String(i));
-                const imgData = canvas.toDataURL('image/jpeg', 0.98);
+                const imgData = canvas.toDataURL('image/jpeg', 0.85);
                 if (i > 0) pdf.addPage();
                 pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH, undefined, 'FAST');
             }
@@ -1429,7 +1435,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         } finally {
             // Restore converted image sources
             convertedImages.forEach(({ img, origSrc }) => {
-                try { img.src = origSrc; } catch (e) {}
+                try { img.src = origSrc; } catch (e) { }
             });
 
             if (previewPanel) {
@@ -1462,15 +1468,39 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     const generatePDF = async (fileName) => {
         setIsGeneratingPdf(true);
         try {
+            const safeTitle = (form.title || form.proposalNumber || 'proposal')
+                .replace(/[/\\?%*:|"<>]/g, '_')
+                .trim();
+            const targetFileName = fileName || `${safeTitle}.pdf`;
+
+            // Fast path in read-only View mode: download the saved server PDF directly without re-running html2canvas
+            if (readOnly && proposalId) {
+                try {
+                    const savedRes = await api.get(`/proposals/${proposalId}/pdf?onlySaved=true`, {
+                        responseType: 'blob'
+                    });
+                    if (savedRes.status === 200 && savedRes.data && savedRes.data.size > 0) {
+                        const blobUrl = window.URL.createObjectURL(new Blob([savedRes.data], { type: 'application/pdf' }));
+                        const link = document.createElement('a');
+                        link.href = blobUrl;
+                        link.setAttribute('download', targetFileName);
+                        document.body.appendChild(link);
+                        link.click();
+                        link.remove();
+                        window.URL.revokeObjectURL(blobUrl);
+                        return;
+                    }
+                } catch (fastErr) {
+                    console.warn('Saved PDF fast-path unavailable, falling back to client render:', fastErr?.message);
+                }
+            }
+
             const pdf = await buildPdfInstance();
             if (pdf) {
-                const safeTitle = (form.title || form.proposalNumber || 'proposal')
-                    .replace(/[/\\?%*:|"<>]/g, '_')
-                    .trim();
-                pdf.save(fileName || `${safeTitle}.pdf`);
+                pdf.save(targetFileName);
 
-                // Also update the proposal's pdfEditorState in the database if proposalId exists
-                if (proposalId) {
+                // Cache the rendered PDF on the server in the background if user can update
+                if (proposalId && hasPermission('proposals', 'update')) {
                     try {
                         const base64Pdf = pdf.output('datauristring');
                         api.put(`/proposals/${proposalId}`, {
@@ -1752,7 +1782,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                 readOnly={readOnly}
                 onUpdatePageContent={(pageNum, newContent) => handlePageContentChange(pageNum, newContent)}
                 onPageClick={(pageNum) => setActiveProjectPage(pageNum)}
-                onPageCapacityChange={setPageCapacities}
+                onPageCapacityChange={readOnly ? undefined : setPageCapacities}
             />
 
             {/* ========== PAGE 3: Costing & Payment ========== */}
@@ -2194,7 +2224,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                                     cursor: 'pointer'
                                 }}
                             >
-                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
                                 {isGeneratingPdf ? 'Generating...' : 'Download PDF'}
                             </button>
                         </div>
@@ -2588,7 +2618,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                                                 marginRight: '4px'
                                             }}
                                         >
-                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
                                             {isGeneratingPdf ? 'Generating...' : 'Download PDF'}
                                         </button>
                                         <button type="button" className="pg-zoom-btn" onClick={zoomOut} title="Zoom Out">
