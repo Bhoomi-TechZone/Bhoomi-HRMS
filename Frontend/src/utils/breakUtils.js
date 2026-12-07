@@ -18,6 +18,64 @@ export const parseTimeString = (timeStr) => {
   }
 };
 
+export const getShiftTotalBreakMinutes = (shiftConfig) => {
+  if (!shiftConfig) return null;
+  let totalMins = 0;
+
+  const addBreakMins = (disabled, allowAnytime, anytimeMins, fallbackAnytime, startStr, endStr) => {
+    if (disabled) return;
+    if (allowAnytime) {
+      totalMins += Number(anytimeMins) || fallbackAnytime;
+      return;
+    }
+    if (startStr && endStr) {
+      const sP = parseTimeString(startStr);
+      const eP = parseTimeString(endStr);
+      let dur = (eP.hours * 60 + eP.minutes) - (sP.hours * 60 + sP.minutes);
+      if (dur < 0) dur += 1440;
+      totalMins += dur;
+    }
+  };
+
+  addBreakMins(
+    shiftConfig.disableLunch,
+    shiftConfig.allowLunchAnytime,
+    shiftConfig.lunchAnytimeMinutes,
+    30,
+    shiftConfig.lunchStartTime || shiftConfig.lunchTime,
+    shiftConfig.lunchEndTime
+  );
+  addBreakMins(
+    shiftConfig.disableRefreshment1,
+    shiftConfig.allowRefreshment1Anytime,
+    shiftConfig.refreshment1AnytimeMinutes,
+    15,
+    shiftConfig.refreshment1StartTime,
+    shiftConfig.refreshment1EndTime
+  );
+  addBreakMins(
+    shiftConfig.disableRefreshment2,
+    shiftConfig.allowRefreshment2Anytime,
+    shiftConfig.refreshment2AnytimeMinutes,
+    15,
+    shiftConfig.refreshment2StartTime,
+    shiftConfig.refreshment2EndTime
+  );
+
+  return totalMins;
+};
+
+export const isBreakDisabledInShift = (breakType, shiftConfig) => {
+  if (!shiftConfig) return false;
+  if (breakType === 'Lunch Break') return Boolean(shiftConfig.disableLunch);
+  if (breakType === '1st Refreshment Break') return Boolean(shiftConfig.disableRefreshment1);
+  if (breakType === '2nd Refreshment Break') return Boolean(shiftConfig.disableRefreshment2);
+  if (breakType === 'Tea Break' || breakType === 'Refreshment Break') {
+    return Boolean(shiftConfig.disableRefreshment1 && shiftConfig.disableRefreshment2);
+  }
+  return false;
+};
+
 export const getBreakScheduleInfo = (breakType, shiftConfig) => {
   // If briefing or meeting or other:
   const isMeeting = breakType === 'Briefing/Meeting' || breakType === 'Breifing/Meeting' || (typeof breakType === 'string' && (breakType.toLowerCase().includes('meeting') || breakType.toLowerCase().includes('briefing') || breakType.toLowerCase() === 'other'));
@@ -31,20 +89,33 @@ export const getBreakScheduleInfo = (breakType, shiftConfig) => {
     };
   }
 
-  let startStr = null, endStr = null, allowAnytime = false;
+  if (isBreakDisabledInShift(breakType, shiftConfig)) {
+    return {
+      startStr: null,
+      endStr: null,
+      allowAnytime: false,
+      isDisabled: true,
+      windowDuration: 0
+    };
+  }
+
+  let startStr = null, endStr = null, allowAnytime = false, anytimeMinutes = 15;
 
   if (breakType === 'Lunch Break') {
     startStr = shiftConfig?.lunchStartTime || shiftConfig?.lunchTime;
     endStr = shiftConfig?.lunchEndTime;
     allowAnytime = Boolean(shiftConfig?.allowLunchAnytime);
+    anytimeMinutes = Number(shiftConfig?.lunchAnytimeMinutes) || 30;
   } else if (breakType === '1st Refreshment Break' || breakType === 'Tea Break' || breakType === 'Refreshment Break') {
     startStr = shiftConfig?.refreshment1StartTime;
     endStr = shiftConfig?.refreshment1EndTime;
     allowAnytime = Boolean(shiftConfig?.allowRefreshment1Anytime);
+    anytimeMinutes = Number(shiftConfig?.refreshment1AnytimeMinutes) || 15;
   } else if (breakType === '2nd Refreshment Break') {
     startStr = shiftConfig?.refreshment2StartTime;
     endStr = shiftConfig?.refreshment2EndTime;
     allowAnytime = Boolean(shiftConfig?.allowRefreshment2Anytime);
+    anytimeMinutes = Number(shiftConfig?.refreshment2AnytimeMinutes) || 15;
   } else {
     return {
       startStr: 'Anytime',
@@ -56,7 +127,7 @@ export const getBreakScheduleInfo = (breakType, shiftConfig) => {
   }
 
   if (allowAnytime) {
-    return { startStr: 'Anytime', endStr: 'Anytime', allowAnytime: true, windowDuration: breakType === 'Lunch Break' ? 30 : 15 };
+    return { startStr: 'Anytime', endStr: 'Anytime', allowAnytime: true, windowDuration: anytimeMinutes };
   }
 
   const sP = parseTimeString(startStr);
@@ -74,6 +145,23 @@ export const getBreakScheduleInfo = (breakType, shiftConfig) => {
 
 export const getBreakWindowStatus = (breakType, shiftConfig, now = new Date()) => {
   const info = getBreakScheduleInfo(breakType, shiftConfig);
+  if (info?.isDisabled) {
+    return {
+      canStart: false,
+      windowStatus: 'disabled',
+      isDisabled: true,
+      message: `${breakType} is not allowed for your shift.`,
+      allowedMins: 0,
+      allowedDurationMins: 0,
+      isAnytime: false,
+      startTime: null,
+      endTime: null,
+      startStr: null,
+      endStr: null,
+      info
+    };
+  }
+
   if (!info || info.allowAnytime) {
     const dur = info ? info.windowDuration : (breakType === 'Lunch Break' ? 30 : 15);
     return {
@@ -230,7 +318,7 @@ export const calculateBreakDeductionSecs = (b, shiftConfig, now = new Date()) =>
   const actualDurSecs = Math.max(0, Math.round((end - start) / 1000));
 
   const info = getBreakScheduleInfo(b.breakType, shiftConfig);
-  let windowDurationSecs = (info ? info.windowDuration : (b.breakType === 'Lunch Break' ? 30 : 15)) * 60;
+  let windowDurationSecs = (info && info.windowDuration ? info.windowDuration : (b.allowedDuration || (b.breakType === 'Lunch Break' ? 30 : 15))) * 60;
   let scheduledEndStr = b.scheduledEndTime || (info ? info.endStr : null);
 
   let exceededSecs = 0;
@@ -283,7 +371,7 @@ export const getBreakExceededSeconds = (b, shiftConfig, now = new Date()) => {
   const actualDurSecs = Math.max(0, Math.round((end - start) / 1000));
 
   const info = getBreakScheduleInfo(b.breakType, shiftConfig);
-  let windowDurationSecs = (info ? info.windowDuration : (b.breakType === 'Lunch Break' ? 30 : 15)) * 60;
+  let windowDurationSecs = (info && info.windowDuration ? info.windowDuration : (b.allowedDuration || (b.breakType === 'Lunch Break' ? 30 : 15))) * 60;
   let scheduledEndStr = b.scheduledEndTime || (info ? info.endStr : null);
 
   if (scheduledEndStr && scheduledEndStr !== 'Anytime' && (!info || !info.allowAnytime)) {

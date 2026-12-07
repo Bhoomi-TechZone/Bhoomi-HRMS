@@ -6,6 +6,7 @@ import { Building2, UserCircle, Save, CheckCircle2, AlertCircle, Clock, Shield, 
 import AccessPolicies from './AccessPolicies';
 import PolicyViolations from './PolicyViolations';
 import { useContextualQueryState } from '../utils/routeUtils';
+import { getShiftTotalBreakMinutes } from '../utils/breakUtils';
 
 function Settings() {
     const { user } = useAuth();
@@ -982,6 +983,30 @@ const IntervalSettings = () => {
             const updated = [...prev];
             const currentItem = { ...updated[index], [field]: value };
 
+            // Keep "Allow anytime" and "Disable" mutually exclusive per break window
+            const mutuallyExclusiveMap = {
+                disableLunch: 'allowLunchAnytime',
+                allowLunchAnytime: 'disableLunch',
+                disableRefreshment1: 'allowRefreshment1Anytime',
+                allowRefreshment1Anytime: 'disableRefreshment1',
+                disableRefreshment2: 'allowRefreshment2Anytime',
+                allowRefreshment2Anytime: 'disableRefreshment2',
+            };
+            if (value && mutuallyExclusiveMap[field]) {
+                currentItem[mutuallyExclusiveMap[field]] = false;
+            }
+
+            // Ensure anytime minutes have a default when "Allow anytime" is enabled
+            if (value) {
+                if (field === 'allowLunchAnytime' && !currentItem.lunchAnytimeMinutes) {
+                    currentItem.lunchAnytimeMinutes = 30;
+                } else if (field === 'allowRefreshment1Anytime' && !currentItem.refreshment1AnytimeMinutes) {
+                    currentItem.refreshment1AnytimeMinutes = 15;
+                } else if (field === 'allowRefreshment2Anytime' && !currentItem.refreshment2AnytimeMinutes) {
+                    currentItem.refreshment2AnytimeMinutes = 15;
+                }
+            }
+
             if (field === 'lunchStartTime') {
                 const sMins = parseToMins(value);
                 const eMins = parseToMins(currentItem.lunchEndTime);
@@ -1149,121 +1174,146 @@ const IntervalSettings = () => {
                                 </tr>
                             </thead>
                             <tbody>
-                                {shiftConfigs.map((shift, idx) => (
-                                    <tr key={shift.type || idx}>
-                                        <td>
-                                            <div className="shift-info-cell">
-                                                <span className="shift-name-title">{shift.name}</span>
-                                                <span className="shift-time-subtitle">
-                                                    <Clock size={12} />
-                                                    {shift.startTime || ''} – {shift.endTime || ''}
-                                                </span>
-                                            </div>
-                                        </td>
+                                {shiftConfigs.map((shift, idx) => {
+                                    const breakCells = [
+                                        {
+                                            key: 'lunch',
+                                            startField: 'lunchStartTime',
+                                            endField: 'lunchEndTime',
+                                            anytimeField: 'allowLunchAnytime',
+                                            minutesField: 'lunchAnytimeMinutes',
+                                            defaultMinutes: 30,
+                                            disableField: 'disableLunch',
+                                            startFallback: shift.lunchTime || '',
+                                            startTitle: 'Lunch Break Start Time',
+                                            endTitle: 'Lunch Break End Time',
+                                        },
+                                        {
+                                            key: 'ref1',
+                                            startField: 'refreshment1StartTime',
+                                            endField: 'refreshment1EndTime',
+                                            anytimeField: 'allowRefreshment1Anytime',
+                                            minutesField: 'refreshment1AnytimeMinutes',
+                                            defaultMinutes: 15,
+                                            disableField: 'disableRefreshment1',
+                                            startFallback: '',
+                                            startTitle: '1st Refreshment Break Start Time',
+                                            endTitle: '1st Refreshment Break End Time',
+                                        },
+                                        {
+                                            key: 'ref2',
+                                            startField: 'refreshment2StartTime',
+                                            endField: 'refreshment2EndTime',
+                                            anytimeField: 'allowRefreshment2Anytime',
+                                            minutesField: 'refreshment2AnytimeMinutes',
+                                            defaultMinutes: 15,
+                                            disableField: 'disableRefreshment2',
+                                            startFallback: shift.teaTime || '',
+                                            startTitle: '2nd Refreshment Break Start Time',
+                                            endTitle: '2nd Refreshment Break End Time',
+                                        },
+                                    ];
 
-                                        {/* Lunch Break Window: Start & End */}
-                                        <td>
-                                            <div className="time-range-group" style={{ opacity: shift.allowLunchAnytime ? 0.5 : 1 }}>
-                                                <div className="time-input-box" title="Lunch Break Start Time">
-                                                    <input
-                                                        type="time"
-                                                        className="time-input-field"
-                                                        disabled={Boolean(shift.allowLunchAnytime)}
-                                                        value={to24Hour(shift.lunchStartTime || shift.lunchTime || '')}
-                                                        onChange={(e) => handleShiftBreakChange(idx, 'lunchStartTime', to12Hour(e.target.value))}
-                                                    />
+                                    return (
+                                        <tr key={shift.type || idx}>
+                                            <td>
+                                                <div className="shift-info-cell">
+                                                    <span className="shift-name-title">{shift.name}</span>
+                                                    <span className="shift-time-subtitle">
+                                                        <Clock size={12} />
+                                                        {shift.startTime || ''} – {shift.endTime || ''}
+                                                    </span>
+                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginTop: '4px', fontSize: '11.5px', fontWeight: 600, color: '#166534', background: '#f0fdf4', border: '1px solid #bbf7d0', padding: '2px 8px', borderRadius: '999px', width: 'fit-content' }}>
+                                                        Total Break: {getShiftTotalBreakMinutes(shift) ?? 0} mins
+                                                    </span>
                                                 </div>
-                                                <span className="time-range-separator">to</span>
-                                                <div className="time-input-box" title="Lunch Break End Time">
-                                                    <input
-                                                        type="time"
-                                                        className="time-input-field"
-                                                        disabled={Boolean(shift.allowLunchAnytime)}
-                                                        value={to24Hour(shift.lunchEndTime || '')}
-                                                        onChange={(e) => handleShiftBreakChange(idx, 'lunchEndTime', to12Hour(e.target.value))}
-                                                    />
-                                                </div>
-                                            </div>
-                                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginTop: '6px', cursor: 'pointer', fontSize: '12px', color: '#475569', fontWeight: 600 }}>
-                                                <input
-                                                    type="checkbox"
-                                                    checked={Boolean(shift.allowLunchAnytime)}
-                                                    onChange={(e) => handleShiftBreakChange(idx, 'allowLunchAnytime', e.target.checked)}
-                                                    style={{ accentColor: '#3b775e', width: '14px', height: '14px', cursor: 'pointer' }}
-                                                />
-                                                <span>Allow anytime</span>
-                                            </label>
-                                        </td>
+                                            </td>
 
-                                        {/* 1st Refreshment Break Window: Start & End */}
-                                        <td>
-                                            <div className="time-range-group" style={{ opacity: shift.allowRefreshment1Anytime ? 0.5 : 1 }}>
-                                                <div className="time-input-box" title="1st Refreshment Break Start Time">
-                                                    <input
-                                                        type="time"
-                                                        className="time-input-field"
-                                                        disabled={Boolean(shift.allowRefreshment1Anytime)}
-                                                        value={to24Hour(shift.refreshment1StartTime || '')}
-                                                        onChange={(e) => handleShiftBreakChange(idx, 'refreshment1StartTime', to12Hour(e.target.value))}
-                                                    />
-                                                </div>
-                                                <span className="time-range-separator">to</span>
-                                                <div className="time-input-box" title="1st Refreshment Break End Time">
-                                                    <input
-                                                        type="time"
-                                                        className="time-input-field"
-                                                        disabled={Boolean(shift.allowRefreshment1Anytime)}
-                                                        value={to24Hour(shift.refreshment1EndTime || '')}
-                                                        onChange={(e) => handleShiftBreakChange(idx, 'refreshment1EndTime', to12Hour(e.target.value))}
-                                                    />
-                                                </div>
-                                            </div>
-                                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginTop: '6px', cursor: 'pointer', fontSize: '12px', color: '#475569', fontWeight: 600 }}>
-                                                <input
-                                                    type="checkbox"
-                                                    checked={Boolean(shift.allowRefreshment1Anytime)}
-                                                    onChange={(e) => handleShiftBreakChange(idx, 'allowRefreshment1Anytime', e.target.checked)}
-                                                    style={{ accentColor: '#3b775e', width: '14px', height: '14px', cursor: 'pointer' }}
-                                                />
-                                                <span>Allow anytime</span>
-                                            </label>
-                                        </td>
+                                            {breakCells.map((cell) => {
+                                                const isAnytime = Boolean(shift[cell.anytimeField]);
+                                                const isDisabled = Boolean(shift[cell.disableField]);
+                                                const timeInputsDisabled = isAnytime || isDisabled;
+                                                const currentMins = Number(shift[cell.minutesField]) || cell.defaultMinutes;
+                                                const presetMinutes = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 75, 90, 120];
+                                                const minuteOptions = presetMinutes.includes(currentMins)
+                                                    ? presetMinutes
+                                                    : [...presetMinutes, currentMins].sort((a, b) => a - b);
 
-                                        {/* 2nd Refreshment Break Window: Start & End */}
-                                        <td>
-                                            <div className="time-range-group" style={{ opacity: shift.allowRefreshment2Anytime ? 0.5 : 1 }}>
-                                                <div className="time-input-box" title="2nd Refreshment Break Start Time">
-                                                    <input
-                                                        type="time"
-                                                        className="time-input-field"
-                                                        disabled={Boolean(shift.allowRefreshment2Anytime)}
-                                                        value={to24Hour(shift.refreshment2StartTime || shift.teaTime || '')}
-                                                        onChange={(e) => handleShiftBreakChange(idx, 'refreshment2StartTime', to12Hour(e.target.value))}
-                                                    />
-                                                </div>
-                                                <span className="time-range-separator">to</span>
-                                                <div className="time-input-box" title="2nd Refreshment Break End Time">
-                                                    <input
-                                                        type="time"
-                                                        className="time-input-field"
-                                                        disabled={Boolean(shift.allowRefreshment2Anytime)}
-                                                        value={to24Hour(shift.refreshment2EndTime || '')}
-                                                        onChange={(e) => handleShiftBreakChange(idx, 'refreshment2EndTime', to12Hour(e.target.value))}
-                                                    />
-                                                </div>
-                                            </div>
-                                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginTop: '6px', cursor: 'pointer', fontSize: '12px', color: '#475569', fontWeight: 600 }}>
-                                                <input
-                                                    type="checkbox"
-                                                    checked={Boolean(shift.allowRefreshment2Anytime)}
-                                                    onChange={(e) => handleShiftBreakChange(idx, 'allowRefreshment2Anytime', e.target.checked)}
-                                                    style={{ accentColor: '#3b775e', width: '14px', height: '14px', cursor: 'pointer' }}
-                                                />
-                                                <span>Allow anytime</span>
-                                            </label>
-                                        </td>
-                                    </tr>
-                                ))}
+                                                return (
+                                                    <td key={cell.key}>
+                                                        <div className="time-range-group" style={{ opacity: timeInputsDisabled ? 0.5 : 1 }}>
+                                                            <div className="time-input-box" title={cell.startTitle}>
+                                                                <input
+                                                                    type="time"
+                                                                    className="time-input-field"
+                                                                    disabled={timeInputsDisabled}
+                                                                    value={to24Hour(shift[cell.startField] || cell.startFallback)}
+                                                                    onChange={(e) => handleShiftBreakChange(idx, cell.startField, to12Hour(e.target.value))}
+                                                                />
+                                                            </div>
+                                                            <span className="time-range-separator">to</span>
+                                                            <div className="time-input-box" title={cell.endTitle}>
+                                                                <input
+                                                                    type="time"
+                                                                    className="time-input-field"
+                                                                    disabled={timeInputsDisabled}
+                                                                    value={to24Hour(shift[cell.endField] || '')}
+                                                                    onChange={(e) => handleShiftBreakChange(idx, cell.endField, to12Hour(e.target.value))}
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', marginTop: '6px' }}>
+                                                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: isDisabled ? 'not-allowed' : 'pointer', fontSize: '12px', color: '#475569', fontWeight: 600, opacity: isDisabled ? 0.5 : 1 }}>
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={isAnytime}
+                                                                    disabled={isDisabled}
+                                                                    onChange={(e) => handleShiftBreakChange(idx, cell.anytimeField, e.target.checked)}
+                                                                    style={{ accentColor: '#3b775e', width: '14px', height: '14px', cursor: isDisabled ? 'not-allowed' : 'pointer' }}
+                                                                />
+                                                                <span>Allow anytime</span>
+                                                            </label>
+                                                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', color: isDisabled ? '#dc2626' : '#475569', fontWeight: 600 }}>
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={isDisabled}
+                                                                    onChange={(e) => handleShiftBreakChange(idx, cell.disableField, e.target.checked)}
+                                                                    style={{ accentColor: '#dc2626', width: '14px', height: '14px', cursor: 'pointer' }}
+                                                                />
+                                                                <span>Disable</span>
+                                                            </label>
+                                                        </div>
+                                                        {isAnytime && !isDisabled && (
+                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px' }}>
+                                                                <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 600 }}>Duration:</span>
+                                                                <select
+                                                                    value={currentMins}
+                                                                    onChange={(e) => handleShiftBreakChange(idx, cell.minutesField, Number(e.target.value))}
+                                                                    title="Select allowed anytime break duration in minutes"
+                                                                    style={{
+                                                                        padding: '3px 8px',
+                                                                        fontSize: '12px',
+                                                                        fontWeight: 600,
+                                                                        color: '#0f172a',
+                                                                        background: '#f8fafc',
+                                                                        border: '1px solid #cbd5e1',
+                                                                        borderRadius: '6px',
+                                                                        outline: 'none',
+                                                                        cursor: 'pointer'
+                                                                    }}
+                                                                >
+                                                                    {minuteOptions.map(m => (
+                                                                        <option key={m} value={m}>{m} mins</option>
+                                                                    ))}
+                                                                </select>
+                                                            </div>
+                                                        )}
+                                                    </td>
+                                                );
+                                            })}
+                                        </tr>
+                                    );
+                                })}
                             </tbody>
                         </table>
                     </div>

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { getBreakScheduleInfo, getBreakWindowStatus, calculateActiveBreakStatus, calculateBreakDeductionSecs, formatDurationHMS, getBreakExceededSeconds, formatExceededTime } from '../utils/breakUtils';
+import { getBreakScheduleInfo, getBreakWindowStatus, calculateActiveBreakStatus, calculateBreakDeductionSecs, formatDurationHMS, getBreakExceededSeconds, formatExceededTime, isBreakDisabledInShift, getShiftTotalBreakMinutes } from '../utils/breakUtils';
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
 import api from '../api/axios';
@@ -23,7 +23,7 @@ if (typeof document !== 'undefined' && !document.getElementById('dashboard-pro-f
   document.head.appendChild(link);
 }
 
-const BreakDropdown = ({ value, onChange, disabledOptions = [] }) => {
+const BreakDropdown = ({ value, onChange, disabledOptions = [], notAllowedOptions = [] }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState('');
   const dropdownRef = useRef(null);
@@ -73,7 +73,9 @@ const BreakDropdown = ({ value, onChange, disabledOptions = [] }) => {
           />
           <div style={{ maxHeight: '200px', overflowY: 'auto' }}>
             {filteredOptions.map(opt => {
-              const isDisabled = disabledOptions.includes(opt);
+              const isAlreadyTaken = disabledOptions.includes(opt);
+              const isNotAllowed = notAllowedOptions.includes(opt);
+              const isDisabled = isAlreadyTaken;
               return (
                 <div
                   key={opt}
@@ -88,8 +90,8 @@ const BreakDropdown = ({ value, onChange, disabledOptions = [] }) => {
                     fontSize: '14px',
                     cursor: isDisabled ? 'not-allowed' : 'pointer',
                     borderRadius: '6px',
-                    background: !isDisabled && value === opt ? '#dcfce7' : 'transparent',
-                    color: isDisabled ? '#94a3b8' : (value === opt ? '#166534' : '#334155'),
+                    background: !isDisabled && value === opt ? (isNotAllowed ? '#fef2f2' : '#dcfce7') : 'transparent',
+                    color: isDisabled ? '#94a3b8' : (isNotAllowed ? '#b91c1c' : (value === opt ? '#166534' : '#334155')),
                     fontWeight: value === opt ? 600 : 400,
                     opacity: isDisabled ? 0.6 : 1,
                     display: 'flex',
@@ -104,11 +106,15 @@ const BreakDropdown = ({ value, onChange, disabledOptions = [] }) => {
                   }}
                 >
                   <span>{opt}</span>
-                  {isDisabled && (
+                  {isNotAllowed ? (
+                    <span style={{ fontSize: '11px', background: '#fee2e2', color: '#dc2626', padding: '2px 6px', borderRadius: '4px', fontWeight: 600 }}>
+                      Not Allowed
+                    </span>
+                  ) : isAlreadyTaken ? (
                     <span style={{ fontSize: '11px', background: '#fee2e2', color: '#dc2626', padding: '2px 6px', borderRadius: '4px', fontWeight: 600 }}>
                       Already Taken
                     </span>
-                  )}
+                  ) : null}
                 </div>
               );
             })}
@@ -594,7 +600,7 @@ function Dashboard() {
       const interval = setInterval(updateWorkingHours, 1000);
       return () => clearInterval(interval);
     }
-  }, [todayAttendance, activeBreak, breakLimits, user]);
+  }, [todayAttendance, activeBreak, breakLimits, user, shiftConfig]);
 
   // Timer: always run from shiftStartTime so it survives page reloads
   useEffect(() => {
@@ -701,7 +707,7 @@ function Dashboard() {
         checkInIntervalRef.current = null;
       }
     };
-  }, [todayAttendance, activeBreak, breakLimits, user]);
+  }, [todayAttendance, activeBreak, breakLimits, user, shiftConfig]);
 
   const fetchAllData = async () => {
     setLoading(true);
@@ -1116,7 +1122,7 @@ function Dashboard() {
     }
   };
 
-  const handleOpenBreakModal = () => {
+  const getBreakOptionAvailability = () => {
     const takenBreakTypes = (todayAttendance?.breaks || []).map(b => b.breakType);
     const disabledBreakOptions = [];
     if (takenBreakTypes.includes('1st Refreshment Break')) disabledBreakOptions.push('1st Refreshment Break');
@@ -1131,7 +1137,19 @@ function Dashboard() {
       disabledBreakOptions.push('1st Refreshment Break');
     }
 
-    const availableType = ['1st Refreshment Break', 'Lunch Break', '2nd Refreshment Break', 'Briefing/Meeting'].find(opt => !disabledBreakOptions.includes(opt)) || 'Briefing/Meeting';
+    const notAllowedBreakOptions = ['1st Refreshment Break', 'Lunch Break', '2nd Refreshment Break'].filter(
+      opt => isBreakDisabledInShift(opt, shiftConfig)
+    );
+
+    const availableType = ['1st Refreshment Break', 'Lunch Break', '2nd Refreshment Break', 'Briefing/Meeting'].find(
+      opt => !disabledBreakOptions.includes(opt) && !notAllowedBreakOptions.includes(opt)
+    ) || 'Briefing/Meeting';
+
+    return { disabledBreakOptions, notAllowedBreakOptions, availableType };
+  };
+
+  const handleOpenBreakModal = () => {
+    const { availableType } = getBreakOptionAvailability();
     setBreakForm({ type: availableType, reason: '' });
     setShowBreakModal(true);
   };
@@ -1142,6 +1160,11 @@ function Dashboard() {
     setHideBreakScreen(false);
     e.preventDefault();
     if (isStartingBreak) return;
+    const ws = getBreakWindowStatus(breakForm.type, shiftConfig);
+    if (ws && !ws.canStart) {
+      alert(ws.message || `${breakForm.type} is not allowed right now.`);
+      return;
+    }
     if ((breakForm.type === 'Briefing/Meeting' || breakForm.type === 'Breifing/Meeting' || breakForm.type === 'Other') && !breakForm.reason.trim()) {
       alert('Please enter a reason for the Briefing/Meeting.');
       return;
@@ -1227,7 +1250,8 @@ function Dashboard() {
         let isExceeded = activeStatus ? activeStatus.isExceeded : false;
 
         const totalUsedSecs = pastStandardBreakSecs + elapsed;
-        const limitMins = breakLimits?.totalBreakLimit || 60;
+        const shiftTotalMins = getShiftTotalBreakMinutes(shiftConfig);
+        const limitMins = (shiftConfig && shiftTotalMins !== null) ? shiftTotalMins : (breakLimits?.totalBreakLimit || 60);
         const limitSecs = limitMins * 60;
         if (totalUsedSecs > limitSecs) isExceeded = true;
 
@@ -1269,7 +1293,7 @@ function Dashboard() {
         breakAudioRef.current = null;
       }
     };
-  }, [activeBreak, breakLimits]);
+  }, [activeBreak, breakLimits, shiftConfig]);
 
   const fetchPersonalAttendance = async (targetDate) => {
     try {
@@ -2472,24 +2496,11 @@ function Dashboard() {
         }
       });
     }
-    const limitMins = breakLimits?.totalBreakLimit || 60;
+    const shiftTotalMins = getShiftTotalBreakMinutes(shiftConfig);
+    const limitMins = (shiftConfig && shiftTotalMins !== null) ? shiftTotalMins : (breakLimits?.totalBreakLimit || 60);
     const isLimitExceeded = totalBreakMinsTaken >= limitMins;
 
-    const takenBreakTypes = (todayAttendance?.breaks || []).map(b => b.breakType);
-    const disabledBreakOptions = [];
-    if (takenBreakTypes.includes('1st Refreshment Break')) disabledBreakOptions.push('1st Refreshment Break');
-    if (takenBreakTypes.includes('2nd Refreshment Break')) disabledBreakOptions.push('2nd Refreshment Break');
-    if (takenBreakTypes.includes('Lunch Break')) disabledBreakOptions.push('Lunch Break');
-
-    const refCount = takenBreakTypes.filter(t => t === 'Tea Break' || t === 'Refreshment Break' || t === '1st Refreshment Break' || t === '2nd Refreshment Break').length;
-    if (refCount >= 2) {
-      if (!disabledBreakOptions.includes('1st Refreshment Break')) disabledBreakOptions.push('1st Refreshment Break');
-      if (!disabledBreakOptions.includes('2nd Refreshment Break')) disabledBreakOptions.push('2nd Refreshment Break');
-    } else if (refCount === 1 && !takenBreakTypes.includes('1st Refreshment Break') && !takenBreakTypes.includes('2nd Refreshment Break')) {
-      disabledBreakOptions.push('1st Refreshment Break');
-    }
-
-    const availableType = ['1st Refreshment Break', 'Lunch Break', '2nd Refreshment Break', 'Briefing/Meeting'].find(opt => !disabledBreakOptions.includes(opt)) || 'Briefing/Meeting';
+    const { disabledBreakOptions, notAllowedBreakOptions, availableType } = getBreakOptionAvailability();
 
     return createPortal(
       <div
@@ -2513,8 +2524,8 @@ function Dashboard() {
           animation: 'fadeIn 0.2s ease-out'
         }}
       >
-        <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '18px', boxShadow: '0 25px 60px -12px rgba(15, 23, 42, 0.3)', padding: '28px', width: '520px', maxWidth: '92vw', boxSizing: 'border-box' }}>
-          <h3 style={{ margin: '0 0 20px', fontSize: '20px', fontWeight: 700, color: '#0f172a' }}>Take a Break</h3>
+        <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '20px', boxShadow: '0 25px 60px -12px rgba(15, 23, 42, 0.3)', padding: '34px 36px', width: '640px', maxWidth: '94vw', boxSizing: 'border-box' }}>
+          <h3 style={{ margin: '0 0 24px', fontSize: '22px', fontWeight: 700, color: '#0f172a' }}>Take a Break</h3>
 
           {breakForm.type !== 'Other' && breakForm.type !== 'Briefing/Meeting' && breakForm.type !== 'Breifing/Meeting' && isLimitExceeded && (
             <div style={{ background: '#fffbe8', border: '1px solid #ffe58f', borderRadius: '10px', padding: '14px 16px', marginBottom: '20px', display: 'flex', gap: '12px', alignItems: 'flex-start' }}>
@@ -2535,6 +2546,7 @@ function Dashboard() {
                 setBreakForm({ ...breakForm, type: val, reason: isMeeting ? breakForm.reason : '' });
               }}
               disabledOptions={disabledBreakOptions}
+              notAllowedOptions={notAllowedBreakOptions}
             />
           </div>
 
@@ -2601,7 +2613,24 @@ function Dashboard() {
               icon: 'check'
             };
 
-            if (isAnytime || isMeeting) {
+            if (ws.isDisabled || ws.windowStatus === 'disabled') {
+              statusCfg = {
+                bg: '#fef2f2',
+                border: '#fecaca',
+                titleColor: '#991b1b',
+                bodyColor: '#b91c1c',
+                badgeBg: '#fee2e2',
+                badgeColor: '#991b1b',
+                badgeBorder: '#fca5a5',
+                iconBg: '#fee2e2',
+                iconColor: '#dc2626',
+                title: 'Break Not Allowed',
+                badge: 'Not Allowed',
+                showBadge: true,
+                message: `${currentType} is not allowed for your shift.`,
+                icon: 'alert'
+              };
+            } else if (isAnytime || isMeeting) {
               statusCfg = {
                 bg: '#f0f9ff',
                 border: '#bae6fd',
@@ -2658,20 +2687,20 @@ function Dashboard() {
 
             return (
               <div style={{
-                margin: '16px 0 18px 0',
-                borderRadius: '12px',
-                padding: '12px 14px',
+                margin: '20px 0 22px 0',
+                borderRadius: '14px',
+                padding: '16px 18px',
                 background: statusCfg.bg,
                 border: `1px solid ${statusCfg.border}`,
                 display: 'flex',
                 alignItems: 'flex-start',
-                gap: '12px',
+                gap: '14px',
                 boxShadow: '0 1px 3px rgba(0,0,0,0.02)'
               }}>
                 <div style={{
-                  width: '32px',
-                  height: '32px',
-                  borderRadius: '8px',
+                  width: '38px',
+                  height: '38px',
+                  borderRadius: '10px',
                   background: statusCfg.iconBg,
                   color: statusCfg.iconColor,
                   display: 'flex',
@@ -2707,8 +2736,8 @@ function Dashboard() {
                 </div>
 
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginBottom: '3px' }}>
-                    <span style={{ fontSize: '13px', fontWeight: 700, color: statusCfg.titleColor, letterSpacing: '-0.2px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginBottom: '5px' }}>
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: statusCfg.titleColor, letterSpacing: '-0.2px' }}>
                       {statusCfg.title}
                     </span>
                     {statusCfg.showBadge && (
@@ -2716,9 +2745,9 @@ function Dashboard() {
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '4px',
-                        fontSize: '11px',
+                        fontSize: '11.5px',
                         fontWeight: 600,
-                        padding: '2px 8px',
+                        padding: '3px 10px',
                         borderRadius: '999px',
                         background: statusCfg.badgeBg,
                         color: statusCfg.badgeColor,
@@ -2732,7 +2761,7 @@ function Dashboard() {
                       </span>
                     )}
                   </div>
-                  <div style={{ fontSize: '12px', color: statusCfg.bodyColor, lineHeight: 1.45, fontWeight: 500 }}>
+                  <div style={{ fontSize: '13px', color: statusCfg.bodyColor, lineHeight: 1.5, fontWeight: 500 }}>
                     {statusCfg.message}
                   </div>
                 </div>
@@ -2740,7 +2769,7 @@ function Dashboard() {
             );
           })()}
 
-          <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '28px' }}>
+          <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '32px' }}>
             <button
               onClick={() => { setShowBreakModal(false); setBreakForm({ type: availableType, reason: '' }); }}
               style={{ padding: '10px 22px', border: '1px solid #e2e8f0', background: '#fff', borderRadius: '10px', color: '#64748b', cursor: 'pointer', fontWeight: 600, fontSize: '14px' }}
@@ -2804,27 +2833,38 @@ function Dashboard() {
         }
       });
     }
-    const limitMins = breakLimits?.totalBreakLimit || 60;
+    const shiftTotalMins = getShiftTotalBreakMinutes(shiftConfig);
+    const limitMins = (shiftConfig && shiftTotalMins !== null) ? shiftTotalMins : (breakLimits?.totalBreakLimit || 60);
     const limitSecs = limitMins * 60;
     const remainingSecs = Math.max(0, limitSecs - totalBreakSecs);
 
-    const ref1Schedule = shiftConfig?.allowRefreshment1Anytime
-      ? 'Anytime'
-      : (shiftConfig?.refreshment1StartTime && shiftConfig?.refreshment1EndTime
-        ? `${shiftConfig.refreshment1StartTime} - ${shiftConfig.refreshment1EndTime}`
-        : (shiftConfig?.teaTime || 'N/A'));
+    const isRef1Disabled = Boolean(shiftConfig?.disableRefreshment1);
+    const isLunchDisabled = Boolean(shiftConfig?.disableLunch);
+    const isRef2Disabled = Boolean(shiftConfig?.disableRefreshment2);
 
-    const lunchSchedule = shiftConfig?.allowLunchAnytime
-      ? 'Anytime'
-      : (shiftConfig?.lunchStartTime && shiftConfig?.lunchEndTime
-        ? `${shiftConfig.lunchStartTime} - ${shiftConfig.lunchEndTime}`
-        : (shiftConfig?.lunchTime || 'N/A'));
+    const ref1Schedule = isRef1Disabled
+      ? 'Not Allowed'
+      : shiftConfig?.allowRefreshment1Anytime
+        ? `Anytime (${Number(shiftConfig?.refreshment1AnytimeMinutes) || 15}m)`
+        : (shiftConfig?.refreshment1StartTime && shiftConfig?.refreshment1EndTime
+          ? `${shiftConfig.refreshment1StartTime} - ${shiftConfig.refreshment1EndTime}`
+          : (shiftConfig?.teaTime || 'N/A'));
 
-    const ref2Schedule = shiftConfig?.allowRefreshment2Anytime
-      ? 'Anytime'
-      : (shiftConfig?.refreshment2StartTime && shiftConfig?.refreshment2EndTime
-        ? `${shiftConfig.refreshment2StartTime} - ${shiftConfig.refreshment2EndTime}`
-        : 'N/A');
+    const lunchSchedule = isLunchDisabled
+      ? 'Not Allowed'
+      : shiftConfig?.allowLunchAnytime
+        ? `Anytime (${Number(shiftConfig?.lunchAnytimeMinutes) || 30}m)`
+        : (shiftConfig?.lunchStartTime && shiftConfig?.lunchEndTime
+          ? `${shiftConfig.lunchStartTime} - ${shiftConfig.lunchEndTime}`
+          : (shiftConfig?.lunchTime || 'N/A'));
+
+    const ref2Schedule = isRef2Disabled
+      ? 'Not Allowed'
+      : shiftConfig?.allowRefreshment2Anytime
+        ? `Anytime (${Number(shiftConfig?.refreshment2AnytimeMinutes) || 15}m)`
+        : (shiftConfig?.refreshment2StartTime && shiftConfig?.refreshment2EndTime
+          ? `${shiftConfig.refreshment2StartTime} - ${shiftConfig.refreshment2EndTime}`
+          : 'N/A');
 
     return createPortal(
       <div
@@ -2920,21 +2960,20 @@ function Dashboard() {
               Shift Break Schedule & Allowed Timelines
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', padding: '6px 10px', background: '#fffbeb', borderRadius: '10px', border: '1px solid #fde68a', boxShadow: '0 1px 2px rgba(245,158,11,0.05)', minWidth: 0 }}>
-                <Coffee size={13} strokeWidth={2} style={{ color: '#d97706', flexShrink: 0 }} />
-                <span style={{ fontSize: '11px', color: '#92400e', fontWeight: 700, flexShrink: 0 }}>1st Ref:</span>
-                <span style={{ fontSize: '11.5px', color: '#b45309', fontWeight: 600, fontFamily: "'Inter', sans-serif", fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{ref1Schedule}</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', padding: '6px 10px', background: '#eff6ff', borderRadius: '10px', border: '1px solid #bfdbfe', boxShadow: '0 1px 2px rgba(59,130,246,0.05)', minWidth: 0 }}>
-                <Utensils size={13} strokeWidth={2} style={{ color: '#2563eb', flexShrink: 0 }} />
-                <span style={{ fontSize: '11px', color: '#1e40af', fontWeight: 700, flexShrink: 0 }}>Lunch:</span>
-                <span style={{ fontSize: '11.5px', color: '#1d4ed8', fontWeight: 600, fontFamily: "'Inter', sans-serif", fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{lunchSchedule}</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', padding: '6px 10px', background: '#faf5ff', borderRadius: '10px', border: '1px solid #e9d5ff', boxShadow: '0 1px 2px rgba(168,85,247,0.05)', minWidth: 0 }}>
-                <Coffee size={13} strokeWidth={2} style={{ color: '#9333ea', flexShrink: 0 }} />
-                <span style={{ fontSize: '11px', color: '#6b21a8', fontWeight: 700, flexShrink: 0 }}>2nd Ref:</span>
-                <span style={{ fontSize: '11.5px', color: '#7e22ce', fontWeight: 600, fontFamily: "'Inter', sans-serif", fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{ref2Schedule}</span>
-              </div>
+              {[
+                { label: '1st Ref:', value: ref1Schedule, disabled: isRef1Disabled, Icon: Coffee, bg: '#fffbeb', border: '#fde68a', iconColor: '#d97706', labelColor: '#92400e', valueColor: '#b45309', shadow: 'rgba(245,158,11,0.05)' },
+                { label: 'Lunch:', value: lunchSchedule, disabled: isLunchDisabled, Icon: Utensils, bg: '#eff6ff', border: '#bfdbfe', iconColor: '#2563eb', labelColor: '#1e40af', valueColor: '#1d4ed8', shadow: 'rgba(59,130,246,0.05)' },
+                { label: '2nd Ref:', value: ref2Schedule, disabled: isRef2Disabled, Icon: Coffee, bg: '#faf5ff', border: '#e9d5ff', iconColor: '#9333ea', labelColor: '#6b21a8', valueColor: '#7e22ce', shadow: 'rgba(168,85,247,0.05)' },
+              ].map((pill) => {
+                const PillIcon = pill.Icon;
+                return (
+                  <div key={pill.label} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', padding: '6px 10px', background: pill.disabled ? '#fef2f2' : pill.bg, borderRadius: '10px', border: pill.disabled ? '1px solid #fecaca' : `1px solid ${pill.border}`, boxShadow: `0 1px 2px ${pill.shadow}`, minWidth: 0 }}>
+                    <PillIcon size={13} strokeWidth={2} style={{ color: pill.disabled ? '#dc2626' : pill.iconColor, flexShrink: 0 }} />
+                    <span style={{ fontSize: '11px', color: pill.disabled ? '#991b1b' : pill.labelColor, fontWeight: 700, flexShrink: 0 }}>{pill.label}</span>
+                    <span style={{ fontSize: '11.5px', color: pill.disabled ? '#dc2626' : pill.valueColor, fontWeight: 600, fontFamily: "'Inter', sans-serif", fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{pill.value}</span>
+                  </div>
+                );
+              })}
             </div>
           </div>
 

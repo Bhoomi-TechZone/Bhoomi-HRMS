@@ -64,6 +64,36 @@ const shiftConfigSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  lunchAnytimeMinutes: {
+    type: Number,
+    default: 30,
+    min: 1,
+    max: 240
+  },
+  refreshment1AnytimeMinutes: {
+    type: Number,
+    default: 15,
+    min: 1,
+    max: 240
+  },
+  refreshment2AnytimeMinutes: {
+    type: Number,
+    default: 15,
+    min: 1,
+    max: 240
+  },
+  disableLunch: {
+    type: Boolean,
+    default: false
+  },
+  disableRefreshment1: {
+    type: Boolean,
+    default: false
+  },
+  disableRefreshment2: {
+    type: Boolean,
+    default: false
+  },
   isActive: {
     type: Boolean,
     default: true

@@ -583,6 +583,12 @@ function Employees() {
         allowLunchAnytime: Boolean(config.allowLunchAnytime),
         allowRefreshment1Anytime: Boolean(config.allowRefreshment1Anytime),
         allowRefreshment2Anytime: Boolean(config.allowRefreshment2Anytime),
+        lunchAnytimeMinutes: Number(config.lunchAnytimeMinutes) || 30,
+        refreshment1AnytimeMinutes: Number(config.refreshment1AnytimeMinutes) || 15,
+        refreshment2AnytimeMinutes: Number(config.refreshment2AnytimeMinutes) || 15,
+        disableLunch: Boolean(config.disableLunch),
+        disableRefreshment1: Boolean(config.disableRefreshment1),
+        disableRefreshment2: Boolean(config.disableRefreshment2),
         isActive: config.isActive,
         weekoff: config.weekoff || 1
       }));

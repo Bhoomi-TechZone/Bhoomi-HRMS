@@ -24,6 +24,7 @@ const loadGoogleFonts = () => {
 loadGoogleFonts();
 
 const PAGE_WIDTH = 1050;
+const PAGE_HEIGHT = 591;
 
 // Parse Mammoth HTML into granular semantic elements (Headings, Paragraphs, Lists, Tables, Images)
 function parseDocxIntoSemanticElements(html) {
@@ -43,12 +44,10 @@ function parseDocxIntoSemanticElements(html) {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent.trim();
       if (text) {
-        const lines = Math.max(1, Math.ceil(text.length / 58));
         addElement({
           type: 'paragraph',
           html: `<p>${node.textContent}</p>`,
-          fontSize: 14,
-          estimatedHeight: Math.max(28, lines * 23 + 10)
+          fontSize: 14
         });
       }
       continue;
@@ -63,127 +62,77 @@ function parseDocxIntoSemanticElements(html) {
 
     // Standalone image or image container
     if (isDirectImg || (imgs.length > 0 && !textContent)) {
-      const imgSrc = isDirectImg ? node.getAttribute('src') : imgs[0].getAttribute('src');
-      if (imgSrc) {
-        addElement({
-          type: 'image',
-          html: `<p><img src="${imgSrc}" style="max-width: 100%; border-radius: 6px;" /></p>`,
-          fontSize: 14,
-          estimatedHeight: 220
-        });
+      const targetImgs = isDirectImg ? [node] : imgs;
+      for (const imgEl of targetImgs) {
+        const imgSrc = imgEl.getAttribute('src');
+        if (imgSrc) {
+          addElement({
+            type: 'image',
+            src: imgSrc,
+            html: `<img src="${imgSrc}" style="max-width: 100%; border-radius: 6px; display: block;" />`,
+            fontSize: 14
+          });
+        }
       }
       continue;
     }
 
-    // Table parsing with accurate cell wrapping calculation
+    // Table parsing: keep whole table initially, paginateDocxElements will split by measured row heights only if needed
     if (tagName === 'table') {
       const rows = Array.from(node.querySelectorAll('tr'));
-      const calcRowHeight = (tr) => {
-        const cells = Array.from(tr.querySelectorAll('th, td'));
-        let maxLines = 1;
-        for (const cell of cells) {
-          const lines = Math.max(1, Math.ceil(cell.textContent.trim().length / 28));
-          if (lines > maxLines) maxLines = lines;
-        }
-        return Math.max(34, maxLines * 22 + 16);
-      };
-
-      const calcTableHeight = (trs) => {
-        return trs.reduce((sum, tr) => sum + calcRowHeight(tr), 24);
-      };
-
-      const rowCount = rows.length || 1;
-      // If table is large, break it into manageable sub-tables so it paginates cleanly
-      if (rowCount > 6) {
-        const headerRow = rows[0] ? rows[0].outerHTML : '';
-        for (let r = 0; r < rowCount; r += 5) {
-          const chunkRows = rows.slice(r, r + 5);
-          const hasHeader = r === 0;
-          const tableHtml = `<table>${!hasHeader && headerRow ? headerRow : ''}${chunkRows.map(tr => tr.outerHTML).join('')}</table>`;
-          addElement({
-            type: 'table',
-            html: tableHtml,
-            fontSize: 13,
-            estimatedHeight: calcTableHeight(chunkRows)
-          });
-        }
-      } else {
-        addElement({
-          type: 'table',
-          html: node.outerHTML,
-          fontSize: 13,
-          estimatedHeight: calcTableHeight(rows)
-        });
-      }
+      if (!rows.length) continue;
+      addElement({
+        type: 'table',
+        html: node.outerHTML,
+        rowHtmls: rows.map(tr => tr.outerHTML),
+        fontSize: 13
+      });
       continue;
     }
 
-    // List parsing with multi-line item calculation and splitting into manageable chunks
+    // List parsing: use direct child <li> items so nested sub-lists are not duplicated
     if (tagName === 'ul' || tagName === 'ol') {
-      const items = Array.from(node.querySelectorAll('li'));
-
-      const calcItemsHeight = (liList) => {
-        let h = 12;
-        for (const li of liList) {
-          const liText = li.textContent.trim();
-          const lines = Math.max(1, Math.ceil(liText.length / 52));
-          h += lines * 23 + 6;
-        }
-        return Math.max(36, h);
-      };
-
-      // Split long lists into chunks of at most 3 items so they span pages without clipping
-      if (items.length > 3) {
-        for (let j = 0; j < items.length; j += 3) {
-          const chunkItems = items.slice(j, j + 3);
-          const startAttr = tagName === 'ol' && j > 0 ? ` start="${j + 1}"` : '';
-          const listHtml = `<${tagName}${startAttr}>${chunkItems.map(li => li.outerHTML).join('')}</${tagName}>`;
-          addElement({
-            type: 'list',
-            html: listHtml,
-            fontSize: 14,
-            estimatedHeight: calcItemsHeight(chunkItems)
-          });
-        }
-      } else {
-        addElement({
-          type: 'list',
-          html: node.outerHTML,
-          fontSize: 14,
-          estimatedHeight: calcItemsHeight(items)
-        });
-      }
+      const directItems = Array.from(node.children).filter(c => c.tagName && c.tagName.toLowerCase() === 'li');
+      const items = directItems.length > 0 ? directItems : Array.from(node.querySelectorAll('li'));
+      if (!items.length) continue;
+      const startNum = parseInt(node.getAttribute('start') || '1', 10) || 1;
+      addElement({
+        type: 'list',
+        listTag: tagName,
+        startNum,
+        itemHtmls: items.map(li => li.outerHTML),
+        html: node.outerHTML,
+        fontSize: 14
+      });
       continue;
     }
 
     // Native headings (h1 - h6)
     if (/^h[1-6]$/i.test(tagName)) {
       if (!textContent) continue;
-      const level = parseInt(tagName.charAt(1)) || 1;
-      const fontSize = level === 1 ? 22 : level === 2 ? 18 : level === 3 ? 16 : 14;
-      const hHeight = level === 1 ? 46 : level === 2 ? 40 : level === 3 ? 34 : 30;
+      const level = parseInt(tagName.charAt(1), 10) || 1;
       addElement({
         type: 'heading',
-        level: level,
+        level,
         html: node.outerHTML,
-        fontSize: fontSize,
-        estimatedHeight: hHeight
+        fontSize: 14
       });
       continue;
     }
 
-    // Check for bold paragraphs acting as headings (e.g. "<p><strong>4. Information Required...</strong></p>")
-    const isBoldHeadingPara = tagName === 'p' && (
-      (node.querySelector('strong, b') && textContent.length < 80) ||
-      (/^\d+[\.\)]\s+[A-Za-z]/.test(textContent) && textContent.length < 80)
-    );
+    // Check for standalone bold paragraphs acting as headings (entire line bold, short, not a sentence with "Note:" prefix)
+    const boldNodes = Array.from(node.querySelectorAll('strong, b'));
+    const boldTextLen = boldNodes.reduce((sum, b) => sum + b.textContent.trim().length, 0);
+    const isMostlyBold = textContent.length > 0 && boldTextLen >= textContent.length * 0.85;
+    const isNumberedTitle = /^\d+(?:\.\d+)*[.)]?\s+[A-Za-z]/.test(textContent) && textContent.length < 85 && !/[.!?]$/.test(textContent);
+    const isBoldHeadingPara = tagName === 'p' && textContent.length < 90 && (isMostlyBold || isNumberedTitle);
+
     if (isBoldHeadingPara) {
       addElement({
         type: 'heading',
         level: 2,
-        html: node.outerHTML,
-        fontSize: 18,
-        estimatedHeight: 40
+        html: `<h2>${node.innerHTML}</h2>`,
+        fontSize: 14
       });
       continue;
     }
@@ -191,45 +140,295 @@ function parseDocxIntoSemanticElements(html) {
     // Regular paragraph or blockquote / div
     if (!textContent && imgs.length === 0) continue;
 
-    if (textContent.length > 350) {
-      // Split very long paragraphs into ~200 character chunks (by sentence)
-      const sentences = textContent.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) || [textContent];
-      let currentParaText = '';
-      for (const sent of sentences) {
-        if ((currentParaText + sent).length > 250 && currentParaText.trim()) {
-          const lines = Math.max(1, Math.ceil(currentParaText.length / 58));
-          addElement({
-            type: 'paragraph',
-            html: `<p>${currentParaText.trim()}</p>`,
-            fontSize: 14,
-            estimatedHeight: Math.max(28, lines * 23 + 10)
-          });
-          currentParaText = sent;
-        } else {
-          currentParaText += (currentParaText ? ' ' : '') + sent;
-        }
-      }
-      if (currentParaText.trim()) {
-        const lines = Math.max(1, Math.ceil(currentParaText.length / 58));
-        addElement({
-          type: 'paragraph',
-          html: `<p>${currentParaText.trim()}</p>`,
-          fontSize: 14,
-          estimatedHeight: Math.max(28, lines * 23 + 10)
-        });
-      }
-    } else {
-      const lines = Math.max(1, Math.ceil(textContent.length / 58));
-      addElement({
-        type: 'paragraph',
-        html: node.outerHTML,
-        fontSize: 14,
-        estimatedHeight: Math.max(28, lines * 23 + 10)
-      });
-    }
+    addElement({
+      type: 'paragraph',
+      textContent,
+      html: tagName === 'p' ? node.outerHTML : `<p>${node.innerHTML}</p>`,
+      fontSize: 14
+    });
   }
 
   return elements;
+}
+
+// Measure image natural dimensions with safe timeout
+function loadImageDimensions(src) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const timer = setTimeout(() => resolve({ width: 500, height: 260 }), 3000);
+    img.onload = () => {
+      clearTimeout(timer);
+      resolve({
+        width: img.naturalWidth || 500,
+        height: img.naturalHeight || 260
+      });
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      resolve({ width: 500, height: 260 });
+    };
+    img.src = src;
+  });
+}
+
+// Measure exact rendered heights in DOM and paginate elements cleanly onto 1050x591 slides
+async function paginateDocxElements(elements, { startX, contentWidth, startY, maxPageY, gapY }) {
+  const maxContentHeight = maxPageY - startY;
+
+  // Create offscreen measurement container matching .text-box-wrapper .ql-editor styling
+  const measureHost = document.createElement('div');
+  measureHost.className = 'text-box-wrapper';
+  measureHost.style.cssText = `
+    position: fixed;
+    left: -99999px;
+    top: 0;
+    width: ${contentWidth}px;
+    visibility: hidden;
+    pointer-events: none;
+    box-sizing: border-box;
+    font-family: 'Inter', sans-serif;
+    border: 2px solid transparent;
+    padding: 0;
+    margin: 0;
+    height: auto;
+  `;
+  const measureEditor = document.createElement('div');
+  measureEditor.className = 'ql-editor';
+  measureHost.appendChild(measureEditor);
+  document.body.appendChild(measureHost);
+
+  const measureHtmlHeight = (html, fontSize = 14) => {
+    measureHost.style.fontSize = `${fontSize}px`;
+    measureEditor.innerHTML = html;
+    return Math.max(22, Math.ceil(measureHost.getBoundingClientRect().height));
+  };
+
+  try {
+    // Expand any oversized elements (long paragraphs, tall tables, long lists) into page-fitting chunks
+    const prepared = [];
+
+    for (const elem of elements) {
+      if (elem.type === 'image' && elem.src) {
+        const dims = await loadImageDimensions(elem.src);
+        const maxImgW = Math.min(contentWidth, 720);
+        const maxImgH = Math.min(320, maxContentHeight);
+        const scale = Math.min(maxImgW / dims.width, maxImgH / dims.height, 1);
+        const fitW = Math.max(80, Math.round(dims.width * scale));
+        const fitH = Math.max(60, Math.round(dims.height * scale));
+        prepared.push({
+          ...elem,
+          measuredHeight: fitH,
+          customWidth: fitW,
+          customHeight: fitH,
+          customX: startX + Math.max(0, Math.round((contentWidth - fitW) / 2))
+        });
+        continue;
+      }
+
+      if (elem.type === 'table' && Array.isArray(elem.rowHtmls) && elem.rowHtmls.length > 1) {
+        const fullH = measureHtmlHeight(elem.html, elem.fontSize);
+        if (fullH <= maxContentHeight) {
+          prepared.push({ ...elem, measuredHeight: fullH });
+        } else {
+          const headerRow = elem.rowHtmls[0];
+          let chunk = [headerRow];
+          for (let r = 1; r < elem.rowHtmls.length; r++) {
+            const candidateRows = [...chunk, elem.rowHtmls[r]];
+            const candidateHtml = `<table>${candidateRows.join('')}</table>`;
+            const candidateH = measureHtmlHeight(candidateHtml, elem.fontSize);
+            if (candidateH > maxContentHeight && chunk.length > 1) {
+              const chunkHtml = `<table>${chunk.join('')}</table>`;
+              prepared.push({
+                type: 'table',
+                html: chunkHtml,
+                fontSize: elem.fontSize,
+                measuredHeight: measureHtmlHeight(chunkHtml, elem.fontSize)
+              });
+              chunk = [headerRow, elem.rowHtmls[r]];
+            } else {
+              chunk.push(elem.rowHtmls[r]);
+            }
+          }
+          if (chunk.length > 0) {
+            const chunkHtml = `<table>${chunk.join('')}</table>`;
+            prepared.push({
+              type: 'table',
+              html: chunkHtml,
+              fontSize: elem.fontSize,
+              measuredHeight: measureHtmlHeight(chunkHtml, elem.fontSize)
+            });
+          }
+        }
+        continue;
+      }
+
+      if (elem.type === 'list' && Array.isArray(elem.itemHtmls) && elem.itemHtmls.length > 1) {
+        const fullH = measureHtmlHeight(elem.html, elem.fontSize);
+        if (fullH <= maxContentHeight) {
+          prepared.push({ ...elem, measuredHeight: fullH });
+        } else {
+          let chunk = [];
+          let chunkStart = elem.startNum || 1;
+          for (let j = 0; j < elem.itemHtmls.length; j++) {
+            const candidate = [...chunk, elem.itemHtmls[j]];
+            const startAttr = elem.listTag === 'ol' && chunkStart > 1 ? ` start="${chunkStart}"` : '';
+            const candidateHtml = `<${elem.listTag}${startAttr}>${candidate.join('')}</${elem.listTag}>`;
+            const candidateH = measureHtmlHeight(candidateHtml, elem.fontSize);
+            if (candidateH > maxContentHeight && chunk.length > 0) {
+              const finalStartAttr = elem.listTag === 'ol' && chunkStart > 1 ? ` start="${chunkStart}"` : '';
+              const chunkHtml = `<${elem.listTag}${finalStartAttr}>${chunk.join('')}</${elem.listTag}>`;
+              prepared.push({
+                type: 'list',
+                listTag: elem.listTag,
+                startNum: chunkStart,
+                itemHtmls: chunk,
+                html: chunkHtml,
+                fontSize: elem.fontSize,
+                measuredHeight: measureHtmlHeight(chunkHtml, elem.fontSize)
+              });
+              chunkStart = (elem.startNum || 1) + j;
+              chunk = [elem.itemHtmls[j]];
+            } else {
+              chunk.push(elem.itemHtmls[j]);
+            }
+          }
+          if (chunk.length > 0) {
+            const finalStartAttr = elem.listTag === 'ol' && chunkStart > 1 ? ` start="${chunkStart}"` : '';
+            const chunkHtml = `<${elem.listTag}${finalStartAttr}>${chunk.join('')}</${elem.listTag}>`;
+            prepared.push({
+              type: 'list',
+              listTag: elem.listTag,
+              startNum: chunkStart,
+              itemHtmls: chunk,
+              html: chunkHtml,
+              fontSize: elem.fontSize,
+              measuredHeight: measureHtmlHeight(chunkHtml, elem.fontSize)
+            });
+          }
+        }
+        continue;
+      }
+
+      const h = measureHtmlHeight(elem.html, elem.fontSize);
+      if (elem.type === 'paragraph' && h > maxContentHeight && elem.textContent) {
+        const sentences = elem.textContent.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) || [elem.textContent];
+        let curText = '';
+        for (const sent of sentences) {
+          const nextText = curText ? `${curText} ${sent.trim()}` : sent.trim();
+          const nextH = measureHtmlHeight(`<p>${nextText}</p>`, elem.fontSize);
+          if (nextH > maxContentHeight && curText) {
+            const pHtml = `<p>${curText}</p>`;
+            prepared.push({
+              type: 'paragraph',
+              html: pHtml,
+              fontSize: elem.fontSize,
+              measuredHeight: measureHtmlHeight(pHtml, elem.fontSize)
+            });
+            curText = sent.trim();
+          } else {
+            curText = nextText;
+          }
+        }
+        if (curText) {
+          const pHtml = `<p>${curText}</p>`;
+          prepared.push({
+            type: 'paragraph',
+            html: pHtml,
+            fontSize: elem.fontSize,
+            measuredHeight: measureHtmlHeight(pHtml, elem.fontSize)
+          });
+        }
+      } else {
+        prepared.push({ ...elem, measuredHeight: h });
+      }
+    }
+
+    // Place prepared blocks onto pages; split lists/tables across remaining page space when helpful
+    const pages = [[]];
+    let currentY = startY;
+
+    const startNewPage = () => {
+      pages.push([]);
+      currentY = startY;
+    };
+
+    for (let i = 0; i < prepared.length; i++) {
+      const elem = prepared[i];
+      const elemHeight = elem.measuredHeight;
+
+      // Orphan heading check: ensure heading stays with at least the start of the following element
+      let neededHeight = elemHeight;
+      if (elem.type === 'heading' && i + 1 < prepared.length) {
+        const nextElem = prepared[i + 1];
+        neededHeight = elemHeight + gapY + Math.min(80, nextElem.measuredHeight);
+      }
+
+      if (currentY > startY && currentY + neededHeight > maxPageY) {
+        // If a list doesn't fit completely in remaining space, split its items across the page break cleanly
+        if (elem.type === 'list' && Array.isArray(elem.itemHtmls) && elem.itemHtmls.length > 2) {
+          const remainingSpace = maxPageY - currentY;
+          let fitCount = 0;
+          for (let k = 1; k < elem.itemHtmls.length; k++) {
+            const startAttr = elem.listTag === 'ol' && (elem.startNum || 1) > 1 ? ` start="${elem.startNum}"` : '';
+            const subHtml = `<${elem.listTag}${startAttr}>${elem.itemHtmls.slice(0, k).join('')}</${elem.listTag}>`;
+            if (measureHtmlHeight(subHtml, elem.fontSize) <= remainingSpace) {
+              fitCount = k;
+            } else {
+              break;
+            }
+          }
+          if (fitCount >= 2 && fitCount < elem.itemHtmls.length) {
+            const startAttr1 = elem.listTag === 'ol' && (elem.startNum || 1) > 1 ? ` start="${elem.startNum}"` : '';
+            const html1 = `<${elem.listTag}${startAttr1}>${elem.itemHtmls.slice(0, fitCount).join('')}</${elem.listTag}>`;
+            const h1 = measureHtmlHeight(html1, elem.fontSize);
+            pages[pages.length - 1].push({
+              ...elem,
+              html: html1,
+              x: startX,
+              y: currentY,
+              width: contentWidth,
+              height: 'auto'
+            });
+
+            const nextStart = (elem.startNum || 1) + fitCount;
+            const startAttr2 = elem.listTag === 'ol' ? ` start="${nextStart}"` : '';
+            const restItems = elem.itemHtmls.slice(fitCount);
+            const html2 = `<${elem.listTag}${startAttr2}>${restItems.join('')}</${elem.listTag}>`;
+            const h2 = measureHtmlHeight(html2, elem.fontSize);
+            startNewPage();
+            pages[pages.length - 1].push({
+              ...elem,
+              html: html2,
+              x: startX,
+              y: currentY,
+              width: contentWidth,
+              height: 'auto'
+            });
+            currentY += h2 + gapY;
+            continue;
+          }
+        }
+
+        startNewPage();
+      }
+
+      pages[pages.length - 1].push({
+        ...elem,
+        x: elem.customX !== undefined ? elem.customX : startX,
+        y: currentY,
+        width: elem.customWidth !== undefined ? elem.customWidth : contentWidth,
+        height: elem.customHeight !== undefined ? elem.customHeight : 'auto'
+      });
+
+      currentY += elemHeight + gapY;
+    }
+
+    return pages;
+  } finally {
+    if (measureHost.parentNode) {
+      measureHost.parentNode.removeChild(measureHost);
+    }
+  }
 }
 
 const customStyle = `
@@ -265,11 +464,20 @@ const customStyle = `
     height: auto !important;
     overflow: visible !important;
     white-space: normal !important;
+    word-break: break-word !important;
+    overflow-wrap: break-word !important;
+    color: #0f172a !important;
   }
 
   .text-box-wrapper .ql-editor p {
     margin: 0 0 6px 0 !important;
     line-height: 1.5 !important;
+  }
+
+  .text-box-wrapper .ql-editor p:last-child,
+  .text-box-wrapper .ql-editor ul:last-child,
+  .text-box-wrapper .ql-editor ol:last-child {
+    margin-bottom: 0 !important;
   }
 
   .text-box-wrapper .ql-editor ul, 
@@ -299,7 +507,7 @@ const customStyle = `
   .text-box-wrapper .ql-editor h2,
   .text-box-wrapper .ql-editor h3,
   .text-box-wrapper .ql-editor h4 {
-    margin: 8px 0 4px 0 !important;
+    margin: 4px 0 4px 0 !important;
     font-weight: 700 !important;
     color: #0f172a !important;
     line-height: 1.3 !important;
@@ -311,9 +519,11 @@ const customStyle = `
   .text-box-wrapper .ql-editor table {
     width: 100% !important;
     border-collapse: collapse !important;
-    margin: 8px 0 !important;
+    margin: 4px 0 !important;
     font-size: 0.95em !important;
     display: table !important;
+    table-layout: auto !important;
+    word-break: break-word !important;
   }
   .text-box-wrapper .ql-editor table tr {
     display: table-row !important;
@@ -393,42 +603,56 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
   const [rotationTooltip, setRotationTooltip] = useState({ visible: false, angle: 0 });
   const [activeHandle, setActiveHandle] = useState(null); // 'rotate' | 'move' | null
 
-  const [history, setHistory] = useState([[]]);
+  const [history, setHistory] = useState([{ textBoxes: [], pageSequence: [] }]);
   const [historyIndex, setHistoryIndex] = useState(0);
   const isHistoryUpdate = useRef(false);
+
+  const [pageSequence, setPageSequence] = useState([]);
+  const [draggedPageIndex, setDraggedPageIndex] = useState(null);
+  const [dragOverIndex, setDragOverIndex] = useState(null);
 
   useEffect(() => {
     if (isHistoryUpdate.current) {
       isHistoryUpdate.current = false;
       return;
     }
+    if (isLoadingProposal || pageSequence.length === 0) return;
     const timer = setTimeout(() => {
       if (isDragging) return;
+      const snapshot = { textBoxes, pageSequence };
       setHistory(prev => {
+        // Seed initial state cleanly when first loaded
+        if (prev.length === 1 && prev[0].pageSequence.length === 0) {
+          setHistoryIndex(0);
+          return [snapshot];
+        }
         const currentHistory = prev.slice(0, historyIndex + 1);
-        if (currentHistory.length > 0 && JSON.stringify(currentHistory[currentHistory.length - 1]) === JSON.stringify(textBoxes)) {
+        const lastSnap = currentHistory[currentHistory.length - 1];
+        if (lastSnap && JSON.stringify(lastSnap) === JSON.stringify(snapshot)) {
           return prev;
         }
-        const newHistory = [...currentHistory, textBoxes];
+        const newHistory = [...currentHistory, snapshot];
         if (newHistory.length > 50) newHistory.shift();
         setHistoryIndex(newHistory.length - 1);
         return newHistory;
       });
     }, 500);
     return () => clearTimeout(timer);
-  }, [textBoxes, isDragging, historyIndex]);
-
-  const [pageSequence, setPageSequence] = useState([]);
-  const [draggedPageIndex, setDraggedPageIndex] = useState(null);
-  const [dragOverIndex, setDragOverIndex] = useState(null);
+  }, [textBoxes, pageSequence, isDragging, historyIndex, isLoadingProposal]);
 
   const handleUndo = () => {
     if (historyIndex > 0) {
       isHistoryUpdate.current = true;
       const newIndex = historyIndex - 1;
+      const snap = history[newIndex];
       setHistoryIndex(newIndex);
-      setTextBoxes(history[newIndex]);
+      setTextBoxes(snap.textBoxes || []);
+      if (snap.pageSequence && snap.pageSequence.length > 0) {
+        setPageSequence(snap.pageSequence);
+        setSelectedPageToAdd(prev => Math.min(prev, snap.pageSequence.length - 1));
+      }
       setActiveBoxId(null);
+      setEditingBoxId(null);
     }
   };
 
@@ -436,9 +660,15 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
     if (historyIndex < history.length - 1) {
       isHistoryUpdate.current = true;
       const newIndex = historyIndex + 1;
+      const snap = history[newIndex];
       setHistoryIndex(newIndex);
-      setTextBoxes(history[newIndex]);
+      setTextBoxes(snap.textBoxes || []);
+      if (snap.pageSequence && snap.pageSequence.length > 0) {
+        setPageSequence(snap.pageSequence);
+        setSelectedPageToAdd(prev => Math.min(prev, snap.pageSequence.length - 1));
+      }
       setActiveBoxId(null);
+      setEditingBoxId(null);
     }
   };
 
@@ -448,6 +678,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       // Clear defaults or previous session
       setTextBoxes([]);
       setPageSequence([]);
+      setHistory([{ textBoxes: [], pageSequence: [] }]);
+      setHistoryIndex(0);
       setSelectedPageToAdd(0);
       setActiveBoxId(null);
       setEditingBoxId(null);
@@ -490,12 +722,13 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
   const onDocumentLoadSuccess = ({ numPages }) => {
     setNumPages(numPages);
-    if (pageSequence.length === 0) {
-      setPageSequence(Array.from(new Array(numPages), (_, i) => ({
+    setPageSequence(prev => {
+      if (prev.length > 0) return prev;
+      return Array.from(new Array(numPages), (_, i) => ({
         id: `page-${i + 1}-${Date.now()}`,
         originalPageNumber: i + 1
-      })));
-    }
+      }));
+    });
   };
 
   const activeModules = React.useMemo(() => ({
@@ -618,7 +851,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       // Identify the blank content page in the template (Page 3 in BtplSoft_Proposal.pdf)
       const BLANK_PAGE_ORIGINAL_NUM = Math.min(3, numPages || 3);
 
-      let updatedSequence = [...pageSequence];
+      // Remove any extra blank pages created by a previous DOCX import so re-importing is clean
+      let updatedSequence = pageSequence.filter(p => !p.isDocxPage);
       if (updatedSequence.length === 0) {
         updatedSequence = Array.from(new Array(numPages || 3), (_, i) => ({
           id: `page-${i + 1}-${Date.now()}`,
@@ -640,7 +874,6 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       // Find the first blank template page (Page 3) in the sequence
       let blankPageIndex = updatedSequence.findIndex(p => p.originalPageNumber === BLANK_PAGE_ORIGINAL_NUM);
       if (blankPageIndex === -1) {
-        // If not found, insert page 3 right after cover/profile or at current selection
         const insertAt = Math.min(updatedSequence.length, Math.max(1, selectedPageToAdd + 1));
         const newBlankPage = {
           id: `page-${BLANK_PAGE_ORIGINAL_NUM}-${Date.now()}`,
@@ -650,79 +883,70 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
         blankPageIndex = insertAt;
       }
 
-      const START_X = 135;
-      const CONTENT_WIDTH = 560;
-      const START_Y = 45;
-      const MAX_PAGE_Y = 465; // Usable vertical height on the blank template page (clean bottom footer margin)
-      const GAP_Y = 12; // Gap between elements
+      // Template layout constants for 1050x591 slide (left sidebar occupies ~0..96px)
+      const START_X = 125;
+      const CONTENT_WIDTH = 870;
+      const START_Y = 44;
+      const MAX_PAGE_Y = 546;
+      const GAP_Y = 10;
+
+      const paginatedPages = await paginateDocxElements(elements, {
+        startX: START_X,
+        contentWidth: CONTENT_WIDTH,
+        startY: START_Y,
+        maxPageY: MAX_PAGE_Y,
+        gapY: GAP_Y
+      });
 
       const targetPages = [updatedSequence[blankPageIndex]];
-      let currentTargetPageIndex = 0;
-      let currentY = START_Y;
-
-      const newDocxBoxes = [];
-
-      for (let i = 0; i < elements.length; i++) {
-        const elem = elements[i];
-        const elemHeight = elem.estimatedHeight || 30;
-
-        // Prevent orphan headings: if this is a heading, ensure it fits together with its following content
-        let neededHeight = elemHeight;
-        if (elem.type === 'heading' && i + 1 < elements.length) {
-          const nextElem = elements[i + 1];
-          neededHeight = elemHeight + Math.min(120, nextElem.estimatedHeight || 60);
-        }
-
-        // If adding this element exceeds page height and we already placed elements on current page
-        if (currentY > START_Y && (currentY + neededHeight > MAX_PAGE_Y)) {
-          // Advance to next blank page
-          currentTargetPageIndex++;
-          const nextSeqIdx = blankPageIndex + currentTargetPageIndex;
-
-          if (nextSeqIdx < updatedSequence.length && updatedSequence[nextSeqIdx].originalPageNumber === BLANK_PAGE_ORIGINAL_NUM) {
-            targetPages.push(updatedSequence[nextSeqIdx]);
-          } else {
-            // Insert a new duplicate of the blank template page (Page 3)
-            const newBlankPage = {
-              id: `page-${BLANK_PAGE_ORIGINAL_NUM}-${Date.now()}-${currentTargetPageIndex}`,
-              originalPageNumber: BLANK_PAGE_ORIGINAL_NUM
-            };
-            updatedSequence.splice(nextSeqIdx, 0, newBlankPage);
-            targetPages.push(newBlankPage);
-          }
-
-          currentY = START_Y;
-        }
-
-        const currentPage = targetPages[currentTargetPageIndex];
-        const boxId = `docx-box-${Date.now()}-${i}`;
-
-        newDocxBoxes.push({
-          id: boxId,
-          type: 'text',
-          pageId: currentPage.id,
-          text: elem.html,
-          x: START_X,
-          y: currentY,
-          width: CONTENT_WIDTH,
-          height: 'auto',
-          fontSize: elem.fontSize || 14,
-          fontFamily: "'Inter', sans-serif"
-        });
-
-        currentY += elemHeight + GAP_Y;
+      for (let pIdx = 1; pIdx < paginatedPages.length; pIdx++) {
+        const insertAt = blankPageIndex + pIdx;
+        const newBlankPage = {
+          id: `page-${BLANK_PAGE_ORIGINAL_NUM}-${Date.now()}-${pIdx}`,
+          originalPageNumber: BLANK_PAGE_ORIGINAL_NUM,
+          isDocxPage: true
+        };
+        updatedSequence.splice(insertAt, 0, newBlankPage);
+        targetPages.push(newBlankPage);
       }
 
-      // Clean prior docx boxes from target pages
-      const targetPageIds = new Set(targetPages.map(p => p.id));
-      const filteredTextBoxes = textBoxes.filter(b => !targetPageIds.has(b.pageId) || !b.id.startsWith('docx-box-'));
+      const importTimestamp = Date.now();
+      const newDocxBoxes = [];
+      let boxCounter = 0;
+
+      paginatedPages.forEach((pageElements, pIdx) => {
+        const targetPage = targetPages[pIdx];
+        if (!targetPage) return;
+        pageElements.forEach((item) => {
+          newDocxBoxes.push({
+            id: `docx-box-${importTimestamp}-${boxCounter++}`,
+            type: 'text',
+            pageId: targetPage.id,
+            text: item.html,
+            x: item.x,
+            y: item.y,
+            width: item.width,
+            height: item.height,
+            fontSize: item.fontSize || 14,
+            fontFamily: "'Inter', sans-serif"
+          });
+        });
+      });
+
+      // Clean prior docx boxes from all pages and keep only boxes belonging to remaining pages
+      const validPageIds = new Set(updatedSequence.map(p => p.id));
+      const filteredTextBoxes = textBoxes.filter(
+        b => validPageIds.has(b.pageId) && !String(b.id).startsWith('docx-box-')
+      );
 
       setPageSequence(updatedSequence);
       setTextBoxes([...filteredTextBoxes, ...newDocxBoxes]);
       setSelectedPageToAdd(blankPageIndex);
+      setActiveBoxId(null);
+      setEditingBoxId(null);
 
       // Brief delay for smooth UI transition
-      await new Promise(r => setTimeout(r, 400));
+      await new Promise(r => setTimeout(r, 300));
     } catch (err) {
       console.error('Error importing DOCX:', err);
       alert('Unable to import this Word document. Please verify the file is a valid .docx and try again.');
@@ -783,14 +1007,15 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       type: 'table',
       pageId: pageSequence[selectedPageToAdd].id,
       data: Array.from({ length: 3 }, () => Array(3).fill('')),
-      x: 100, y: getSpawnY(), width: 500, height: 200, fontSize: 16
+      x: 125, y: getSpawnY(), width: 560, height: 200, fontSize: 16
     };
     setTextBoxes(prev => [...prev, newBox]);
     setActiveBoxId(newBox.id);
   };
 
-  const duplicatePage = () => {
-    const pageToDuplicate = pageSequence[selectedPageToAdd];
+  const duplicatePage = (targetIndex = selectedPageToAdd) => {
+    const idx = typeof targetIndex === 'number' ? targetIndex : selectedPageToAdd;
+    const pageToDuplicate = pageSequence[idx];
     if (!pageToDuplicate) return;
 
     const newPageId = `page-${pageToDuplicate.originalPageNumber}-${Date.now()}`;
@@ -801,38 +1026,96 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
     // Clone text boxes belonging to this page
     const boxesToClone = textBoxes.filter(b => b.pageId === pageToDuplicate.id);
-    const clonedBoxes = boxesToClone.map(b => ({
+    const clonedBoxes = boxesToClone.map((b, cIdx) => ({
       ...b,
-      id: Date.now().toString() + Math.random().toString(),
+      id: `${Date.now()}-${cIdx}-${Math.random().toString(36).slice(2, 7)}`,
       pageId: newPageId
     }));
 
     const newSequence = [...pageSequence];
-    newSequence.splice(selectedPageToAdd + 1, 0, newPage);
+    newSequence.splice(idx + 1, 0, newPage);
     setPageSequence(newSequence);
     setTextBoxes(prev => [...prev, ...clonedBoxes]);
-    setSelectedPageToAdd(selectedPageToAdd + 1);
+    setSelectedPageToAdd(idx + 1);
   };
 
-  const deletePage = () => {
+  const deletePage = (targetIndex = selectedPageToAdd) => {
     if (pageSequence.length <= 1) {
       alert("Cannot delete the last remaining page.");
       return;
     }
-    const pageToDelete = pageSequence[selectedPageToAdd];
+    const idx = typeof targetIndex === 'number' ? targetIndex : selectedPageToAdd;
+    const pageToDelete = pageSequence[idx];
     if (!pageToDelete) return;
 
-    // Remove text boxes belonging to this page
+    // Clear active/editing selection if it belonged to the deleted page
+    const deletedBoxIds = new Set(textBoxes.filter(b => b.pageId === pageToDelete.id).map(b => b.id));
+    if (activeBoxId && deletedBoxIds.has(activeBoxId)) setActiveBoxId(null);
+    if (editingBoxId && deletedBoxIds.has(editingBoxId)) setEditingBoxId(null);
+
+    // Remove only text boxes belonging to this specific page ID
     setTextBoxes(prev => prev.filter(b => b.pageId !== pageToDelete.id));
 
     const newSequence = [...pageSequence];
-    newSequence.splice(selectedPageToAdd, 1);
+    newSequence.splice(idx, 1);
     setPageSequence(newSequence);
-    setSelectedPageToAdd(Math.max(0, selectedPageToAdd - 1));
+    setSelectedPageToAdd(Math.max(0, Math.min(idx, newSequence.length - 1)));
   };
 
   const updateTextBox = (id, field, value) => {
     setTextBoxes(prev => prev.map(box => box.id === id ? { ...box, [field]: value } : box));
+  };
+
+  // Reassign a dragged box to whichever page it was dropped onto and update coordinates relative to that page
+  const reparentBoxToHoveredPage = (boxId) => {
+    const boxEl = document.querySelector(`[data-box-id="${boxId}"]`);
+    if (!boxEl || !pageSequence.length) return;
+
+    const boxRect = boxEl.getBoundingClientRect();
+    const boxCenterX = boxRect.left + boxRect.width / 2;
+    const boxCenterY = boxRect.top + boxRect.height / 2;
+
+    let targetIdx = -1;
+    let targetEl = null;
+    let targetRect = null;
+    let minGapDist = Infinity;
+
+    for (let i = 0; i < pageSequence.length; i++) {
+      const p = pageSequence[i];
+      const pEl = document.getElementById(`pdf-page-container-${p.id}`);
+      if (!pEl) continue;
+      const pRect = pEl.getBoundingClientRect();
+
+      if (boxCenterY >= pRect.top && boxCenterY <= pRect.bottom) {
+        targetIdx = i;
+        targetEl = pEl;
+        targetRect = pRect;
+        break;
+      }
+      const dist = boxCenterY < pRect.top ? (pRect.top - boxCenterY) : (boxCenterY - pRect.bottom);
+      if (dist < minGapDist) {
+        minGapDist = dist;
+        targetIdx = i;
+        targetEl = pEl;
+        targetRect = pRect;
+      }
+    }
+
+    if (targetIdx === -1 || !targetRect || !targetEl) return;
+    const targetPage = pageSequence[targetIdx];
+    const originLeft = targetRect.left + (targetEl.clientLeft || 0);
+    const originTop = targetRect.top + (targetEl.clientTop || 0);
+
+    setTextBoxes(prev => prev.map(b => {
+      if (b.id !== boxId) return b;
+      const rawX = b.rotation ? (boxCenterX - originLeft - (Number(b.width) || boxRect.width) / 2) : (boxRect.left - originLeft);
+      const rawY = b.rotation ? (boxCenterY - originTop - (boxEl.offsetHeight || boxRect.height) / 2) : (boxRect.top - originTop);
+      const clampedX = Math.round(Math.max(0, Math.min(rawX, Math.max(0, PAGE_WIDTH - 40))));
+      const clampedY = Math.round(Math.max(0, Math.min(rawY, Math.max(0, PAGE_HEIGHT - Math.min(boxEl.offsetHeight || 30, 60)))));
+      if (b.pageId === targetPage.id && b.x === clampedX && b.y === clampedY) return b;
+      return { ...b, pageId: targetPage.id, x: clampedX, y: clampedY };
+    }));
+    setSelectedPageToAdd(targetIdx);
   };
 
   const handlePointerMove = (e) => {
@@ -901,7 +1184,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           targetPage.style.color = '#0f172a';
 
           // 3. Remove editor handles / overlays
-          targetPage.querySelectorAll('[title="Drag to reorder page"], .editor-toolbar, .canva-control-bar').forEach(el => el.remove());
+          targetPage.querySelectorAll('[title="Drag to reorder page"], .page-side-controls, .editor-toolbar, .canva-control-bar').forEach(el => el.remove());
 
           // 4. Force all dynamic text boxes to be fully visible with dark legible typography
           targetPage.querySelectorAll('.text-box-wrapper').forEach(b => {
@@ -1020,19 +1303,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
         }
         await new Promise(r => setTimeout(r, 60));
 
-        // Measure true maximum bottom of all rendered boxes on this page to prevent any content clipping
-        const boxEls = pageElement.querySelectorAll('.text-box-wrapper');
-        let maxBoxBottom = 0;
-        boxEls.forEach(b => {
-          const topVal = parseFloat(b.style.top) || b.offsetTop || 0;
-          const heightVal = b.offsetHeight || b.scrollHeight || 60;
-          const bottom = topVal + heightVal;
-          if (bottom > maxBoxBottom) maxBoxBottom = bottom;
-        });
-
         const bgCanvas = pageElement.querySelector('canvas');
-        const defaultHeight = bgCanvas ? bgCanvas.offsetHeight : (pageElement.offsetHeight || 590);
-        const captureHeight = Math.max(defaultHeight, maxBoxBottom > 0 ? maxBoxBottom + 30 : defaultHeight);
+        const captureHeight = bgCanvas ? (bgCanvas.offsetHeight || PAGE_HEIGHT) : PAGE_HEIGHT;
 
         const canvas = await renderPageToCanvas(pageElement, pageObj, captureHeight);
 
@@ -1176,19 +1448,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           await new Promise(r => requestAnimationFrame(r));
         }
 
-        // Measure true maximum bottom of all rendered boxes on this page to prevent any content clipping
-        const boxEls = pageElement.querySelectorAll('.text-box-wrapper');
-        let maxBoxBottom = 0;
-        boxEls.forEach(b => {
-          const topVal = parseFloat(b.style.top) || b.offsetTop || 0;
-          const heightVal = b.offsetHeight || b.scrollHeight || 60;
-          const bottom = topVal + heightVal;
-          if (bottom > maxBoxBottom) maxBoxBottom = bottom;
-        });
-
         const bgCanvas = pageElement.querySelector('canvas');
-        const defaultHeight = bgCanvas ? bgCanvas.offsetHeight : (pageElement.offsetHeight || 590);
-        const captureHeight = Math.max(defaultHeight, maxBoxBottom > 0 ? maxBoxBottom + 30 : defaultHeight);
+        const captureHeight = bgCanvas ? (bgCanvas.offsetHeight || PAGE_HEIGHT) : PAGE_HEIGHT;
 
         const canvas = await renderPageToCanvas(pageElement, pageObj, captureHeight);
 
@@ -1248,6 +1509,12 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
   const handleScroll = (e) => {
     if (!pageSequence.length) return;
+    const container = e?.currentTarget || document.getElementById('pdf-scroll-container');
+    const containerRect = container ? container.getBoundingClientRect() : null;
+    const viewportCenterY = containerRect
+      ? containerRect.top + containerRect.height / 2
+      : window.innerHeight / 2;
+
     let closestPage = 0;
     let minDistance = Infinity;
 
@@ -1257,7 +1524,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       if (pageEl) {
         const rect = pageEl.getBoundingClientRect();
         const pageCenter = rect.top + rect.height / 2;
-        const distance = Math.abs(window.innerHeight / 2 - pageCenter);
+        const distance = Math.abs(viewportCenterY - pageCenter);
         if (distance < minDistance) {
           minDistance = distance;
           closestPage = i;
@@ -1358,12 +1625,20 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           {!readOnly && (
             <>
               <select
-                value={selectedPageToAdd}
-                onChange={(e) => setSelectedPageToAdd(Number(e.target.value))}
+                value={Math.min(selectedPageToAdd, Math.max(0, pageSequence.length - 1))}
+                onChange={(e) => {
+                  const idx = Number(e.target.value);
+                  setSelectedPageToAdd(idx);
+                  const pageObj = pageSequence[idx];
+                  const pageEl = pageObj ? document.getElementById(`pdf-page-container-${pageObj.id}`) : null;
+                  if (pageEl) {
+                    pageEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }
+                }}
                 style={{ padding: '6px 10px', borderRadius: '6px', border: 'none', background: 'white', color: 'black', fontSize: '13px', fontWeight: 600 }}
               >
-                {Array.from(new Array(numPages || 0), (_, i) => (
-                  <option key={i} value={i}>Page {i + 1}</option>
+                {pageSequence.map((p, i) => (
+                  <option key={p.id} value={i}>Page {i + 1} of {pageSequence.length}</option>
                 ))}
               </select>
 
@@ -1391,8 +1666,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                 <button onClick={addTextBox} style={{ padding: '6px 12px', background: '#10b981', color: 'white', border: textBoxes.find(b => b.id === activeBoxId)?.type === 'text' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b => b.id === activeBoxId)?.type === 'text' ? '0 0 8px rgba(16,185,129,0.8)' : 'none' }}>+ Text</button>
                 <button onClick={addImageBox} style={{ padding: '6px 12px', background: '#8b5cf6', color: 'white', border: textBoxes.find(b => b.id === activeBoxId)?.type === 'image' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b => b.id === activeBoxId)?.type === 'image' ? '0 0 8px rgba(139,92,246,0.8)' : 'none' }}>+ Image</button>
                 <button onClick={addTableBox} style={{ padding: '6px 12px', background: '#f59e0b', color: 'white', border: textBoxes.find(b => b.id === activeBoxId)?.type === 'table' ? '2px solid #ffffff' : '2px solid transparent', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600, boxShadow: textBoxes.find(b => b.id === activeBoxId)?.type === 'table' ? '0 0 8px rgba(245,158,11,0.8)' : 'none' }}>+ Table</button>
-                <button onClick={duplicatePage} style={{ padding: '6px 12px', background: '#14b8a6', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600 }} title="Duplicate Current Page">Copy Page</button>
-                <button onClick={deletePage} style={{ padding: '6px 12px', background: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600 }} title="Delete Current Page">Delete Page</button>
+                <button onClick={() => duplicatePage(selectedPageToAdd)} style={{ padding: '6px 12px', background: '#14b8a6', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600 }} title="Duplicate Current Page">Copy Page</button>
+                <button onClick={() => deletePage(selectedPageToAdd)} style={{ padding: '6px 12px', background: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 600 }} title="Delete Current Page">Delete Page</button>
               </div>
 
               <div style={{ display: 'flex', gap: '6px', background: '#374151', padding: '4px', borderRadius: '6px', marginLeft: '6px' }}>
@@ -1452,29 +1727,30 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
         >
           {pageSequence.map((pageObj, index) => {
             const pageBoxes = textBoxes.filter(b => b.pageId === pageObj.id);
-            const maxBoxBottom = pageBoxes.reduce((max, b) => {
-              const bY = Number(b.y) || 0;
-              const bH = typeof b.height === 'number' ? b.height : (b.type === 'image' ? 300 : 80);
-              return Math.max(max, bY + bH);
-            }, 590);
+            const hasActiveBoxOnPage = Boolean(activeBoxId && pageBoxes.some(b => b.id === activeBoxId));
+            const isSelectedPage = selectedPageToAdd === index && !readOnly;
 
             return (
               <div
                 key={pageObj.id}
                 id={`pdf-page-container-${pageObj.id}`}
                 data-pdf-page-id={pageObj.id}
-                draggable
+                onClick={() => { if (!readOnly) setSelectedPageToAdd(index); }}
+                draggable={!readOnly}
                 onDragStart={(e) => {
+                  if (readOnly) return;
                   setDraggedPageIndex(index);
                   e.dataTransfer.effectAllowed = "move";
                 }}
                 onDragOver={(e) => {
+                  if (readOnly) return;
                   e.preventDefault();
                   e.dataTransfer.dropEffect = "move";
                   setDragOverIndex(index);
                 }}
                 onDragLeave={() => setDragOverIndex(null)}
                 onDrop={(e) => {
+                  if (readOnly) return;
                   e.preventDefault();
                   setDragOverIndex(null);
                   if (draggedPageIndex === null) return;
@@ -1485,6 +1761,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                   const [draggedPage] = newSequence.splice(draggedPageIndex, 1);
                   newSequence.splice(dropIndex, 0, draggedPage);
                   setPageSequence(newSequence);
+                  setSelectedPageToAdd(dropIndex);
                   setDraggedPageIndex(null);
                 }}
                 onDragEnd={() => {
@@ -1493,15 +1770,16 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                 }}
                 style={{
                   position: 'relative',
-                  marginBottom: '30px',
-                  boxShadow: '0 10px 25px rgba(0,0,0,0.5)',
+                  marginBottom: '34px',
+                  boxShadow: isSelectedPage ? '0 0 0 2px #3b82f6, 0 12px 28px rgba(0,0,0,0.45)' : '0 10px 25px rgba(0,0,0,0.5)',
                   background: 'white',
                   width: PAGE_WIDTH,
                   maxWidth: '100%',
-                  minHeight: Math.max(590, maxBoxBottom + 30),
-                  height: 'max-content',
+                  height: PAGE_HEIGHT,
+                  minHeight: PAGE_HEIGHT,
                   border: draggedPageIndex === index ? '2px dashed #3b82f6' : '1px solid #d1d5db',
-                  opacity: draggedPageIndex === index ? 0.5 : 1
+                  opacity: draggedPageIndex === index ? 0.5 : 1,
+                  zIndex: hasActiveBoxOnPage ? 30 : 1
                 }}
               >
                 {/* Visual Drop Indicator */}
@@ -1519,10 +1797,30 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                   }} />
                 )}
 
-                {/* Drag Handle */}
-                <div style={{ position: 'absolute', top: 20, left: -40, width: 30, height: 30, background: '#4b5563', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '50%', cursor: 'grab', zIndex: 50, boxShadow: '0 2px 4px rgba(0,0,0,0.2)' }} title="Drag to reorder page">
-                  ☰
-                </div>
+                {/* Per-page Side Controls: Drag Handle, Copy & Delete */}
+                {!readOnly && (
+                  <div className="page-side-controls" style={{ position: 'absolute', top: 16, left: -42, display: 'flex', flexDirection: 'column', gap: '8px', zIndex: 50 }}>
+                    <div style={{ width: 30, height: 30, background: isSelectedPage ? '#2563eb' : '#4b5563', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '50%', cursor: 'grab', boxShadow: '0 2px 4px rgba(0,0,0,0.25)', fontSize: '13px', fontWeight: 700 }} title={`Page ${index + 1} — Drag to reorder`}>
+                      ☰
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); duplicatePage(index); }}
+                      style={{ width: 30, height: 30, background: '#0d9488', color: 'white', border: 'none', borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 4px rgba(0,0,0,0.25)', fontSize: '13px', fontWeight: 700 }}
+                      title={`Duplicate Page ${index + 1}`}
+                    >
+                      ⧉
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); deletePage(index); }}
+                      style={{ width: 30, height: 30, background: '#dc2626', color: 'white', border: 'none', borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 4px rgba(0,0,0,0.25)', fontSize: '13px', fontWeight: 700 }}
+                      title={`Delete Page ${index + 1}`}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
 
                 {/* PDF Page Background */}
                 <Page
@@ -1532,10 +1830,22 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                   width={PAGE_WIDTH}
                 />
 
+                {/* Isolated Box Layer: clips inactive pages strictly to slide bounds so content never bleeds across pages */}
+                <div
+                  className="page-boxes-clip"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    overflow: hasActiveBoxOnPage ? 'visible' : 'hidden',
+                    pointerEvents: 'none',
+                    zIndex: 10
+                  }}
+                >
                 {/* Render Draggable Text Boxes for this page */}
-                {textBoxes.filter(box => box.pageId === pageObj.id).map(box => (
+                {pageBoxes.map(box => (
                   <div
                     key={box.id}
+                    data-box-id={box.id}
                     className={`text-box-wrapper ${activeBoxId === box.id ? 'active' : 'inactive'}`}
                     style={{
                       position: 'absolute',
@@ -1553,6 +1863,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                       zIndex: activeBoxId === box.id ? 20 : 10,
                       cursor: (activeBoxId === box.id && !readOnly) ? 'move' : 'default',
                       touchAction: 'none',
+                      pointerEvents: 'auto',
                     }}
                     onClick={(e) => { if (!readOnly) { e.stopPropagation(); setActiveBoxId(box.id); } }}
                     onPointerDown={(e) => {
@@ -1580,6 +1891,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
                       let lastX = e.clientX;
                       let lastY = e.clientY;
+                      let hasMoved = false;
                       let autoScrollAnimationId = null;
 
                       // Auto-scroll function using requestAnimationFrame
@@ -1632,7 +1944,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
                         const dx = moveEvent.clientX - lastX;
                         const dy = moveEvent.clientY - lastY;
-                        console.log('Moving:', { dx, dy, newX: box.x + dx, newY: box.y + dy }); // DEBUG
+                        if (dx !== 0 || dy !== 0) hasMoved = true;
                         setTextBoxes(prev => prev.map(b => b.id === box.id ? { ...b, x: b.x + dx, y: b.y + dy } : b));
                         lastX = moveEvent.clientX;
                         lastY = moveEvent.clientY;
@@ -1673,6 +1985,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                         draggingRef.current = false;
                         document.removeEventListener('pointermove', onMove);
                         document.removeEventListener('pointerup', onUp);
+                        if (hasMoved) reparentBoxToHoveredPage(box.id);
                       };
 
                       document.addEventListener('pointermove', onMove, { passive: false });
@@ -1834,11 +2147,13 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
 
                               let lastX = e.clientX;
                               let lastY = e.clientY;
+                              let hasMoved = false;
 
                               const onMove = (moveEvent) => {
                                 moveEvent.preventDefault();
                                 const dx = moveEvent.clientX - lastX;
                                 const dy = moveEvent.clientY - lastY;
+                                if (dx !== 0 || dy !== 0) hasMoved = true;
                                 setTextBoxes(prev => prev.map(b => b.id === box.id ? { ...b, x: b.x + dx, y: b.y + dy } : b));
                                 lastX = moveEvent.clientX;
                                 lastY = moveEvent.clientY;
@@ -1853,6 +2168,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                                 setActiveHandle(null);
                                 document.removeEventListener('pointermove', onMove);
                                 document.removeEventListener('pointerup', onUp);
+                                if (hasMoved) reparentBoxToHoveredPage(box.id);
                               };
 
                               document.addEventListener('pointermove', onMove, { passive: false });
@@ -2154,6 +2470,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
                     </div>
                   </div>
                 ))}
+                </div>
               </div>
             );
           })}

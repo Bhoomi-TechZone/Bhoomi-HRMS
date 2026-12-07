@@ -153,9 +153,24 @@ router.put('/bulk', auth, canUpdateShifts, async (req, res) => {
         allowLunchAnytime,
         allowRefreshment1Anytime,
         allowRefreshment2Anytime,
+        lunchAnytimeMinutes,
+        refreshment1AnytimeMinutes,
+        refreshment2AnytimeMinutes,
+        disableLunch,
+        disableRefreshment1,
+        disableRefreshment2,
         isActive,
         weekoff
       } = config;
+
+      const isLunchDisabled = Boolean(disableLunch);
+      const isRef1Disabled = Boolean(disableRefreshment1);
+      const isRef2Disabled = Boolean(disableRefreshment2);
+
+      const parseAnytimeMinutes = (val, fallback) => {
+        const parsed = parseInt(val, 10);
+        return Number.isFinite(parsed) && parsed > 0 ? Math.min(240, parsed) : fallback;
+      };
 
       return await ShiftConfig.findOneAndUpdate(
         { type },
@@ -171,9 +186,15 @@ router.put('/bulk', auth, canUpdateShifts, async (req, res) => {
           refreshment1EndTime,
           refreshment2StartTime,
           refreshment2EndTime,
-          allowLunchAnytime: Boolean(allowLunchAnytime),
-          allowRefreshment1Anytime: Boolean(allowRefreshment1Anytime),
-          allowRefreshment2Anytime: Boolean(allowRefreshment2Anytime),
+          allowLunchAnytime: isLunchDisabled ? false : Boolean(allowLunchAnytime),
+          allowRefreshment1Anytime: isRef1Disabled ? false : Boolean(allowRefreshment1Anytime),
+          allowRefreshment2Anytime: isRef2Disabled ? false : Boolean(allowRefreshment2Anytime),
+          lunchAnytimeMinutes: parseAnytimeMinutes(lunchAnytimeMinutes, 30),
+          refreshment1AnytimeMinutes: parseAnytimeMinutes(refreshment1AnytimeMinutes, 15),
+          refreshment2AnytimeMinutes: parseAnytimeMinutes(refreshment2AnytimeMinutes, 15),
+          disableLunch: isLunchDisabled,
+          disableRefreshment1: isRef1Disabled,
+          disableRefreshment2: isRef2Disabled,
           isActive: isActive !== undefined ? Boolean(isActive) : true,
           weekoff: weekoff ? parseInt(weekoff, 10) : 1
         },

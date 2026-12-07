@@ -209,24 +209,34 @@ const getCurrentShiftInfo = (employee, now = new Date()) => {
  */
 const getBreakWindowDetails = (breakType, shiftConfig) => {
   if (!shiftConfig) return null;
-  let startStr = null, endStr = null, allowAnytime = false;
+  let startStr = null, endStr = null, allowAnytime = false, isDisabled = false, anytimeMinutes = 15;
   if (breakType === 'Lunch Break') {
     startStr = shiftConfig.lunchStartTime || shiftConfig.lunchTime;
     endStr = shiftConfig.lunchEndTime;
     allowAnytime = Boolean(shiftConfig.allowLunchAnytime);
+    isDisabled = Boolean(shiftConfig.disableLunch);
+    anytimeMinutes = Number(shiftConfig.lunchAnytimeMinutes) || 30;
   } else if (breakType === '1st Refreshment Break') {
     startStr = shiftConfig.refreshment1StartTime;
     endStr = shiftConfig.refreshment1EndTime;
     allowAnytime = Boolean(shiftConfig.allowRefreshment1Anytime);
+    isDisabled = Boolean(shiftConfig.disableRefreshment1);
+    anytimeMinutes = Number(shiftConfig.refreshment1AnytimeMinutes) || 15;
   } else if (breakType === '2nd Refreshment Break') {
     startStr = shiftConfig.refreshment2StartTime;
     endStr = shiftConfig.refreshment2EndTime;
     allowAnytime = Boolean(shiftConfig.allowRefreshment2Anytime);
+    isDisabled = Boolean(shiftConfig.disableRefreshment2);
+    anytimeMinutes = Number(shiftConfig.refreshment2AnytimeMinutes) || 15;
   } else if (breakType === 'Tea Break' || breakType === 'Refreshment Break') {
     startStr = shiftConfig.refreshment1StartTime;
     endStr = shiftConfig.refreshment1EndTime;
     allowAnytime = Boolean(shiftConfig.allowRefreshment1Anytime);
+    isDisabled = Boolean(shiftConfig.disableRefreshment1 && shiftConfig.disableRefreshment2);
+    anytimeMinutes = Number(shiftConfig.refreshment1AnytimeMinutes) || 15;
   }
+  if (isDisabled) return { startStr: null, endStr: null, allowAnytime: false, isDisabled: true, windowDuration: 0 };
+  if (allowAnytime) return { startStr: 'Anytime', endStr: 'Anytime', allowAnytime: true, windowDuration: anytimeMinutes };
   if (!startStr || !endStr) return null;
   const sP = parseTimeString(startStr);
   const eP = parseTimeString(endStr);
@@ -248,11 +258,11 @@ const calculateBreakExceededTime = (breakObj, shiftConfig, now = new Date()) => 
   let allowedDuration = breakObj.allowedDuration || 0;
   let exceededMinutes = 0;
   let exceededSeconds = 0;
-  let windowDuration = details ? details.windowDuration : (breakObj.breakType === 'Lunch Break' ? 30 : 15);
+  let windowDuration = details ? details.windowDuration : (breakObj.allowedDuration || (breakObj.breakType === 'Lunch Break' ? 30 : 15));
   let startStr = breakObj.scheduledStartTime || (details ? details.startStr : null);
   let endStr = breakObj.scheduledEndTime || (details ? details.endStr : null);
 
-  if (endStr && (!details || !details.allowAnytime)) {
+  if (endStr && endStr !== 'Anytime' && (!details || !details.allowAnytime)) {
     const eP = parseTimeString(endStr);
     const schedEnd = new Date(start);
     schedEnd.setHours(eP.hours, eP.minutes, 0, 0);
@@ -553,6 +563,20 @@ router.post('/break/start', auth, async (req, res) => {
     }
 
     if (shiftConfig) {
+      // Block breaks explicitly disabled in shift configuration
+      if (isLunchBreak && shiftConfig.disableLunch) {
+        return res.status(400).json({ message: 'Lunch Break is not allowed for your shift.' });
+      }
+      if (isFirstRefBreak && shiftConfig.disableRefreshment1) {
+        return res.status(400).json({ message: '1st Refreshment Break is not allowed for your shift.' });
+      }
+      if (isSecondRefBreak && shiftConfig.disableRefreshment2) {
+        return res.status(400).json({ message: '2nd Refreshment Break is not allowed for your shift.' });
+      }
+      if (isTeaBreak && shiftConfig.disableRefreshment1 && shiftConfig.disableRefreshment2) {
+        return res.status(400).json({ message: 'Refreshment Break is not allowed for your shift.' });
+      }
+
       const shiftStartP = parseTimeString(shiftConfig.startTime || '09:00 AM');
       const shiftEndP = parseTimeString(shiftConfig.endTime || '06:00 PM');
       const shiftStartMins = shiftStartP.hours * 60 + shiftStartP.minutes;
@@ -637,17 +661,17 @@ router.post('/break/start', auth, async (req, res) => {
             }
           }
         }
-      } else if (isTeaBreak && (!shiftConfig.allowRefreshment1Anytime || !shiftConfig.allowRefreshment2Anytime)) {
+      } else if (isTeaBreak && (!shiftConfig.allowRefreshment1Anytime || !shiftConfig.allowRefreshment2Anytime || shiftConfig.disableRefreshment1 || shiftConfig.disableRefreshment2)) {
         const ref1StartStr = shiftConfig.refreshment1StartTime;
         const ref1EndStr = shiftConfig.refreshment1EndTime;
         const ref2StartStr = shiftConfig.refreshment2StartTime;
         const ref2EndStr = shiftConfig.refreshment2EndTime;
 
-        const win1 = !shiftConfig.allowRefreshment1Anytime ? getWindowMins(ref1StartStr, ref1EndStr) : null;
-        const win2 = !shiftConfig.allowRefreshment2Anytime ? getWindowMins(ref2StartStr, ref2EndStr) : null;
+        const win1 = (!shiftConfig.disableRefreshment1 && !shiftConfig.allowRefreshment1Anytime) ? getWindowMins(ref1StartStr, ref1EndStr) : null;
+        const win2 = (!shiftConfig.disableRefreshment2 && !shiftConfig.allowRefreshment2Anytime) ? getWindowMins(ref2StartStr, ref2EndStr) : null;
 
-        const inRef1 = shiftConfig.allowRefreshment1Anytime || (win1 ? (normCurrent >= win1.startMins && normCurrent <= win1.endMins) : false);
-        const inRef2 = shiftConfig.allowRefreshment2Anytime || (win2 ? (normCurrent >= win2.startMins && normCurrent <= win2.endMins) : false);
+        const inRef1 = !shiftConfig.disableRefreshment1 && (shiftConfig.allowRefreshment1Anytime || (win1 ? (normCurrent >= win1.startMins && normCurrent <= win1.endMins) : false));
+        const inRef2 = !shiftConfig.disableRefreshment2 && (shiftConfig.allowRefreshment2Anytime || (win2 ? (normCurrent >= win2.startMins && normCurrent <= win2.endMins) : false));
 
         if (!inRef1 && !inRef2) {
           if (win1 && win2) {

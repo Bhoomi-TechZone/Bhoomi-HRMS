@@ -168,9 +168,10 @@ const JobsList = () => {
         setActiveTextEditor(null);
     };
 
+    const OFFICIAL_CAREERS_URL = 'https://bhoomitechzone.in/career';
+
     const getOfficialQrData = () => {
-        const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
-        const careersUrl = `${baseUrl}/careers?ref=qr&source=hiring_poster`;
+        const careersUrl = OFFICIAL_CAREERS_URL;
         const qrImg = `https://api.qrserver.com/v1/create-qr-code/?size=320x320&data=${encodeURIComponent(careersUrl)}&margin=12`;
         return {
             url: careersUrl,
@@ -184,7 +185,7 @@ const JobsList = () => {
             const saved = localStorage.getItem('recruitment_job_qr');
             if (saved) {
                 const parsed = JSON.parse(saved);
-                if (parsed?.url && !parsed.url.includes('/careers/apply')) {
+                if (parsed?.url === OFFICIAL_CAREERS_URL && parsed?.qrUrl) {
                     return parsed;
                 }
             }
@@ -202,14 +203,7 @@ const JobsList = () => {
     const [copiedQrLink, setCopiedQrLink] = useState(false);
 
     const generateQrData = () => {
-        const baseUrl = window.location.origin;
-        const careersUrl = `${baseUrl}/careers?ref=qr&source=hiring_poster`;
-        const qrImg = `https://api.qrserver.com/v1/create-qr-code/?size=320x320&data=${encodeURIComponent(careersUrl)}&margin=12`;
-        const newQr = {
-            url: careersUrl,
-            qrUrl: qrImg,
-            generatedAt: new Date().toISOString()
-        };
+        const newQr = getOfficialQrData();
         setQrData(newQr);
         try {
             localStorage.setItem('recruitment_job_qr', JSON.stringify(newQr));
@@ -220,7 +214,7 @@ const JobsList = () => {
     };
 
     const handleGenerateQr = () => {
-        if (!qrData || !qrData.url || qrData.url.includes('/careers/apply')) {
+        if (!qrData || qrData.url !== OFFICIAL_CAREERS_URL) {
             generateQrData();
         }
         setShowQrModal(true);
