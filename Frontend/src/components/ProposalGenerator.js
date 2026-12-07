@@ -1282,120 +1282,138 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
     });
   };
 
-  const generateFinalPDF = async () => {
-    if (!pageSequence.length) return;
-    setIsGenerating(true);
-    const scrollContainer = document.getElementById('pdf-scroll-container');
-    const originalScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+  const compileProposalPdfPages = async () => {
+    const oldActiveBoxId = activeBoxId;
+    const oldEditingBoxId = editingBoxId;
+    if (oldActiveBoxId !== null) setActiveBoxId(null);
+    if (oldEditingBoxId !== null) setEditingBoxId(null);
+
+    if (oldActiveBoxId !== null || oldEditingBoxId !== null) {
+      await new Promise(r => requestAnimationFrame(r));
+    }
 
     try {
-      const oldActiveBoxId = activeBoxId;
-      const oldEditingBoxId = editingBoxId;
-      setActiveBoxId(null);
-      setEditingBoxId(null);
+      const targetPages = pageSequence
+        .map(pageObj => ({
+          pageObj,
+          pageElement: document.getElementById(`pdf-page-container-${pageObj.id}`)
+        }))
+        .filter(item => Boolean(item.pageElement));
 
-      await new Promise(r => setTimeout(r, 60));
+      if (!targetPages.length) return null;
 
-      const safeTitle = (proposalTitle || 'Proposal')
-        .replace(/[/\\?%*:|"<>]/g, '_')
-        .replace(/\s+/g, ' ')
-        .trim();
+      // Render pages in parallel batches of 3 (each html2canvas clones into its own isolated document)
+      const BATCH_SIZE = 3;
+      const renderedPages = new Array(targetPages.length);
+      for (let start = 0; start < targetPages.length; start += BATCH_SIZE) {
+        const batch = targetPages.slice(start, start + BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map(async ({ pageObj, pageElement }) => {
+            const bgCanvas = pageElement.querySelector('canvas');
+            const captureHeight = bgCanvas ? (bgCanvas.offsetHeight || PAGE_HEIGHT) : PAGE_HEIGHT;
+            const canvas = await renderPageToCanvas(pageElement, pageObj, captureHeight);
+            return {
+              imgData: canvas.toDataURL('image/jpeg', 0.85),
+              isLandscape: canvas.width > canvas.height,
+              ptWidth: canvas.width / 1.5,
+              ptHeight: canvas.height / 1.5
+            };
+          })
+        );
+        results.forEach((res, offset) => {
+          renderedPages[start + offset] = res;
+        });
+      }
 
       let pdf = null;
-
-      for (let i = 0; i < pageSequence.length; i++) {
-        const pageObj = pageSequence[i];
-        const pageElement = document.getElementById(`pdf-page-container-${pageObj.id}`);
-        if (!pageElement) continue;
-
-        // Bring page into full view to guarantee accurate coordinates and paint
-        if (scrollContainer) {
-          scrollContainer.scrollTop = pageElement.offsetTop;
-        }
-        await new Promise(r => setTimeout(r, 60));
-
-        const bgCanvas = pageElement.querySelector('canvas');
-        const captureHeight = bgCanvas ? (bgCanvas.offsetHeight || PAGE_HEIGHT) : PAGE_HEIGHT;
-
-        const canvas = await renderPageToCanvas(pageElement, pageObj, captureHeight);
-
-        const imgData = canvas.toDataURL('image/jpeg', 0.85);
-        const isLandscape = canvas.width > canvas.height;
+      renderedPages.forEach(({ imgData, isLandscape, ptWidth, ptHeight }, idx) => {
         const orientation = isLandscape ? 'l' : 'p';
-
-        // Precise dimensions in points (pt)
-        const ptWidth = canvas.width / 1.5;
-        const ptHeight = canvas.height / 1.5;
-
-        if (i === 0) {
+        if (idx === 0) {
           pdf = new jsPDF({
-            orientation: orientation,
+            orientation,
             unit: 'pt',
             format: [ptWidth, ptHeight]
           });
         } else {
           pdf.addPage([ptWidth, ptHeight], orientation);
         }
-
         const actualPdfWidth = pdf.internal.pageSize.getWidth();
         const actualPdfHeight = pdf.internal.pageSize.getHeight();
-
         pdf.addImage(imgData, 'JPEG', 0, 0, actualPdfWidth, actualPdfHeight, undefined, 'FAST');
-      }
+      });
+
+      return pdf;
+    } finally {
+      setActiveBoxId(oldActiveBoxId);
+      setEditingBoxId(oldEditingBoxId);
+    }
+  };
+
+  const generateFinalPDF = async () => {
+    if (!pageSequence.length) return;
+    setIsGenerating(true);
+
+    try {
+      const safeTitle = (proposalTitle || 'Proposal')
+        .replace(/[/\\?%*:|"<>]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const lightweightEditorState = {
+        savedTextBoxes: textBoxes,
+        savedPageSequence: pageSequence
+      };
+
+      // Save lightweight editor state immediately (fast JSON) while building PDF in parallel
+      const saveMetadataPromise = proposalId
+        ? axios.put(`/proposals/${proposalId}`, {
+            title: proposalTitle || 'Custom Generated Proposal',
+            proposalType: 'international',
+            pdfEditorState: lightweightEditorState
+          })
+        : axios.post('/proposals', {
+            title: proposalTitle || 'Custom Generated Proposal',
+            proposalType: 'international',
+            clientName: 'TBD (Add Client Details)',
+            total: 0,
+            status: 'draft',
+            pdfEditorState: lightweightEditorState
+          });
+
+      const [pdf, saveRes] = await Promise.all([
+        compileProposalPdfPages(),
+        saveMetadataPromise.catch(err => ({ __saveError: err }))
+      ]);
 
       if (!pdf) throw new Error("Could not render proposal pages.");
-
-      const base64Pdf = pdf.output('datauristring');
-      setSavedBase64Pdf(base64Pdf);
 
       // Trigger direct PDF file download for user
       pdf.save(`${safeTitle}.pdf`);
 
-      const pdfEditorState = {
-        savedTextBoxes: textBoxes,
-        savedPageSequence: pageSequence,
-        base64Pdf: base64Pdf
-      };
-
-      if (proposalId) {
-        try {
-          const res = await axios.put(`/proposals/${proposalId}`, {
+      if (saveRes && saveRes.__saveError) {
+        console.error('Error saving state:', saveRes.__saveError);
+        alert(getProfessionalErrorMessage(saveRes.__saveError, 'Unable to save the proposal changes right now. Please try again.'));
+      } else if (saveRes?.data) {
+        const savedId = saveRes.data._id || proposalId;
+        // Cache base64Pdf in background so closing/returning is immediate
+        const base64Pdf = pdf.output('datauristring');
+        setSavedBase64Pdf(base64Pdf);
+        if (savedId) {
+          axios.put(`/proposals/${savedId}`, {
             title: proposalTitle || 'Custom Generated Proposal',
             proposalType: 'international',
-            pdfEditorState
-          });
-          if (onSuccess) onSuccess(res.data);
-        } catch (e) {
-          console.error('Error saving state:', e);
-          alert(getProfessionalErrorMessage(e, 'Unable to save the proposal changes right now. Please try again.'));
+            pdfEditorState: {
+              ...lightweightEditorState,
+              base64Pdf
+            }
+          }).catch(err => console.warn('Background PDF cache warning:', err));
         }
-      } else {
-        const proposalData = {
-          title: proposalTitle || 'Custom Generated Proposal',
-          proposalType: 'international',
-          clientName: 'TBD (Add Client Details)',
-          total: 0,
-          status: 'draft',
-          pdfEditorState
-        };
-
-        try {
-          const res = await axios.post('/proposals', proposalData);
-          if (onSuccess) onSuccess(res.data);
-        } catch (apiError) {
-          console.error('Error creating proposal record:', apiError);
-          alert(getProfessionalErrorMessage(apiError, 'Unable to save the proposal record right now. Please try again.'));
-        }
+        if (onSuccess) onSuccess(saveRes.data);
       }
-      setActiveBoxId(oldActiveBoxId);
-      setEditingBoxId(oldEditingBoxId);
     } catch (err) {
       console.error(err);
       alert('Unable to generate the proposal PDF right now. Please try again.');
     } finally {
-      if (scrollContainer) {
-        scrollContainer.scrollTop = originalScrollTop;
-      }
       setIsGenerating(false);
     }
   };
@@ -1432,60 +1450,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
       }
     }
 
-    // Render directly from the live DOM canvas so preview matches download 100%
-    const scrollContainer = document.getElementById('pdf-scroll-container');
-    const originalScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
-
     try {
-      const oldActiveBoxId = activeBoxId;
-      const oldEditingBoxId = editingBoxId;
-      if (oldActiveBoxId !== null) setActiveBoxId(null);
-      if (oldEditingBoxId !== null) setEditingBoxId(null);
-
-      if (oldActiveBoxId !== null || oldEditingBoxId !== null) {
-        await new Promise(r => requestAnimationFrame(r));
-      }
-
-      let pdf = null;
-
-      for (let i = 0; i < pageSequence.length; i++) {
-        const pageObj = pageSequence[i];
-        const pageElement = document.getElementById(`pdf-page-container-${pageObj.id}`);
-        if (!pageElement) continue;
-
-        // Bring page into full view to guarantee accurate coordinates and paint
-        if (scrollContainer) {
-          scrollContainer.scrollTop = pageElement.offsetTop;
-          await new Promise(r => requestAnimationFrame(r));
-        }
-
-        const bgCanvas = pageElement.querySelector('canvas');
-        const captureHeight = bgCanvas ? (bgCanvas.offsetHeight || PAGE_HEIGHT) : PAGE_HEIGHT;
-
-        const canvas = await renderPageToCanvas(pageElement, pageObj, captureHeight);
-
-        const imgData = canvas.toDataURL('image/jpeg', 0.85);
-        const isLandscape = canvas.width > canvas.height;
-        const orientation = isLandscape ? 'l' : 'p';
-
-        const ptWidth = canvas.width / 1.5;
-        const ptHeight = canvas.height / 1.5;
-
-        if (i === 0) {
-          pdf = new jsPDF({
-            orientation: orientation,
-            unit: 'pt',
-            format: [ptWidth, ptHeight]
-          });
-        } else {
-          pdf.addPage([ptWidth, ptHeight], orientation);
-        }
-
-        const actualPdfWidth = pdf.internal.pageSize.getWidth();
-        const actualPdfHeight = pdf.internal.pageSize.getHeight();
-
-        pdf.addImage(imgData, 'JPEG', 0, 0, actualPdfWidth, actualPdfHeight, undefined, 'FAST');
-      }
+      const pdf = await compileProposalPdfPages();
 
       if (pdf) {
         pdf.save(`${safeTitle}.pdf`);
@@ -1505,15 +1471,10 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           }).catch(err => console.warn('Background sync note:', err));
         }
       }
-      setActiveBoxId(oldActiveBoxId);
-      setEditingBoxId(oldEditingBoxId);
     } catch (err) {
       console.error(err);
       alert('Unable to download the proposal PDF right now. Please try again.');
     } finally {
-      if (scrollContainer) {
-        scrollContainer.scrollTop = originalScrollTop;
-      }
       setIsDownloading(false);
     }
   };

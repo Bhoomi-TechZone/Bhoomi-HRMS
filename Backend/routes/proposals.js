@@ -314,11 +314,12 @@ router.put('/:id', auth, checkPermission('proposals', 'update'), async (req, res
         delete updateData.createdBy; // Prevent transferring ownership
 
         const contentFields = [
-            'title', 'proposalNumber', 'date', 'validTill',
+            'title', 'proposalNumber', 'proposalType', 'date', 'validTill',
             'clientName', 'clientEmail', 'clientPhone', 'clientAddress', 'contactName',
             'projectSections', 'projectTimeline', 'items',
             'subtotal', 'taxPercentage', 'taxAmount', 'discount', 'total',
-            'paymentTerms', 'termsAndConditions', 'notes'
+            'paymentTerms', 'termsAndConditions', 'notes',
+            'authorizedSignature', 'clientSignature'
         ];
         const modifiesContent = contentFields.some(f => Object.prototype.hasOwnProperty.call(updateData, f));
         const updatePayload = (modifiesContent && updateData.pdfEditorState === undefined)
@@ -1157,7 +1158,11 @@ router.post('/:id/signatures', auth, checkPermission('proposals', 'update'), sig
             updateData.clientSignatureR2Key = r2Result.key;
         }
 
-        const updated = await Proposal.findByIdAndUpdate(req.params.id, updateData, { new: true });
+        const updated = await Proposal.findByIdAndUpdate(
+            req.params.id,
+            { $set: updateData, $unset: { 'pdfEditorState.base64Pdf': 1 } },
+            { new: true }
+        ).select('-pdfEditorState.base64Pdf');
         res.json(updated);
     } catch (error) {
         console.error('Error uploading signatures:', error);

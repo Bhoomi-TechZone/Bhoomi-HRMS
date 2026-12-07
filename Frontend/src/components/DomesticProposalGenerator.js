@@ -1423,13 +1423,23 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             const pdfW = 210;
             const pdfH = 297;
 
-            for (let i = 0; i < pages.length; i++) {
-                const page = pages[i];
-                const canvas = await renderSafePage(page, String(i));
-                const imgData = canvas.toDataURL('image/jpeg', 0.85);
+            // Render pages in parallel batches of 3 for faster PDF export without blocking the UI thread excessively
+            const BATCH_SIZE = 3;
+            const pageImages = new Array(pages.length);
+            for (let start = 0; start < pages.length; start += BATCH_SIZE) {
+                const batch = pages.slice(start, start + BATCH_SIZE);
+                const canvases = await Promise.all(
+                    batch.map((page, offset) => renderSafePage(page, String(start + offset)))
+                );
+                canvases.forEach((canvas, offset) => {
+                    pageImages[start + offset] = canvas.toDataURL('image/jpeg', 0.85);
+                });
+            }
+
+            pageImages.forEach((imgData, i) => {
                 if (i > 0) pdf.addPage();
                 pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH, undefined, 'FAST');
-            }
+            });
 
             return pdf;
         } finally {
@@ -1531,21 +1541,8 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         }
         if (!cleanForm.deal || cleanForm.deal === '') delete cleanForm.deal;
         if (!cleanForm.template || cleanForm.template === '') delete cleanForm.template;
-
-        // Auto-generate high-resolution preview PDF to save along with the proposal
-        try {
-            const pdf = await buildPdfInstance();
-            if (pdf) {
-                const base64Pdf = pdf.output('datauristring');
-                cleanForm.pdfEditorState = {
-                    ...(cleanForm.pdfEditorState || {}),
-                    base64Pdf: base64Pdf,
-                    savedAt: new Date().toISOString()
-                };
-            }
-        } catch (pdfErr) {
-            console.warn('Could not auto-generate base64 PDF on save:', pdfErr.message);
-        }
+        // Do not block save/update on html2canvas PDF rendering; backend invalidates any stale cached PDF automatically
+        delete cleanForm.pdfEditorState;
 
         let res;
         if (proposalId) {
@@ -1558,9 +1555,12 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             const fd = new FormData();
             if (authorizedSigFile) fd.append('authorizedSignature', authorizedSigFile);
             if (clientSigFile) fd.append('clientSignature', clientSigFile);
-            await api.post(`/proposals/${res.data._id}/signatures`, fd, {
+            const sigRes = await api.post(`/proposals/${res.data._id}/signatures`, fd, {
                 headers: { 'Content-Type': 'multipart/form-data' }
             });
+            if (sigRes?.data?._id) {
+                return sigRes.data;
+            }
         }
 
         return res.data;
@@ -2058,7 +2058,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                             fontFamily: "'Inter', sans-serif"
                         }}>
                             {saving
-                                ? (proposalId ? 'Updating & Generating Proposal...' : 'Generating & Saving Proposal...')
+                                ? (proposalId ? 'Updating Proposal...' : 'Creating Proposal...')
                                 : (readOnly ? 'Loading Proposal Preview...' : 'Loading Proposal Data...')}
                         </div>
                         <div style={{
@@ -2068,7 +2068,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                             fontFamily: "'Inter', sans-serif"
                         }}>
                             {saving
-                                ? 'Rendering preview, compiling high-resolution pages and saving...'
+                                ? 'Saving proposal details...'
                                 : (readOnly ? 'Preparing proposal document for preview...' : 'Loading proposal form and assets...')}
                         </div>
                     </div>
