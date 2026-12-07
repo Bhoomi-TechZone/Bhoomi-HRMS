@@ -501,6 +501,16 @@ const customStyle = `
     display: list-item !important;
     list-style: inherit !important;
     color: inherit !important;
+    padding-left: 0 !important;
+  }
+
+  /* Prevent quill.snow.css from drawing a second pseudo-element bullet/number on top of native list markers */
+  .text-box-wrapper .ql-editor li::before,
+  .text-box-wrapper .ql-editor li::after {
+    content: none !important;
+    display: none !important;
+    width: 0 !important;
+    margin: 0 !important;
   }
 
   .text-box-wrapper .ql-editor h1,
@@ -1264,7 +1274,8 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
           .text-box-wrapper th, .text-box-wrapper td { border: 1px solid #cbd5e1 !important; color: #0f172a !important; display: table-cell !important; }
           .text-box-wrapper ul { list-style-type: disc !important; padding-left: 24px !important; display: block !important; }
           .text-box-wrapper ol { list-style-type: decimal !important; padding-left: 24px !important; display: block !important; }
-          .text-box-wrapper li { display: list-item !important; margin-bottom: 3px !important; color: #0f172a !important; }
+          .text-box-wrapper li { display: list-item !important; margin-bottom: 3px !important; color: #0f172a !important; padding-left: 0 !important; }
+          .text-box-wrapper li::before, .text-box-wrapper li::after { content: none !important; display: none !important; width: 0 !important; margin: 0 !important; }
         `;
         clonedDoc.head.appendChild(styleTag);
       }

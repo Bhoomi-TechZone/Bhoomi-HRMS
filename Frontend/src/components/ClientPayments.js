@@ -530,6 +530,12 @@ function ClientPayments() {
         ? ci.projectName
         : (proj?.projectName || ci.itemDescription || '-');
 
+      const businessName = ci.businessName || ci.rawForm?.businessName || '';
+      const contactName = ci.contactName || ci.rawForm?.contactName || clientName;
+      const normalizedItems = Array.isArray(ci.items) && ci.items.length > 0
+        ? ci.items
+        : (Array.isArray(ci.rawForm?.items) && ci.rawForm.items.length > 0 ? ci.rawForm.items : null);
+
       result.push({
         ...ci,
         prefillProjectId: prefillId || '',
@@ -539,13 +545,14 @@ function ClientPayments() {
         invoiceType: isProf ? 'Proforma Invoice' : 'Tax Invoice',
         generatedOn: ci.generatedOn || ci.createdAt || ci.invoiceDate || new Date().toISOString(),
         generatedBy: ci.generatedBy || ci.rawForm?.generatedBy || (proj?.createdBy ? (typeof proj.createdBy === 'object' ? `${proj.createdBy.firstName || ''} ${proj.createdBy.lastName || ''}`.trim() : null) : null) || 'Admin',
+        businessName,
+        contactName,
         clientName,
         clientAddress: ci.clientAddress || ci.rawForm?.clientAddress || proj?.clientAddress || '',
         clientCity: ci.clientCity || ci.rawForm?.clientCity || proj?.clientCity || '',
         clientPostalCode: ci.clientPostalCode || ci.rawForm?.clientPostalCode || proj?.clientPostalCode || '',
         clientState: ci.clientState || ci.rawForm?.clientState || proj?.clientState || '',
         clientGstin: ci.clientGstin || ci.rawForm?.clientGstin || proj?.clientGstin || '',
-        clientPan: ci.clientPan || ci.rawForm?.clientPan || proj?.clientPan || '',
         projectName,
         itemDescription: ci.itemDescription || projectName,
         itemDetails: ci.itemDetails || ci.description || ci.rawForm?.itemDetails || ci.rawForm?.description || proj?.description || '',
@@ -560,6 +567,7 @@ function ClientPayments() {
           return r;
         })(),
         discount: ci.discount || ci.rawForm?.discount || '0',
+        items: normalizedItems,
         gstType: ci.gstType || ci.rawForm?.gstType || proj?.gstType || 'cgst_sgst',
         gstRate: ci.gstRate || ci.rawForm?.gstRate || proj?.gstRate || '18',
         advanceAmount: ci.advanceAmount !== undefined ? ci.advanceAmount : (ci.rawForm?.advanceAmount !== undefined ? ci.rawForm.advanceAmount : (ci.paidAmount !== undefined ? ci.paidAmount : (proj?.paidAmount || 0))),
@@ -761,16 +769,26 @@ function ClientPayments() {
     // Pre-fill from project
     prefillProjectId: '',
     // Client / Bill To
+    businessName: '',
     clientName: '',
     clientEmail: '',
     clientPhone: '',
     clientGstin: '',
-    clientPan: '',
     clientAddress: '',
     clientCity: '',
     clientPostalCode: '',
     clientState: '',
-    // Service line item
+    // Service line items
+    items: [
+      {
+        itemDescription: '',
+        itemDetails: '',
+        hsnSac: '9975',
+        qty: '1',
+        rate: '',
+        discount: ''
+      }
+    ],
     itemDescription: '',
     itemDetails: '',
     hsnSac: '9975',
@@ -829,15 +847,25 @@ function ClientPayments() {
       invoiceDate: new Date().toISOString().split('T')[0],
       dueDate: new Date().toISOString().split('T')[0],
       prefillProjectId: '',
+      businessName: '',
       clientName: '',
       clientEmail: '',
       clientPhone: '',
       clientGstin: '',
-      clientPan: '',
       clientAddress: '',
       clientCity: '',
       clientPostalCode: '',
       clientState: '',
+      items: [
+        {
+          itemDescription: '',
+          itemDetails: '',
+          hsnSac: '9975',
+          qty: '1',
+          rate: '',
+          discount: ''
+        }
+      ],
       itemDescription: '',
       itemDetails: '',
       hsnSac: '9975',
@@ -873,45 +901,78 @@ function ClientPayments() {
     const merged = savedCustom ? { ...proj, ...savedCustom, rawForm: { ...(proj.rawForm || {}), ...(savedCustom.rawForm || {}) } } : proj;
     const creatorStr = getLoggedInUserDisplayName();
 
-    setGenInvoiceForm(f => ({
-      ...f,
-      prefillProjectId: projectId,
-      clientName: merged.clientName !== '-' ? merged.clientName : (merged.rawForm?.clientName || f.clientName),
-      clientEmail: merged.email !== '-' ? merged.email : (merged.clientEmail || merged.rawForm?.clientEmail || f.clientEmail),
-      clientPhone: merged.phone !== '-' ? merged.phone : (merged.clientPhone || merged.rawForm?.clientPhone || f.clientPhone),
-      clientGstin: merged.clientGstin || merged.rawForm?.clientGstin || f.clientGstin,
-      clientPan: merged.clientPan || merged.rawForm?.clientPan || f.clientPan,
-      clientAddress: merged.clientAddress || merged.rawForm?.clientAddress || f.clientAddress,
-      clientCity: merged.clientCity || merged.rawForm?.clientCity || f.clientCity,
-      clientPostalCode: merged.clientPostalCode || merged.rawForm?.clientPostalCode || f.clientPostalCode,
-      clientState: merged.clientState || merged.rawForm?.clientState || f.clientState,
-      itemDescription: merged.projectName || merged.itemDescription || f.itemDescription,
-      itemDetails: merged.itemDetails || merged.description || merged.rawForm?.itemDetails || merged.rawForm?.description || f.itemDetails || '',
-      hsnSac: merged.hsnSac || merged.rawForm?.hsnSac || f.hsnSac,
-      qty: merged.qty ? String(merged.qty) : (merged.rawForm?.qty ? String(merged.rawForm.qty) : f.qty),
-      rate: merged.rate !== undefined && merged.rate !== '' ? String(merged.rate) : (merged.baseAmount !== undefined ? String(merged.baseAmount) : (merged.totalAmount ? String(merged.totalAmount) : f.rate)),
-      discount: merged.discount ? String(merged.discount) : (merged.rawForm?.discount ? String(merged.rawForm.discount) : f.discount),
-      gstType: merged.gstType || merged.rawForm?.gstType || f.gstType,
-      gstRate: merged.gstRate ? String(merged.gstRate) : (merged.rawForm?.gstRate ? String(merged.rawForm.gstRate) : f.gstRate),
-      advanceAmount: merged.paidAmount !== undefined ? String(merged.paidAmount) : (merged.advanceAmount !== undefined ? String(merged.advanceAmount) : f.advanceAmount),
-      additionalTerms: merged.additionalTerms || merged.rawForm?.additionalTerms || f.additionalTerms || [],
-      generatedBy: merged.generatedBy || merged.rawForm?.generatedBy || creatorStr,
-      generatedOn: merged.generatedOn || merged.rawForm?.generatedOn || new Date().toISOString()
-    }));
+    setGenInvoiceForm(f => {
+      const resolvedItemDesc = merged.projectName || merged.itemDescription || f.itemDescription;
+      const resolvedItemDetails = merged.itemDetails || merged.description || merged.rawForm?.itemDetails || merged.rawForm?.description || f.itemDetails || '';
+      const resolvedHsn = merged.hsnSac || merged.rawForm?.hsnSac || f.hsnSac;
+      const resolvedQty = merged.qty ? String(merged.qty) : (merged.rawForm?.qty ? String(merged.rawForm.qty) : f.qty);
+      const resolvedRate = merged.rate !== undefined && merged.rate !== '' ? String(merged.rate) : (merged.baseAmount !== undefined ? String(merged.baseAmount) : (merged.totalAmount ? String(merged.totalAmount) : f.rate));
+      const resolvedDiscount = merged.discount ? String(merged.discount) : (merged.rawForm?.discount ? String(merged.rawForm.discount) : f.discount);
+      const savedItems = (Array.isArray(merged.items) && merged.items.length > 0)
+        ? merged.items
+        : (Array.isArray(merged.rawForm?.items) && merged.rawForm.items.length > 0 ? merged.rawForm.items : null);
+
+      return {
+        ...f,
+        prefillProjectId: projectId,
+        businessName: merged.businessName || merged.rawForm?.businessName || f.businessName,
+        clientName: merged.contactName || merged.rawForm?.contactName || (merged.clientName !== '-' ? merged.clientName : (merged.rawForm?.clientName || f.clientName)),
+        clientEmail: merged.email !== '-' ? merged.email : (merged.clientEmail || merged.rawForm?.clientEmail || f.clientEmail),
+        clientPhone: merged.phone !== '-' ? merged.phone : (merged.clientPhone || merged.rawForm?.clientPhone || f.clientPhone),
+        clientGstin: merged.clientGstin || merged.rawForm?.clientGstin || f.clientGstin,
+        clientAddress: merged.clientAddress || merged.rawForm?.clientAddress || f.clientAddress,
+        clientCity: merged.clientCity || merged.rawForm?.clientCity || f.clientCity,
+        clientPostalCode: merged.clientPostalCode || merged.rawForm?.clientPostalCode || f.clientPostalCode,
+        clientState: merged.clientState || merged.rawForm?.clientState || f.clientState,
+        items: savedItems || [{
+          itemDescription: resolvedItemDesc || '',
+          itemDetails: resolvedItemDetails || '',
+          hsnSac: resolvedHsn || '9975',
+          qty: resolvedQty || '1',
+          rate: resolvedRate || '',
+          discount: resolvedDiscount || ''
+        }],
+        itemDescription: resolvedItemDesc,
+        itemDetails: resolvedItemDetails,
+        hsnSac: resolvedHsn,
+        qty: resolvedQty,
+        rate: resolvedRate,
+        discount: resolvedDiscount,
+        gstType: merged.gstType || merged.rawForm?.gstType || f.gstType,
+        gstRate: merged.gstRate ? String(merged.gstRate) : (merged.rawForm?.gstRate ? String(merged.rawForm.gstRate) : f.gstRate),
+        advanceAmount: merged.paidAmount !== undefined ? String(merged.paidAmount) : (merged.advanceAmount !== undefined ? String(merged.advanceAmount) : f.advanceAmount),
+        additionalTerms: merged.additionalTerms || merged.rawForm?.additionalTerms || f.additionalTerms || [],
+        generatedBy: merged.generatedBy || merged.rawForm?.generatedBy || creatorStr,
+        generatedOn: merged.generatedOn || merged.rawForm?.generatedOn || new Date().toISOString()
+      };
+    });
   };
 
   const handlePrintGeneratedInvoice = (form, isDownload = false) => {
     const isProforma = form.invoiceCategory === 'proforma' || (form.invoiceNo && String(form.invoiceNo).startsWith('PI/'));
-    const rate = parseFloat(form.rate) || 0;
-    const qty = parseFloat(form.qty) || 1;
-    const discount = parseFloat(form.discount) || 0;
-    const lineTotal = rate * qty - discount;
+    const invoiceItems = (Array.isArray(form.items) && form.items.length > 0)
+      ? form.items
+      : [{
+          itemDescription: form.itemDescription || '—',
+          itemDetails: form.itemDetails || form.description || '',
+          hsnSac: form.hsnSac || '',
+          qty: form.qty || '1',
+          rate: form.rate || '0',
+          discount: form.discount || '0'
+        }];
+
+    const lineTotal = invoiceItems.reduce((sum, it) => {
+      const r = parseFloat(it.rate) || 0;
+      const q = parseFloat(it.qty) || 1;
+      const d = parseFloat(it.discount) || 0;
+      return sum + (r * q - d);
+    }, 0);
+    const showHsnCol = invoiceItems.some(it => String(it.hsnSac || '').trim() !== '');
     const gstRate = parseFloat(form.gstRate) || 0;
     const noGst = form.gstType === 'none' || gstRate === 0;
     const isIgst = form.gstType === 'igst';
     const isCgstSgst = form.gstType === 'cgst_sgst' || (!isIgst && form.gstType !== 'none');
     const gstAmount = noGst ? 0 : Math.round(lineTotal * gstRate / 100);
-    const halfGst = Math.round(gstAmount / 2);
     const subTotal = lineTotal + gstAmount;
     const advance = parseFloat(form.advanceAmount) || 0;
     const pending = Math.max(0, subTotal - advance);
@@ -940,22 +1001,37 @@ function ClientPayments() {
     const invoiceDate = new Date(form.invoiceDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' });
     const dueDate = new Date(form.dueDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' });
 
-    const itemDetailsRaw = (form.itemDetails || form.description || '').trim();
-    let itemContentHtml = `<div style="font-weight:700;color:#111;line-height:1.35;font-size:8.8pt;">${form.itemDescription || '—'}</div>`;
-    if (itemDetailsRaw) {
-      const bulletLines = itemDetailsRaw
-        .split('\n')
-        .map(l => l.trim())
-        .filter(Boolean);
-      
-      if (bulletLines.length > 0) {
-        const lis = bulletLines.map(line => {
-          const cleanLine = line.replace(/^[•\-\*\u2022]\s*/, '').replace(/^\d+[\.\)]\s*/, '');
-          return `<li style="margin-top:3px;margin-bottom:2px;color:#333;font-size:8pt;line-height:1.35;">${cleanLine}</li>`;
-        }).join('');
-        itemContentHtml += `<ul style="margin:4px 0 0 0;padding-left:15px;list-style-type:disc;text-align:left;">${lis}</ul>`;
+    const renderItemCellHtml = (item) => {
+      const detailsRaw = (item.itemDetails || item.description || '').trim();
+      let cellHtml = `<div style="font-weight:700;color:#111;line-height:1.35;font-size:8.8pt;">${item.itemDescription || '—'}</div>`;
+      if (detailsRaw) {
+        const bulletLines = detailsRaw.split('\n').map(l => l.trim()).filter(Boolean);
+        if (bulletLines.length > 0) {
+          const lis = bulletLines.map(line => {
+            const cleanLine = line.replace(/^[•\-\*\u2022]\s*/, '').replace(/^\d+[\.\)]\s*/, '');
+            return `<li style="margin-top:3px;margin-bottom:2px;color:#333;font-size:8pt;line-height:1.35;">${cleanLine}</li>`;
+          }).join('');
+          cellHtml += `<ul style="margin:4px 0 0 0;padding-left:15px;list-style-type:disc;text-align:left;">${lis}</ul>`;
+        }
       }
-    }
+      return cellHtml;
+    };
+
+    const itemRowsHtml = invoiceItems.map((it) => {
+      const r = parseFloat(it.rate) || 0;
+      const q = parseFloat(it.qty) || 1;
+      const d = parseFloat(it.discount) || 0;
+      const rowTot = r * q - d;
+      return `
+      <tr>
+        <td style="padding:6px 8px;">${renderItemCellHtml(it)}</td>
+        ${showHsnCol ? `<td>${it.hsnSac || '—'}</td>` : ''}
+        <td class="r">${fmtAmt(r)}</td>
+        <td class="c">${q}</td>
+        <td class="r">${d > 0 ? fmtAmt(d) : '—'}</td>
+        <td class="r" style="font-weight:700">${fmtAmt(rowTot)}</td>
+      </tr>`;
+    }).join('');
 
     const html = `<!DOCTYPE html>
 <html>
@@ -1045,7 +1121,7 @@ function ClientPayments() {
       <img class="hdr-logo" src="/inv_logo.png" alt="Bhoomi Techzone"/>
       <div>
         <div class="hdr-brand">BHOOMI TECHZONE<br>PRIVATE LIMITED</div>
-        <div class="hdr-gstin">GSTIN: 09AAMCB0572D1ZS &nbsp;|&nbsp; PAN: AAMCB0572D</div>
+        <div class="hdr-gstin">GSTIN: 09AAMCB0572D1ZS</div>
       </div>
     </div>
     <div class="hdr-right">
@@ -1080,15 +1156,15 @@ function ClientPayments() {
       </tr>
     </thead>
     <tbody>
-      <tr class="fld-row"><td><span class="lbl">Business Name:</span><span class="val">Bhoomi Techzone Private Limited</span></td><td><span class="lbl">Business Name:</span><span class="val">${form.clientName || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">Email:</span><span class="val">info@bhoomitechzone.in</span></td><td><span class="lbl">Email:</span><span class="val">${form.clientEmail || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">Phone:</span><span class="val">8130787194</span></td><td><span class="lbl">Phone:</span><span class="val">${form.clientPhone || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">GSTIN:</span><span class="val">09AAMCB0572D1ZS</span></td><td><span class="lbl">GSTIN:</span><span class="val">${form.clientGstin || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">PAN:</span><span class="val">AAMCB0572D</span></td><td><span class="lbl">PAN:</span><span class="val">${form.clientPan || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">Address:</span><span class="val">3rd Floor, Office No 308, A-43, Sector 63, Noida – 201301</span></td><td><span class="lbl">Address:</span><span class="val">${form.clientAddress || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">City:</span><span class="val">NOIDA</span></td><td><span class="lbl">District:</span><span class="val">${form.clientCity || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">Postal Code:</span><span class="val">201301</span></td><td><span class="lbl">Postal Code:</span><span class="val">${form.clientPostalCode || '—'}</span></td></tr>
-      <tr class="fld-row"><td><span class="lbl">State:</span><span class="val">Uttar Pradesh</span></td><td><span class="lbl">State:</span><span class="val">${form.clientState || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">Business Name:</span><span class="val">Bhoomi Techzone Private Limited</span></td><td><span class="lbl">Business Name:</span><span class="val">${form.businessName || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">Email:</span><span class="val">info@bhoomitechzone.in</span></td><td><span class="lbl">Contact Name:</span><span class="val">${form.contactName || form.clientName || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">Phone:</span><span class="val">8130787194</span></td><td><span class="lbl">Email:</span><span class="val">${form.clientEmail || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">GSTIN:</span><span class="val">09AAMCB0572D1ZS</span></td><td><span class="lbl">Phone:</span><span class="val">${form.clientPhone || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">Address:</span><span class="val">3rd Floor, Office No 308, A-43, Sector 63, Noida – 201301</span></td><td><span class="lbl">GSTIN:</span><span class="val">${form.clientGstin || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">City:</span><span class="val">NOIDA</span></td><td><span class="lbl">Address:</span><span class="val">${form.clientAddress || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">Postal Code:</span><span class="val">201301</span></td><td><span class="lbl">District:</span><span class="val">${form.clientCity || '—'}</span></td></tr>
+      <tr class="fld-row"><td><span class="lbl">State:</span><span class="val">Uttar Pradesh</span></td><td><span class="lbl">Postal Code:</span><span class="val">${form.clientPostalCode || '—'}</span></td></tr>
+      <tr class="fld-row"><td>&nbsp;</td><td><span class="lbl">State:</span><span class="val">${form.clientState || '—'}</span></td></tr>
     </tbody>
   </table>
 
@@ -1096,8 +1172,8 @@ function ClientPayments() {
   <table class="tbl-items">
     <thead>
       <tr>
-        <th style="width:${form.hsnSac ? '34%' : '44%'}">${isProforma ? 'ITEM / SERVICE DESCRIPTION' : 'ITEM'}</th>
-        ${form.hsnSac ? `<th style="width:10%">HSN/SAC</th>` : ''}
+        <th style="width:${showHsnCol ? '34%' : '44%'}">${isProforma ? 'ITEM / SERVICE DESCRIPTION' : 'ITEM'}</th>
+        ${showHsnCol ? `<th style="width:10%">HSN/SAC</th>` : ''}
         <th style="width:16%" class="r">${isProforma ? 'UNIT RATE (Rs.)' : 'RATE (Rs.)'}</th>
         <th style="width:8%" class="c">QTY</th>
         <th style="width:14%" class="r">DISCOUNT</th>
@@ -1105,14 +1181,7 @@ function ClientPayments() {
       </tr>
     </thead>
     <tbody>
-      <tr>
-        <td style="padding:6px 8px;">${itemContentHtml}</td>
-        ${form.hsnSac ? `<td>${form.hsnSac}</td>` : ''}
-        <td class="r">${fmtAmt(rate)}</td>
-        <td class="c">${qty}</td>
-        <td class="r">${discount > 0 ? fmtAmt(discount) : '—'}</td>
-        <td class="r" style="font-weight:700">${fmtAmt(lineTotal)}</td>
-      </tr>
+      ${itemRowsHtml}
     </tbody>
   </table>
 
@@ -1420,12 +1489,14 @@ ${isDownload ? '' : `
       ? raw.phone
       : (raw.clientPhone || (proj?.phone && proj.phone !== '-' && proj.phone !== 'Not provided' ? proj.phone : (savedCustom?.phone || savedCustom?.rawForm?.clientPhone || '')));
 
+    const businessName = raw.businessName || raw.rawForm?.businessName || savedCustom?.businessName || savedCustom?.rawForm?.businessName || '';
+    const contactName = raw.contactName || raw.rawForm?.contactName || savedCustom?.contactName || savedCustom?.rawForm?.contactName || clientName;
+
     const clientAddress = raw.clientAddress || raw.rawForm?.clientAddress || proj?.clientAddress || savedCustom?.clientAddress || savedCustom?.rawForm?.clientAddress || '';
     const clientCity = raw.clientCity || raw.rawForm?.clientCity || proj?.clientCity || savedCustom?.clientCity || savedCustom?.rawForm?.clientCity || '';
     const clientPostalCode = raw.clientPostalCode || raw.rawForm?.clientPostalCode || proj?.clientPostalCode || savedCustom?.clientPostalCode || savedCustom?.rawForm?.clientPostalCode || '';
     const clientState = raw.clientState || raw.rawForm?.clientState || proj?.clientState || savedCustom?.clientState || savedCustom?.rawForm?.clientState || '';
     const clientGstin = raw.clientGstin || raw.rawForm?.clientGstin || proj?.clientGstin || savedCustom?.clientGstin || savedCustom?.rawForm?.clientGstin || '';
-    const clientPan = raw.clientPan || raw.rawForm?.clientPan || proj?.clientPan || savedCustom?.clientPan || savedCustom?.rawForm?.clientPan || '';
 
     const projectName = (raw.projectName && raw.projectName !== '-' && raw.projectName !== 'Custom Invoice')
       ? raw.projectName
@@ -1463,28 +1534,50 @@ ${isDownload ? '' : `
     const generatedBy = raw.generatedBy || raw.rawForm?.generatedBy || savedCustom?.generatedBy || savedCustom?.rawForm?.generatedBy;
     const generatedOn = raw.generatedOn || raw.rawForm?.generatedOn || savedCustom?.generatedOn || savedCustom?.rawForm?.generatedOn;
 
+    const resolvedItemDetails = raw.itemDetails || raw.description || raw.rawForm?.itemDetails || raw.rawForm?.description || proj?.description || savedCustom?.itemDetails || savedCustom?.description || savedCustom?.rawForm?.itemDetails || savedCustom?.rawForm?.description || '';
+    const resolvedQty = raw.qty ? String(raw.qty) : (raw.rawForm?.qty ? String(raw.rawForm.qty) : (savedCustom?.qty ? String(savedCustom.qty) : '1'));
+    const resolvedDiscount = raw.discount ? String(raw.discount) : (raw.rawForm?.discount ? String(raw.rawForm.discount) : (savedCustom?.discount ? String(savedCustom.discount) : '0'));
+    const resolvedItems = (Array.isArray(raw.items) && raw.items.length > 0)
+      ? raw.items
+      : (Array.isArray(raw.rawForm?.items) && raw.rawForm.items.length > 0
+          ? raw.rawForm.items
+          : (Array.isArray(savedCustom?.items) && savedCustom.items.length > 0
+              ? savedCustom.items
+              : (Array.isArray(savedCustom?.rawForm?.items) && savedCustom.rawForm.items.length > 0
+                  ? savedCustom.rawForm.items
+                  : [{
+                      itemDescription: projectName,
+                      itemDetails: resolvedItemDetails,
+                      hsnSac,
+                      qty: resolvedQty,
+                      rate: resolvedRate,
+                      discount: resolvedDiscount
+                    }])));
+
     return {
       prefillProjectId: proj?._id || raw._id || raw.prefillProjectId || '',
       invoiceCategory: raw.invoiceCategory || savedCustom?.invoiceCategory || (String(invNo).startsWith('PI/') ? 'proforma' : 'tax'),
       invoiceNo: invNo,
       invoiceDate: raw.invoiceDate || raw.rawForm?.invoiceDate || savedCustom?.invoiceDate || new Date().toISOString().split('T')[0],
       dueDate: raw.dueDate || raw.rawForm?.dueDate || savedCustom?.dueDate || new Date().toISOString().split('T')[0],
+      businessName,
+      contactName,
       clientName,
       clientEmail,
       clientPhone,
       clientGstin,
-      clientPan,
       clientAddress,
       clientCity,
       clientPostalCode,
       clientState,
+      items: resolvedItems,
       itemDescription: projectName,
-      itemDetails: raw.itemDetails || raw.description || raw.rawForm?.itemDetails || raw.rawForm?.description || proj?.description || savedCustom?.itemDetails || savedCustom?.description || savedCustom?.rawForm?.itemDetails || savedCustom?.rawForm?.description || '',
-      description: raw.itemDetails || raw.description || raw.rawForm?.itemDetails || raw.rawForm?.description || proj?.description || savedCustom?.itemDetails || savedCustom?.description || savedCustom?.rawForm?.itemDetails || savedCustom?.rawForm?.description || '',
+      itemDetails: resolvedItemDetails,
+      description: resolvedItemDetails,
       hsnSac,
-      qty: raw.qty ? String(raw.qty) : (raw.rawForm?.qty ? String(raw.rawForm.qty) : (savedCustom?.qty ? String(savedCustom.qty) : '1')),
+      qty: resolvedQty,
       rate: resolvedRate,
-      discount: raw.discount ? String(raw.discount) : (raw.rawForm?.discount ? String(raw.rawForm.discount) : (savedCustom?.discount ? String(savedCustom.discount) : '0')),
+      discount: resolvedDiscount,
       gstType,
       gstRate,
       advanceAmount: resolvedAdvance,
@@ -4459,16 +4552,6 @@ ${isDownload ? '' : `
                         <div className="gi-detail-value">info@bhoomitechzone.in</div>
                       </div>
                     </div>
-                    <div className="gi-detail-item">
-                      <svg className="gi-detail-icon" viewBox="0 0 24 24" fill="none" stroke="#6366f1" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <rect x="2" y="7" width="20" height="14" rx="2" ry="2" />
-                        <path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16" />
-                      </svg>
-                      <div className="gi-detail-content">
-                        <div className="gi-detail-label">PAN</div>
-                        <div className="gi-detail-value">AAMCB0572D</div>
-                      </div>
-                    </div>
                   </div>
                 </div>
 
@@ -4476,10 +4559,16 @@ ${isDownload ? '' : `
                 <div className="gi-section-lbl">Bill To</div>
                 <div className="gi-grid gi-grid-2">
                   <div className="gi-field">
-                    <label className="gi-lbl">Client / Business Name <span className="gi-req">*</span></label>
+                    <label className="gi-lbl">Business Name</label>
+                    <input className="gi-input" value={genInvoiceForm.businessName || ''}
+                      onChange={e => setGenInvoiceForm(f => ({ ...f, businessName: e.target.value }))}
+                      placeholder="e.g. AstroTripathi Pvt. Ltd." />
+                  </div>
+                  <div className="gi-field">
+                    <label className="gi-lbl">Contact Name <span className="gi-req">*</span></label>
                     <input className="gi-input" value={genInvoiceForm.clientName}
                       onChange={e => setGenInvoiceForm(f => ({ ...f, clientName: e.target.value }))}
-                      placeholder="e.g. AstroTripathi" required />
+                      placeholder="e.g. Sanjeev Jain" required />
                   </div>
                   <div className="gi-field">
                     <label className="gi-lbl">Email</label>
@@ -4500,12 +4589,6 @@ ${isDownload ? '' : `
                     <input className="gi-input" value={genInvoiceForm.clientGstin}
                       onChange={e => setGenInvoiceForm(f => ({ ...f, clientGstin: e.target.value }))}
                       placeholder={genInvoiceForm.invoiceCategory === 'proforma' ? 'Optional' : 'e.g. 09XXXXXX'} />
-                  </div>
-                  <div className="gi-field">
-                    <label className="gi-lbl">PAN</label>
-                    <input className="gi-input" value={genInvoiceForm.clientPan}
-                      onChange={e => setGenInvoiceForm(f => ({ ...f, clientPan: e.target.value }))}
-                      placeholder="e.g. ABCDE1234F" />
                   </div>
                   <div className="gi-field">
                     <label className="gi-lbl">State</label>
@@ -4537,80 +4620,209 @@ ${isDownload ? '' : `
                   </div>
                 </div>
 
-                {/* Service / Item */}
-                <div className="gi-section-lbl">
-                  {genInvoiceForm.invoiceCategory === 'proforma' ? 'Service / Scope Details' : 'Service / Item Details'}
+                {/* Service / Items */}
+                <div className="gi-section-lbl" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>{genInvoiceForm.invoiceCategory === 'proforma' ? 'Service / Scope Details' : 'Service / Item Details'}</span>
+                  <span style={{ fontSize: '10px', fontWeight: 600, color: '#64748b', textTransform: 'none' }}>
+                    {(genInvoiceForm.items || []).length} item{(genInvoiceForm.items || []).length !== 1 ? 's' : ''}
+                  </span>
                 </div>
+
+                {(genInvoiceForm.items || []).map((item, itemIdx) => {
+                  const updateItem = (field, val) => {
+                    setGenInvoiceForm(f => {
+                      const nextItems = [...(f.items || [])];
+                      nextItems[itemIdx] = { ...nextItems[itemIdx], [field]: val };
+                      return {
+                        ...f,
+                        items: nextItems,
+                        ...(itemIdx === 0 ? { [field]: val } : {})
+                      };
+                    });
+                  };
+
+                  return (
+                    <div
+                      key={itemIdx}
+                      style={{
+                        background: '#f8fafc',
+                        border: '1.5px solid #e2e8f0',
+                        borderRadius: '10px',
+                        padding: '12px 14px',
+                        marginBottom: '12px'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                        <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#1e293b' }}>
+                          Item #{itemIdx + 1}
+                        </span>
+                        {(genInvoiceForm.items || []).length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setGenInvoiceForm(f => {
+                                const nextItems = (f.items || []).filter((_, i) => i !== itemIdx);
+                                const first = nextItems[0] || {};
+                                return {
+                                  ...f,
+                                  items: nextItems,
+                                  itemDescription: first.itemDescription || '',
+                                  itemDetails: first.itemDetails || '',
+                                  hsnSac: first.hsnSac || '9975',
+                                  rate: first.rate || '',
+                                  qty: first.qty || '1',
+                                  discount: first.discount || ''
+                                };
+                              });
+                            }}
+                            title="Remove item"
+                            style={{
+                              background: '#fee2e2',
+                              color: '#dc2626',
+                              border: '1px solid #fca5a5',
+                              borderRadius: '6px',
+                              padding: '3px 8px',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="gi-field" style={{ marginBottom: '10px' }}>
+                        <label className="gi-lbl">
+                          {genInvoiceForm.invoiceCategory === 'proforma' ? 'Service / Milestone Description' : 'Item Description'} <span className="gi-req">*</span>
+                        </label>
+                        <input
+                          className="gi-input"
+                          value={item.itemDescription || ''}
+                          onChange={e => updateItem('itemDescription', e.target.value)}
+                          placeholder="e.g. Dynamic Web Development"
+                          required
+                        />
+                      </div>
+
+                      <div className="gi-field" style={{ marginBottom: '10px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                          <label className="gi-lbl" style={{ margin: 0 }}>
+                            Item Scope / Description Points <span style={{ fontWeight: 'normal', color: '#6b7280', fontSize: '11px' }}>(Optional)</span>
+                          </label>
+                          <span style={{ fontSize: '11px', color: '#059669', fontWeight: 500 }}>
+                            💡 Add line-by-line points to display on invoice
+                          </span>
+                        </div>
+                        <textarea
+                          className="gi-input"
+                          rows={2}
+                          value={item.itemDetails || ''}
+                          onChange={e => updateItem('itemDetails', e.target.value)}
+                          placeholder={"• Scope / Feature point 1\n• Scope / Feature point 2"}
+                          style={{
+                            resize: 'vertical',
+                            minHeight: '60px',
+                            lineHeight: '1.5',
+                            padding: '8px 10px',
+                            fontSize: '12.5px'
+                          }}
+                        />
+                      </div>
+
+                      <div className="gi-grid gi-grid-2" style={{ gap: '10px' }}>
+                        <div className="gi-field">
+                          <label className="gi-lbl">HSN/SAC Code</label>
+                          <input
+                            className="gi-input"
+                            value={item.hsnSac || ''}
+                            onChange={e => updateItem('hsnSac', e.target.value)}
+                            placeholder="e.g. 9975"
+                          />
+                        </div>
+                        <div className="gi-field">
+                          <label className="gi-lbl">Rate (₹) <span className="gi-req">*</span></label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            className="gi-input"
+                            value={item.rate ?? ''}
+                            onChange={e => updateItem('rate', e.target.value)}
+                            placeholder="e.g. 50000"
+                            required
+                          />
+                        </div>
+                        <div className="gi-field">
+                          <label className="gi-lbl">Quantity</label>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            className="gi-input"
+                            value={item.qty ?? '1'}
+                            onChange={e => updateItem('qty', e.target.value)}
+                            placeholder="1"
+                          />
+                        </div>
+                        <div className="gi-field">
+                          <label className="gi-lbl">Discount (₹)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            className="gi-input"
+                            value={item.discount ?? ''}
+                            onChange={e => updateItem('discount', e.target.value)}
+                            placeholder="0"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                <div style={{ display: 'flex', justifyContent: 'flex-start', marginBottom: '14px' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGenInvoiceForm(f => ({
+                        ...f,
+                        items: [
+                          ...(f.items || []),
+                          { itemDescription: '', itemDetails: '', hsnSac: '9975', rate: '', qty: '1', discount: '' }
+                        ]
+                      }));
+                    }}
+                    style={{
+                      background: genInvoiceForm.invoiceCategory === 'proforma' ? '#eff6ff' : '#f0fdf4',
+                      color: genInvoiceForm.invoiceCategory === 'proforma' ? '#2563eb' : '#166534',
+                      border: `1.5px dashed ${genInvoiceForm.invoiceCategory === 'proforma' ? '#93c5fd' : '#86efac'}`,
+                      borderRadius: '8px',
+                      padding: '8px 14px',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px'
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                      <line x1="12" y1="5" x2="12" y2="19"></line>
+                      <line x1="5" y1="12" x2="19" y2="12"></line>
+                    </svg>
+                    <span>+ Add Another Item</span>
+                  </button>
+                </div>
+
                 <div className="gi-field" style={{ marginBottom: '12px' }}>
                   <label className="gi-lbl">
-                    {genInvoiceForm.invoiceCategory === 'proforma' ? 'Service / Milestone Description' : 'Item Description'} <span className="gi-req">*</span>
+                    {genInvoiceForm.invoiceCategory === 'proforma' ? 'Advance / Received Amount (₹)' : 'Advance Amount Paid (₹)'}
                   </label>
-                  <input className="gi-input" value={genInvoiceForm.itemDescription}
-                    onChange={e => setGenInvoiceForm(f => ({ ...f, itemDescription: e.target.value }))}
-                    placeholder="e.g. Dynamic Web Development" required />
-                </div>
-
-                <div className="gi-field" style={{ marginBottom: '12px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                    <label className="gi-lbl" style={{ margin: 0 }}>
-                      Item Scope / Description Points <span style={{ fontWeight: 'normal', color: '#6b7280', fontSize: '11px' }}>(Optional)</span>
-                    </label>
-                    <span style={{ fontSize: '11px', color: '#059669', fontWeight: 500 }}>
-                      💡 Add line-by-line points to display on invoice
-                    </span>
-                  </div>
-                  <textarea
-                    className="gi-input"
-                    rows={3}
-                    value={genInvoiceForm.itemDetails || ''}
-                    onChange={e => setGenInvoiceForm(f => ({ ...f, itemDetails: e.target.value }))}
-                    placeholder={"• Scope / Feature point 1\n• Scope / Feature point 2\n• Deliverable details"}
-                    style={{
-                      resize: 'vertical',
-                      minHeight: '72px',
-                      lineHeight: '1.5',
-                      padding: '8px 10px',
-                      fontSize: '12.5px'
-                    }}
-                  />
-                </div>
-                
-                <div className="gi-grid gi-grid-3">
-                  <div className="gi-field">
-                    <label className="gi-lbl">HSN/SAC Code</label>
-                    <input className="gi-input" value={genInvoiceForm.hsnSac}
-                      onChange={e => setGenInvoiceForm(f => ({ ...f, hsnSac: e.target.value }))}
-                      placeholder="e.g. 998314" />
-                  </div>
-                  <div className="gi-field">
-                    <label className="gi-lbl">Rate (₹) <span className="gi-req">*</span></label>
-                    <input type="number" min="0" step="0.01" className="gi-input" value={genInvoiceForm.rate}
-                      onChange={e => setGenInvoiceForm(f => ({ ...f, rate: e.target.value }))}
-                      placeholder="e.g. 50000" required />
-                  </div>
-                  <div className="gi-field">
-                    <label className="gi-lbl">Quantity</label>
-                    <input type="number" min="1" step="1" className="gi-input" value={genInvoiceForm.qty}
-                      onChange={e => setGenInvoiceForm(f => ({ ...f, qty: e.target.value }))}
-                      placeholder="1" />
-                  </div>
-                </div>
-
-                <div className="gi-grid gi-grid-2" style={{ marginTop: '12px' }}>
-                  <div className="gi-field">
-                    <label className="gi-lbl">Discount (₹)</label>
-                    <input type="number" min="0" step="0.01" className="gi-input" value={genInvoiceForm.discount}
-                      onChange={e => setGenInvoiceForm(f => ({ ...f, discount: e.target.value }))}
-                      placeholder="0" />
-                  </div>
-                  <div className="gi-field">
-                    <label className="gi-lbl">
-                      {genInvoiceForm.invoiceCategory === 'proforma' ? 'Advance / Received Amount (₹)' : 'Advance Amount Paid (₹)'}
-                    </label>
-                    <input type="number" min="0" step="0.01" className="gi-input" value={genInvoiceForm.advanceAmount}
-                      onChange={e => setGenInvoiceForm(f => ({ ...f, advanceAmount: e.target.value }))}
-                      placeholder="0" />
-                  </div>
+                  <input type="number" min="0" step="0.01" className="gi-input" value={genInvoiceForm.advanceAmount}
+                    onChange={e => setGenInvoiceForm(f => ({ ...f, advanceAmount: e.target.value }))}
+                    placeholder="0" />
                 </div>
 
                 {/* GST Details */}
@@ -4772,13 +4984,15 @@ ${isDownload ? '' : `
                 </div>
 
                 {/* Live preview of totals */}
-                {genInvoiceForm.rate && (
+                {(genInvoiceForm.items || []).some(it => it.rate !== '' && it.rate !== undefined) && (
                   (() => {
                     const isProf = genInvoiceForm.invoiceCategory === 'proforma';
-                    const rate = parseFloat(genInvoiceForm.rate) || 0;
-                    const qty = parseFloat(genInvoiceForm.qty) || 1;
-                    const disc = parseFloat(genInvoiceForm.discount) || 0;
-                    const lineTotal = rate * qty - disc;
+                    const lineTotal = (genInvoiceForm.items || []).reduce((sum, it) => {
+                      const r = parseFloat(it.rate) || 0;
+                      const q = parseFloat(it.qty) || 1;
+                      const d = parseFloat(it.discount) || 0;
+                      return sum + (r * q - d);
+                    }, 0);
                     const gstRate = parseFloat(genInvoiceForm.gstRate) || 0;
                     const gstAmt = genInvoiceForm.gstType === 'none' ? 0 : Math.round(lineTotal * gstRate / 100);
                     const subTotal = lineTotal + gstAmt;
@@ -4802,7 +5016,7 @@ ${isDownload ? '' : `
                         </div>
                         <div style={{ padding: '10px 14px', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px' }}>
                           {[
-                            { label: 'Line Total', value: `₹${Math.round(lineTotal).toLocaleString('en-IN')}`, color: '#0f172a' },
+                            { label: 'Items Subtotal', value: `₹${Math.round(lineTotal).toLocaleString('en-IN')}`, color: '#0f172a' },
                             { label: `GST (${genInvoiceForm.gstType === 'none' ? '0%' : `${genInvoiceForm.gstRate}%`})`, value: `₹${gstAmt.toLocaleString('en-IN')}`, color: isProf ? '#2563eb' : '#6366f1' },
                             { label: isProf ? 'Total Payable' : 'Sub Total', value: `₹${Math.round(subTotal).toLocaleString('en-IN')}`, color: '#16a34a' },
                             { label: isProf ? 'Balance Due' : 'Pending', value: `₹${Math.round(pending).toLocaleString('en-IN')}`, color: pending > 0 ? '#ea580c' : '#16a34a' },
@@ -4819,6 +5033,12 @@ ${isDownload ? '' : `
                 )}
               </div>
               {/* Footer */}
+              {(() => {
+                const formItems = Array.isArray(genInvoiceForm.items) ? genInvoiceForm.items : [];
+                const hasName = Boolean(genInvoiceForm.clientName?.trim() || genInvoiceForm.businessName?.trim());
+                const itemsValid = formItems.length > 0 && formItems.every(it => String(it.itemDescription || '').trim() && it.rate !== '' && it.rate !== undefined);
+                const canSubmit = hasName && Boolean(genInvoiceForm.invoiceNo?.trim()) && itemsValid;
+                return (
               <div className="gi-footer">
                 <button type="button" className="gi-btn-cancel" onClick={() => setShowGenInvoiceModal(false)}>
                   <span style={{ position: 'relative', zIndex: 1 }}>Cancel</span>
@@ -4826,23 +5046,21 @@ ${isDownload ? '' : `
                 <button
                   type="button"
                   className="gi-btn-generate"
-                  disabled={!genInvoiceForm.clientName || !genInvoiceForm.rate || !genInvoiceForm.itemDescription || !genInvoiceForm.invoiceNo}
+                  disabled={!canSubmit}
                   onClick={async () => {
-                    if (!genInvoiceForm.clientName || !genInvoiceForm.rate || !genInvoiceForm.itemDescription || !genInvoiceForm.invoiceNo) {
-                      alert('Please fill in Client Name, Item Description, and Rate.');
+                    if (!canSubmit) {
+                      alert('Please fill in Contact/Business Name and each item\'s Description and Rate.');
                       return;
                     }
                     if (genInvoiceForm.prefillProjectId) {
                       try {
-                        // Only sync client contact & tax identifiers (GSTIN, PAN, address) back to project if provided.
-                        // NEVER overwrite the project contract value (projectValue), project name, or project GST configuration with invoice line-item values!
+                        // Only sync client contact & tax identifiers (GSTIN, address) back to project if provided.
                         const clientSync = {};
                         if (genInvoiceForm.clientAddress) clientSync.clientAddress = genInvoiceForm.clientAddress;
                         if (genInvoiceForm.clientCity) clientSync.clientCity = genInvoiceForm.clientCity;
                         if (genInvoiceForm.clientPostalCode) clientSync.clientPostalCode = genInvoiceForm.clientPostalCode;
                         if (genInvoiceForm.clientState) clientSync.clientState = genInvoiceForm.clientState;
                         if (genInvoiceForm.clientGstin) clientSync.clientGstin = genInvoiceForm.clientGstin;
-                        if (genInvoiceForm.clientPan) clientSync.clientPan = genInvoiceForm.clientPan;
                         if (genInvoiceForm.clientEmail) clientSync.clientEmail = genInvoiceForm.clientEmail;
                         if (genInvoiceForm.clientPhone) clientSync.clientPhone = genInvoiceForm.clientPhone;
 
@@ -4856,11 +5074,21 @@ ${isDownload ? '' : `
                     }
 
                     // Save to custom generated invoices list
-                    const isProf = genInvoiceForm.invoiceCategory === 'proforma';
-                    const rateVal = parseFloat(genInvoiceForm.rate) || 0;
-                    const qtyVal = parseFloat(genInvoiceForm.qty) || 1;
-                    const discVal = parseFloat(genInvoiceForm.discount) || 0;
-                    const lineTot = rateVal * qtyVal - discVal;
+                    const normalizedItems = formItems.map(it => ({
+                      itemDescription: String(it.itemDescription || '').trim(),
+                      itemDetails: String(it.itemDetails || ''),
+                      hsnSac: String(it.hsnSac || '9975'),
+                      qty: String(parseFloat(it.qty) || 1),
+                      rate: String(parseFloat(it.rate) || 0),
+                      discount: String(parseFloat(it.discount) || 0)
+                    }));
+                    const firstItem = normalizedItems[0] || {};
+                    const rateVal = parseFloat(firstItem.rate) || 0;
+                    const qtyVal = parseFloat(firstItem.qty) || 1;
+                    const discVal = parseFloat(firstItem.discount) || 0;
+                    const lineTot = normalizedItems.reduce((sum, it) => {
+                      return sum + ((parseFloat(it.rate) || 0) * (parseFloat(it.qty) || 1) - (parseFloat(it.discount) || 0));
+                    }, 0);
                     const gstRateVal = parseFloat(genInvoiceForm.gstRate) || 0;
                     const noGstVal = genInvoiceForm.gstType === 'none' || gstRateVal === 0;
                     const isIgstVal = genInvoiceForm.gstType === 'igst';
@@ -4880,6 +5108,28 @@ ${isDownload ? '' : `
                       ? genInvoiceForm.additionalTerms.filter(t => t && String(t).trim())
                       : [];
 
+                    const contactNameVal = (genInvoiceForm.clientName || '').trim();
+                    const businessNameVal = (genInvoiceForm.businessName || '').trim();
+                    const displayClientName = contactNameVal || businessNameVal;
+
+                    const enrichedForm = {
+                      ...genInvoiceForm,
+                      businessName: businessNameVal,
+                      contactName: contactNameVal,
+                      clientName: displayClientName,
+                      items: normalizedItems,
+                      itemDescription: firstItem.itemDescription || '',
+                      itemDetails: firstItem.itemDetails || '',
+                      hsnSac: firstItem.hsnSac || '9975',
+                      qty: String(qtyVal),
+                      rate: String(rateVal),
+                      discount: String(discVal),
+                      invoiceNo: finalInvNo,
+                      generatedBy: genByStr,
+                      generatedOn: genOnStr,
+                      additionalTerms: cleanedTerms
+                    };
+
                     const newInvItem = {
                       id: finalInvNo,
                       invoiceNo: finalInvNo,
@@ -4889,7 +5139,9 @@ ${isDownload ? '' : `
                       generatedOn: genOnStr,
                       generatedBy: genByStr,
                       prefillProjectId: genInvoiceForm.prefillProjectId || '',
-                      clientName: genInvoiceForm.clientName,
+                      businessName: businessNameVal,
+                      contactName: contactNameVal,
+                      clientName: displayClientName,
                       email: genInvoiceForm.clientEmail,
                       phone: genInvoiceForm.clientPhone,
                       clientAddress: genInvoiceForm.clientAddress || '',
@@ -4897,15 +5149,15 @@ ${isDownload ? '' : `
                       clientPostalCode: genInvoiceForm.clientPostalCode || '',
                       clientState: genInvoiceForm.clientState || '',
                       clientGstin: genInvoiceForm.clientGstin || '',
-                      clientPan: genInvoiceForm.clientPan || '',
-                      projectName: genInvoiceForm.itemDescription,
-                      itemDescription: genInvoiceForm.itemDescription,
-                      itemDetails: genInvoiceForm.itemDetails || '',
-                      description: genInvoiceForm.itemDetails || '',
-                      hsnSac: genInvoiceForm.hsnSac || '9975',
+                      projectName: firstItem.itemDescription || '',
+                      itemDescription: firstItem.itemDescription || '',
+                      itemDetails: firstItem.itemDetails || '',
+                      description: firstItem.itemDetails || '',
+                      hsnSac: firstItem.hsnSac || '9975',
                       qty: String(qtyVal),
                       rate: String(rateVal),
                       discount: String(discVal),
+                      items: normalizedItems,
                       gstType: genInvoiceForm.gstType || 'cgst_sgst',
                       gstRate: String(gstRateVal),
                       advanceAmount: String(advVal),
@@ -4917,7 +5169,7 @@ ${isDownload ? '' : `
                       projectStatus: 'Active',
                       createdAt: genOnStr,
                       additionalTerms: cleanedTerms,
-                      rawForm: { ...genInvoiceForm, invoiceNo: finalInvNo, generatedBy: genByStr, generatedOn: genOnStr, additionalTerms: cleanedTerms }
+                      rawForm: enrichedForm
                     };
 
                     const targetNo = String(newInvItem.invoiceNo || '').trim().toLowerCase();
@@ -4956,30 +5208,30 @@ ${isDownload ? '' : `
                     setInvoiceStatusFilter('all');
                     fetchInvoicesPage(false);
 
-                    handlePrintGeneratedInvoice({ ...genInvoiceForm, invoiceNo: finalInvNo, generatedBy: genByStr, generatedOn: genOnStr, additionalTerms: cleanedTerms }, true);
+                    handlePrintGeneratedInvoice(enrichedForm, true);
                     setShowGenInvoiceModal(false);
                   }}
                   style={{
                     padding: '7px 18px', border: 'none', borderRadius: '7px',
-                    background: (!genInvoiceForm.clientName || !genInvoiceForm.rate || !genInvoiceForm.itemDescription || !genInvoiceForm.invoiceNo)
+                    background: !canSubmit
                       ? '#9ca3af' : (genInvoiceForm.invoiceCategory === 'proforma' ? '#2563eb' : '#3b775e'),
                     color: '#fff', fontSize: '12px', fontWeight: 600,
-                    cursor: (!genInvoiceForm.clientName || !genInvoiceForm.rate || !genInvoiceForm.itemDescription || !genInvoiceForm.invoiceNo) ? 'not-allowed' : 'pointer',
+                    cursor: !canSubmit ? 'not-allowed' : 'pointer',
                     display: 'flex', alignItems: 'center', gap: '6px',
                     fontFamily: 'Inter, sans-serif',
-                    boxShadow: (!genInvoiceForm.clientName || !genInvoiceForm.rate || !genInvoiceForm.itemDescription || !genInvoiceForm.invoiceNo)
+                    boxShadow: !canSubmit
                       ? 'none' : '0 2px 6px rgba(0, 0, 0, 0.15)',
                     transition: 'all 0.2s'
                   }}
                   onMouseEnter={e => {
-                    if (genInvoiceForm.clientName && genInvoiceForm.rate && genInvoiceForm.itemDescription && genInvoiceForm.invoiceNo) {
+                    if (canSubmit) {
                       e.currentTarget.style.background = genInvoiceForm.invoiceCategory === 'proforma' ? '#1d4ed8' : '#2f6350';
                       e.currentTarget.style.boxShadow = '0 4px 10px rgba(0, 0, 0, 0.25)';
                       e.currentTarget.style.transform = 'translateY(-1px)';
                     }
                   }}
                   onMouseLeave={e => {
-                    if (genInvoiceForm.clientName && genInvoiceForm.rate && genInvoiceForm.itemDescription && genInvoiceForm.invoiceNo) {
+                    if (canSubmit) {
                       e.currentTarget.style.background = genInvoiceForm.invoiceCategory === 'proforma' ? '#2563eb' : '#3b775e';
                       e.currentTarget.style.boxShadow = '0 2px 6px rgba(0, 0, 0, 0.15)';
                       e.currentTarget.style.transform = 'translateY(0)';
@@ -4996,6 +5248,8 @@ ${isDownload ? '' : `
                   <span>Generate {genInvoiceForm.invoiceCategory === 'proforma' ? 'Proforma' : 'Tax'} Invoice</span>
                 </button>
               </div>
+                );
+              })()}
             </div>
           </>
         </div>

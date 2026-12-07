@@ -30,6 +30,16 @@ const invoiceSchema = new mongoose.Schema({
     ref: 'Project',
     default: null
   },
+  businessName: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  contactName: {
+    type: String,
+    default: '',
+    trim: true
+  },
   clientName: {
     type: String,
     required: true,
@@ -100,6 +110,19 @@ const invoiceSchema = new mongoose.Schema({
   discount: {
     type: String,
     default: '0'
+  },
+  items: {
+    type: [
+      {
+        itemDescription: { type: String, default: '' },
+        itemDetails: { type: String, default: '' },
+        hsnSac: { type: String, default: '9975' },
+        qty: { type: String, default: '1' },
+        rate: { type: String, default: '0' },
+        discount: { type: String, default: '0' }
+      }
+    ],
+    default: []
   },
   gstType: {
     type: String,

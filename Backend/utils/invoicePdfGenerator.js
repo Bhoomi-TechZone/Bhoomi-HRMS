@@ -85,8 +85,18 @@ async function generateInvoicePdf(invoice) {
                 .text('BILL TO:', 50, y);
             
             y += 20;
-            doc.fontSize(10).fillColor('#000').font('Helvetica-Bold')
-                .text(invoice.clientName || '—', 50, y);
+            const bName = invoice.businessName || '';
+            const cName = invoice.contactName || invoice.clientName || '—';
+            if (bName) {
+                doc.fontSize(10).fillColor('#000').font('Helvetica-Bold')
+                    .text(`Business Name: ${bName}`, 50, y);
+                y += 14;
+                doc.font('Helvetica').fontSize(9.5)
+                    .text(`Contact Name: ${cName}`, 50, y);
+            } else {
+                doc.fontSize(10).fillColor('#000').font('Helvetica-Bold')
+                    .text(`Contact Name: ${cName}`, 50, y);
+            }
             
             y += 15;
             doc.font('Helvetica').fontSize(9);
@@ -131,52 +141,70 @@ async function generateInvoicePdf(invoice) {
             // Table border
             doc.rect(50, tableTop, 495, 25).stroke();
 
-            // Item row
+            // Item rows (supports multiple items)
             y = tableTop + 25;
-            const qty = parseFloat(invoice.qty) || 1;
-            const rate = parseFloat(invoice.rate) || 0;
-            const discount = parseFloat(invoice.discount) || 0;
-            const lineTotal = (rate * qty) - discount;
+            const invoiceItems = Array.isArray(invoice.items) && invoice.items.length > 0
+                ? invoice.items
+                : [{
+                    itemDescription: invoice.itemDescription || '—',
+                    itemDetails: invoice.itemDetails || invoice.description || '',
+                    hsnSac: invoice.hsnSac || '9975',
+                    qty: invoice.qty || '1',
+                    rate: invoice.rate || '0',
+                    discount: invoice.discount || '0'
+                }];
 
+            let lineTotal = 0;
             doc.font('Helvetica').fontSize(9);
-            xPos = 50;
-            
-            // Description
-            doc.text(invoice.itemDescription || '—', xPos + 5, y + 5, { width: colWidths[0] - 10 });
-            xPos += colWidths[0];
-            
-            // HSN/SAC
-            doc.text(invoice.hsnSac || '9975', xPos + 5, y + 5, { width: colWidths[1] - 10, align: 'center' });
-            xPos += colWidths[1];
-            
-            // Qty
-            doc.text(String(qty), xPos + 5, y + 5, { width: colWidths[2] - 10, align: 'center' });
-            xPos += colWidths[2];
-            
-            // Rate
-            doc.text(`₹${rate.toFixed(2)}`, xPos + 5, y + 5, { width: colWidths[3] - 10, align: 'right' });
-            xPos += colWidths[3];
-            
-            // Discount
-            doc.text(`₹${discount.toFixed(2)}`, xPos + 5, y + 5, { width: colWidths[4] - 10, align: 'right' });
-            xPos += colWidths[4];
-            
-            // Amount
-            doc.text(`₹${lineTotal.toFixed(2)}`, xPos + 5, y + 5, { width: colWidths[5] - 10, align: 'right' });
 
-            const rowHeight = Math.max(30, doc.heightOfString(invoice.itemDescription || '—', { width: colWidths[0] - 10 }) + 10);
-            doc.rect(50, y, 495, rowHeight).stroke();
-            
-            // Draw column lines
+            invoiceItems.forEach((it) => {
+                const qty = parseFloat(it.qty) || 1;
+                const rate = parseFloat(it.rate) || 0;
+                const discount = parseFloat(it.discount) || 0;
+                const itemAmt = (rate * qty) - discount;
+                lineTotal += itemAmt;
+
+                const descLines = [it.itemDescription || '—'];
+                if (it.itemDetails && String(it.itemDetails).trim()) {
+                    String(it.itemDetails).split('\n').map(l => l.trim()).filter(Boolean).forEach(l => {
+                        descLines.push(`• ${l.replace(/^[•\-\*\u2022]\s*/, '')}`);
+                    });
+                }
+                const fullDesc = descLines.join('\n');
+                const rowHeight = Math.max(28, doc.heightOfString(fullDesc, { width: colWidths[0] - 10 }) + 10);
+
+                xPos = 50;
+                doc.text(fullDesc, xPos + 5, y + 5, { width: colWidths[0] - 10 });
+                xPos += colWidths[0];
+
+                doc.text(it.hsnSac || '9975', xPos + 5, y + 5, { width: colWidths[1] - 10, align: 'center' });
+                xPos += colWidths[1];
+
+                doc.text(String(qty), xPos + 5, y + 5, { width: colWidths[2] - 10, align: 'center' });
+                xPos += colWidths[2];
+
+                doc.text(`₹${rate.toFixed(2)}`, xPos + 5, y + 5, { width: colWidths[3] - 10, align: 'right' });
+                xPos += colWidths[3];
+
+                doc.text(`₹${discount.toFixed(2)}`, xPos + 5, y + 5, { width: colWidths[4] - 10, align: 'right' });
+                xPos += colWidths[4];
+
+                doc.text(`₹${itemAmt.toFixed(2)}`, xPos + 5, y + 5, { width: colWidths[5] - 10, align: 'right' });
+
+                doc.rect(50, y, 495, rowHeight).stroke();
+                y += rowHeight;
+            });
+
+            // Draw column lines across header and all item rows
             xPos = 50;
             tableHeaders.forEach((_, i) => {
                 if (i > 0) {
-                    doc.moveTo(xPos, tableTop).lineTo(xPos, y + rowHeight).stroke();
+                    doc.moveTo(xPos, tableTop).lineTo(xPos, y).stroke();
                 }
                 xPos += colWidths[i];
             });
 
-            y += rowHeight + 10;
+            y += 10;
 
             // Totals section
             const totalsX = 350;

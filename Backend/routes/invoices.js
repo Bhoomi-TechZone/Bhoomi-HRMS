@@ -187,17 +187,48 @@ router.get('/next-number', auth, async (req, res) => {
 router.post('/', auth, async (req, res) => {
   try {
     const data = req.body;
-    if (!data.invoiceNo || !data.clientName || !data.itemDescription) {
-      return res.status(400).json({ message: 'invoiceNo, clientName, and itemDescription are required' });
+    const resolvedContactName = (data.contactName || data.clientName || '').trim();
+    const resolvedBusinessName = (data.businessName || '').trim();
+    const resolvedClientName = resolvedContactName || resolvedBusinessName;
+
+    const rawItems = Array.isArray(data.items) && data.items.length > 0
+      ? data.items.filter(it => it && (String(it.itemDescription || '').trim() || String(it.rate || '').trim()))
+      : [];
+    const normalizedItems = rawItems.length > 0
+      ? rawItems.map(it => ({
+          itemDescription: String(it.itemDescription || '').trim(),
+          itemDetails: String(it.itemDetails || it.description || ''),
+          hsnSac: String(it.hsnSac || '9975'),
+          qty: String(parseFloat(it.qty) || 1),
+          rate: String(parseFloat(it.rate) || 0),
+          discount: String(parseFloat(it.discount) || 0)
+        }))
+      : [{
+          itemDescription: String(data.itemDescription || '').trim(),
+          itemDetails: String(data.itemDetails || data.description || ''),
+          hsnSac: String(data.hsnSac || '9975'),
+          qty: String(parseFloat(data.qty) || 1),
+          rate: String(parseFloat(data.rate) || 0),
+          discount: String(parseFloat(data.discount) || 0)
+        }];
+
+    const primaryItemDesc = normalizedItems[0]?.itemDescription || String(data.itemDescription || '').trim();
+    if (!data.invoiceNo || !resolvedClientName || !primaryItemDesc) {
+      return res.status(400).json({ message: 'invoiceNo, contact/business name, and at least one item description are required' });
     }
 
     const cleanInvoiceNo = String(data.invoiceNo).trim().replace(/^INV-PRJPRJ/i, 'INV-PRJ');
     const isProf = data.invoiceCategory === 'proforma' || cleanInvoiceNo.startsWith('PI/');
 
-    const rateVal = parseFloat(data.rate) || 0;
-    const qtyVal = parseFloat(data.qty) || 1;
-    const discVal = parseFloat(data.discount) || 0;
-    const lineTot = rateVal * qtyVal - discVal;
+    const lineTot = normalizedItems.reduce((sum, it) => {
+      const r = parseFloat(it.rate) || 0;
+      const q = parseFloat(it.qty) || 1;
+      const d = parseFloat(it.discount) || 0;
+      return sum + (r * q - d);
+    }, 0);
+    const rateVal = parseFloat(normalizedItems[0]?.rate) || 0;
+    const qtyVal = parseFloat(normalizedItems[0]?.qty) || 1;
+    const discVal = parseFloat(normalizedItems[0]?.discount) || 0;
     const gstRateVal = parseFloat(data.gstRate) || 0;
     const noGstVal = data.gstType === 'none' || gstRateVal === 0;
     const isIgstVal = data.gstType === 'igst';
@@ -215,7 +246,9 @@ router.post('/', auth, async (req, res) => {
       invoiceDate: data.invoiceDate || new Date().toISOString().split('T')[0],
       dueDate: data.dueDate || new Date().toISOString().split('T')[0],
       prefillProjectId: (data.prefillProjectId && mongoose.Types.ObjectId.isValid(data.prefillProjectId)) ? data.prefillProjectId : null,
-      clientName: data.clientName,
+      businessName: resolvedBusinessName,
+      contactName: resolvedContactName,
+      clientName: resolvedClientName,
       clientEmail: data.clientEmail || data.email || '',
       clientPhone: data.clientPhone || data.phone || '',
       clientAddress: data.clientAddress || '',
@@ -223,15 +256,16 @@ router.post('/', auth, async (req, res) => {
       clientPostalCode: data.clientPostalCode || '',
       clientState: data.clientState || '',
       clientGstin: data.clientGstin || '',
-      clientPan: data.clientPan || '',
-      projectName: data.projectName || data.itemDescription || '',
-      itemDescription: data.itemDescription,
-      itemDetails: data.itemDetails || data.description || '',
-      description: data.itemDetails || data.description || '',
-      hsnSac: data.hsnSac || '9975',
+      clientPan: '',
+      projectName: data.projectName || primaryItemDesc || '',
+      itemDescription: primaryItemDesc,
+      itemDetails: normalizedItems[0]?.itemDetails || data.itemDetails || data.description || '',
+      description: normalizedItems[0]?.itemDetails || data.itemDetails || data.description || '',
+      hsnSac: normalizedItems[0]?.hsnSac || data.hsnSac || '9975',
       qty: String(qtyVal),
       rate: String(rateVal),
       discount: String(discVal),
+      items: normalizedItems,
       gstType: data.gstType || 'cgst_sgst',
       gstRate: String(gstRateVal),
       advanceAmount: String(advVal),
@@ -307,10 +341,13 @@ router.post('/bulk-sync', auth, async (req, res) => {
       existingNos.add(invKey);
 
       const isProf = inv.invoiceCategory === 'proforma' || invNo.startsWith('PI/');
-      const rateVal = parseFloat(inv.rate) || 0;
-      const qtyVal = parseFloat(inv.qty) || 1;
-      const discVal = parseFloat(inv.discount) || 0;
-      const lineTot = rateVal * qtyVal - discVal;
+      const invItems = Array.isArray(inv.items) && inv.items.length > 0 ? inv.items : null;
+      const rateVal = parseFloat(invItems ? invItems[0].rate : inv.rate) || 0;
+      const qtyVal = parseFloat(invItems ? invItems[0].qty : inv.qty) || 1;
+      const discVal = parseFloat(invItems ? invItems[0].discount : inv.discount) || 0;
+      const lineTot = invItems
+        ? invItems.reduce((sum, it) => sum + ((parseFloat(it.rate) || 0) * (parseFloat(it.qty) || 1) - (parseFloat(it.discount) || 0)), 0)
+        : (rateVal * qtyVal - discVal);
       const gstRateVal = parseFloat(inv.gstRate) || 0;
       const grandTot = inv.totalAmount !== undefined ? inv.totalAmount : (gstRateVal > 0 ? Math.round(lineTot * (1 + gstRateVal / 100)) : lineTot);
       const advVal = parseFloat(inv.advanceAmount || inv.paidAmount) || 0;
@@ -322,6 +359,8 @@ router.post('/bulk-sync', auth, async (req, res) => {
         invoiceDate: inv.invoiceDate || inv.generatedOn || new Date().toISOString().split('T')[0],
         dueDate: inv.dueDate || new Date().toISOString().split('T')[0],
         prefillProjectId: inv.prefillProjectId && String(inv.prefillProjectId).length === 24 ? inv.prefillProjectId : null,
+        businessName: inv.businessName || '',
+        contactName: inv.contactName || inv.clientName || '',
         clientName: inv.clientName,
         clientEmail: inv.clientEmail || inv.email || '',
         clientPhone: inv.clientPhone || inv.phone || '',
@@ -330,7 +369,7 @@ router.post('/bulk-sync', auth, async (req, res) => {
         clientPostalCode: inv.clientPostalCode || '',
         clientState: inv.clientState || '',
         clientGstin: inv.clientGstin || '',
-        clientPan: inv.clientPan || '',
+        clientPan: '',
         projectName: inv.projectName || inv.itemDescription || '',
         itemDescription: inv.itemDescription || inv.projectName || 'Services',
         itemDetails: inv.itemDetails || inv.description || '',
@@ -339,6 +378,7 @@ router.post('/bulk-sync', auth, async (req, res) => {
         qty: String(qtyVal),
         rate: String(rateVal),
         discount: String(discVal),
+        items: invItems || [],
         gstType: inv.gstType || 'cgst_sgst',
         gstRate: String(gstRateVal),
         advanceAmount: String(advVal),
