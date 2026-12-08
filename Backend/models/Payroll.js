@@ -39,7 +39,13 @@ const payrollSchema = new mongoose.Schema({
   attendance: {
     lateCheckIns: { type: Number, default: 0 },
     present: { type: Number, default: 0 },
-    total: { type: Number, default: 0 }
+    total: { type: Number, default: 0 },
+    unpaidDates: [
+      {
+        date: { type: String },
+        unpaid: { type: Number, default: 0 }
+      }
+    ]
   },
   salaryDetails: {
     basicSalary: { type: Number, required: true },
@@ -79,6 +85,19 @@ const payrollSchema = new mongoose.Schema({
       remarks: { type: String, default: '' }
     }
   ],
+  observationPeriod: {
+    enabled: { type: Boolean, default: false },
+    startDate: { type: String, default: '' },
+    endDate: { type: String, default: '' },
+    perDayAmount: { type: Number, default: 0 },
+    days: { type: Number, default: 0 },
+    paidDays: { type: Number, default: 0 },
+    unpaidDays: { type: Number, default: 0 },
+    lopAmount: { type: Number, default: 0 },
+    restDays: { type: Number, default: 0 },
+    restAmount: { type: Number, default: 0 },
+    totalAmount: { type: Number, default: 0 }
+  },
   status: {
     type: String,
     enum: ['draft', 'approved', 'processed', 'paid'],
@@ -141,6 +160,10 @@ payrollSchema.pre('save', function (next) {
     .filter(c => (c.type || '').toLowerCase() === 'addition')
     .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
 
+  const observationTotal = (this.observationPeriod?.enabled && Number(this.observationPeriod?.totalAmount) > 0)
+    ? Number(this.observationPeriod.totalAmount)
+    : 0;
+
   const customDeductions = (this.customComponents || [])
     .filter(c => (c.type || '').toLowerCase() === 'deduction')
     .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
@@ -170,14 +193,82 @@ payrollSchema.pre('save', function (next) {
     (allowances.medical || 0) +
     (allowances.other || 0);
 
-  // Preserve grossSalary if set with additions, otherwise default to baseGross + customAdditions
-  if (this.salaryDetails.grossSalary === undefined || this.salaryDetails.grossSalary === baseGross) {
-    this.salaryDetails.grossSalary = Number((baseGross + customAdditions).toFixed(2));
-  }
+  const perDayBase = baseGross > 0 ? (baseGross / 30) : 0;
+  const obsEnabled = Boolean(this.observationPeriod?.enabled);
+  const obsDays = obsEnabled ? Math.max(0, Number(this.observationPeriod?.days) || 0) : 0;
+  const obsPerDay = obsEnabled ? Math.max(0, Number(this.observationPeriod?.perDayAmount) || 0) : 0;
 
-  // Net salary = baseGross + bonus + customAdditions - totalDeductions
-  const net = baseGross + (this.salaryDetails.bonus || 0) + customAdditions - totalDeductions;
-  this.salaryDetails.netSalary = Number(Math.max(0, net).toFixed(2));
+  // Non-LOP deductions (PF, ESI, Tax, Loan, Advance, Other, Late, Goal, Penalty, Custom Deductions)
+  const nonLopDeductions =
+    (deductions.pf || 0) +
+    (deductions.esi || 0) +
+    (deductions.tax || 0) +
+    (deductions.loan || 0) +
+    (deductions.advance || 0) +
+    (deductions.other || 0) +
+    (deductions.lateDeduction || 0) +
+    (deductions.goalDeduction || 0) +
+    (deductions.penalty || 0) +
+    customDeductions;
+
+  if (obsEnabled && obsDays > 0) {
+    const unpaidDaysTotal = (this.workingDays?.absent || 0) + ((this.workingDays?.halfDay || 0) * 0.5);
+    const totalEligibleDays = Math.min(30, this.workingDays?.total || 30);
+    const paidDaysTotal = Math.max(0, totalEligibleDays - unpaidDaysTotal);
+
+    const unpaidList = Array.isArray(this.attendance?.unpaidDates) ? this.attendance.unpaidDates : [];
+    const obsStart = String(this.observationPeriod?.startDate || '');
+    const obsEnd = String(this.observationPeriod?.endDate || '');
+
+    let obsUnpaidDays = 0;
+    if (obsStart && obsEnd && unpaidList.length > 0) {
+      const rawObsUnpaid = unpaidList
+        .filter(u => u && u.date && u.date >= obsStart && u.date <= obsEnd)
+        .reduce((sum, u) => sum + (Number(u.unpaid) || 0), 0);
+      obsUnpaidDays = Math.min(obsDays, Math.min(unpaidDaysTotal, Number(rawObsUnpaid.toFixed(2))));
+    } else if (Number(this.observationPeriod?.unpaidDays) > 0) {
+      obsUnpaidDays = Math.min(obsDays, Math.min(unpaidDaysTotal, Number(this.observationPeriod.unpaidDays)));
+    } else if (paidDaysTotal < obsDays) {
+      obsUnpaidDays = Number((obsDays - paidDaysTotal).toFixed(2));
+    }
+
+    const restUnpaidDays = Math.max(0, Number((unpaidDaysTotal - obsUnpaidDays).toFixed(2)));
+    const obsPaidDays = Math.max(0, Number((obsDays - obsUnpaidDays).toFixed(2)));
+    const restTotalDays = Math.max(0, Number((totalEligibleDays - obsDays).toFixed(2)));
+    const restPaidDays = Math.max(0, Number((restTotalDays - restUnpaidDays).toFixed(2)));
+
+    const obsSalary = Number((obsPaidDays * obsPerDay).toFixed(2));
+    const restSalary = Number((restPaidDays * perDayBase).toFixed(2));
+    const earnedWithObs = Number((obsSalary + restSalary).toFixed(2));
+
+    const obsLop = Number((obsUnpaidDays * obsPerDay).toFixed(2));
+    const restLop = Number((restUnpaidDays * perDayBase).toFixed(2));
+    const splitLopTotal = Number((obsLop + restLop).toFixed(2));
+
+    this.observationPeriod.paidDays = obsPaidDays;
+    this.observationPeriod.unpaidDays = obsUnpaidDays;
+    this.observationPeriod.lopAmount = obsLop;
+    this.observationPeriod.restDays = restPaidDays;
+    this.observationPeriod.restAmount = restSalary;
+    this.observationPeriod.totalAmount = obsSalary;
+    this.salaryDetails.deductions.lossOfPay = splitLopTotal;
+    this.salaryDetails.totalDeductions = Number((splitLopTotal + nonLopDeductions).toFixed(2));
+
+    const monthlyObsDaysCap = Math.min(30, obsDays);
+    const monthlyRestDays = Math.max(0, 30 - monthlyObsDaysCap);
+    this.salaryDetails.grossSalary = Number((monthlyObsDaysCap * obsPerDay + monthlyRestDays * perDayBase + customAdditions).toFixed(2));
+    const net = earnedWithObs + (this.salaryDetails.bonus || 0) + customAdditions - nonLopDeductions;
+    this.salaryDetails.netSalary = Number(Math.max(0, net).toFixed(2));
+  } else {
+    // Preserve grossSalary if set with additions, otherwise default to baseGross + customAdditions
+    if (this.salaryDetails.grossSalary === undefined || this.salaryDetails.grossSalary === baseGross) {
+      this.salaryDetails.grossSalary = Number((baseGross + customAdditions).toFixed(2));
+    }
+
+    // Net salary = baseGross + bonus + customAdditions - totalDeductions
+    const net = baseGross + (this.salaryDetails.bonus || 0) + customAdditions - totalDeductions;
+    this.salaryDetails.netSalary = Number(Math.max(0, net).toFixed(2));
+  }
 
   next();
 });

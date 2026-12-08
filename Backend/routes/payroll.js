@@ -43,6 +43,7 @@ function calculateMonthlyAttendanceMetrics({
   let unpaidLeaveDays = 0;
   let totalWorkingHours = 0;
   const dailyBreakdown = [];
+  const unpaidDates = [];
 
   // Parse employee joining date
   let joiningDateObj = null;
@@ -141,6 +142,9 @@ function calculateMonthlyAttendanceMetrics({
     let dayWorkingHours = 0;
     let dayIsLate = false;
 
+    const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    let dayUnpaid = 0;
+
     if (att) {
       const st = (att.status || '').toLowerCase().trim();
       dayLoginTime = att.loginTime || null;
@@ -171,16 +175,19 @@ function calculateMonthlyAttendanceMetrics({
         } else {
           // Half day worked, other half day is deducted via halfDayCount
           halfDayCount++;
+          dayUnpaid = 0.5;
         }
       } else if (st === 'absent') {
         absentCount++;
         dayStatus = 'Absent';
+        dayUnpaid = 1;
       } else if (st === 'week off' || st === 'week-off') {
         weekOffCount++;
         dayStatus = 'Week Off';
       } else if (st === 'not-checkout') {
         halfDayCount++;
         dayStatus = 'Half-day';
+        dayUnpaid = 0.5;
       } else if (st === 'checked-in') {
         if (isToday) {
           presentCount++;
@@ -188,12 +195,14 @@ function calculateMonthlyAttendanceMetrics({
         } else if (!isFutureDate) {
           halfDayCount++;
           dayStatus = 'Half-day';
+          dayUnpaid = 0.5;
         } else {
           dayStatus = '—';
         }
       } else {
         absentCount++;
         dayStatus = 'Absent';
+        dayUnpaid = 1;
       }
     } else {
       // No attendance record for this day
@@ -201,11 +210,19 @@ function calculateMonthlyAttendanceMetrics({
         if (isUnpaidLeave) {
           unpaidLeaveDays += isHalfDayLeave ? 0.5 : 1;
           dayStatus = 'Unpaid Leave';
-          if (isHalfDayLeave && !isFutureDate && !isToday) absentCount += 0.5;
+          if (isHalfDayLeave && !isFutureDate && !isToday) {
+            absentCount += 0.5;
+            dayUnpaid = 1;
+          } else {
+            dayUnpaid = isHalfDayLeave ? 0.5 : 1;
+          }
         } else {
           paidLeaveDays += isHalfDayLeave ? 0.5 : 1;
           dayStatus = 'Leave';
-          if (isHalfDayLeave && !isFutureDate && !isToday) absentCount += 0.5;
+          if (isHalfDayLeave && !isFutureDate && !isToday) {
+            absentCount += 0.5;
+            dayUnpaid = 0.5;
+          }
         }
       } else if (isWeekOff) {
         weekOffCount++;
@@ -216,15 +233,21 @@ function calculateMonthlyAttendanceMetrics({
       } else if (!isFutureDate && !isToday) {
         absentCount++;
         dayStatus = 'Absent';
+        dayUnpaid = 1;
       } else {
         dayStatus = '—';
       }
     }
 
+    if (dayUnpaid > 0) {
+      unpaidDates.push({ date: dateStr, unpaid: dayUnpaid });
+    }
+
     dailyBreakdown.push({
       day: day,
-      date: currentDate.toISOString().split('T')[0],
+      date: dateStr,
       status: dayStatus,
+      unpaidFraction: dayUnpaid,
       isWeekend: isWeekOff,
       isWeekOff: isWeekOff,
       isHoliday: isHoliday,
@@ -341,6 +364,7 @@ function calculateMonthlyAttendanceMetrics({
     unpaidLeaveDays,
     totalWorkingHours,
     dailyBreakdown,
+    unpaidDates,
     elapsedWeekOffCount,
     elapsedHolidayCount,
     elapsedPaidLeaveCount,
@@ -691,6 +715,7 @@ router.post('/calculate', auth, checkPermission('payroll', 'create'), async (req
       if (empId) {
         preservedDraftData.set(empId, {
           customComponents: p.customComponents || [],
+          observationPeriod: p.observationPeriod || { enabled: false },
           bonus: p.salaryDetails?.bonus || 0,
           penalty: p.salaryDetails?.deductions?.penalty || 0,
           editHistory: p.editHistory || []
@@ -800,6 +825,7 @@ router.post('/calculate', auth, checkPermission('payroll', 'create'), async (req
 
       const preserved = preservedDraftData.get(employee._id.toString());
       const customComponentsToApply = preserved?.customComponents || [];
+      const observationPeriodToApply = preserved?.observationPeriod || { enabled: false, startDate: '', endDate: '', perDayAmount: 0, days: 0, totalAmount: 0 };
       const bonusToApply = preserved?.bonus || 0;
       const penaltyToApply = preserved?.penalty || 0;
       const editHistoryToApply = preserved?.editHistory || [];
@@ -811,11 +837,28 @@ router.post('/calculate', auth, checkPermission('payroll', 'create'), async (req
         .filter(c => (c.type || '').toLowerCase() === 'deduction')
         .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
 
+      const obsSplitCalc = calculateObservationAdjustedPay({
+        fullMonthlyGross: grossSalaryAmt,
+        paidDays: metrics.paidDaysForCalc,
+        unpaidDays: metrics.totalUnpaidDays,
+        perDaySalary,
+        observationPeriod: observationPeriodToApply,
+        unpaidDates: metrics.unpaidDates
+      });
+      if (observationPeriodToApply && observationPeriodToApply.enabled) {
+        observationPeriodToApply.paidDays = obsSplitCalc.obsPaidDays;
+        observationPeriodToApply.unpaidDays = obsSplitCalc.obsUnpaidDays;
+        observationPeriodToApply.lopAmount = obsSplitCalc.obsLopAmount;
+        observationPeriodToApply.restDays = obsSplitCalc.restPaidDays;
+        observationPeriodToApply.restAmount = obsSplitCalc.restSalary;
+        observationPeriodToApply.totalAmount = obsSplitCalc.obsSalary;
+      }
       const lateDeduction = 0;
       const penaltyDeductions = Number((lateDeduction + penaltyToApply).toFixed(2));
-      const totalDeductionsCalc = Number((metrics.totalLossOfPay + totalStdDeductions + penaltyDeductions + customDeductions).toFixed(2));
-      const calculatedGross = Number((grossSalaryAmt + customAdditions).toFixed(2));
-      const currentNet = Number(Math.max(0, metrics.earnedGross + bonusToApply + customAdditions - totalStdDeductions - penaltyDeductions - customDeductions).toFixed(2));
+      const effectiveLopAmount = obsSplitCalc.isApplied ? obsSplitCalc.totalLopAmount : metrics.totalLossOfPay;
+      const totalDeductionsCalc = Number((effectiveLopAmount + totalStdDeductions + penaltyDeductions + customDeductions).toFixed(2));
+      const calculatedGross = Number((obsSplitCalc.monthlyAdjustedGross + customAdditions).toFixed(2));
+      const currentNet = Number(Math.max(0, obsSplitCalc.earnedSalary + bonusToApply + customAdditions - totalStdDeductions - penaltyDeductions - customDeductions).toFixed(2));
 
       const payroll = new Payroll({
         employee: employee._id.toString(),
@@ -838,7 +881,8 @@ router.post('/calculate', auth, checkPermission('payroll', 'create'), async (req
         attendance: {
           lateCheckIns: metrics.lateCount,
           present: metrics.presentCount,
-          total: metrics.TOTAL_PAYROLL_DAYS
+          total: metrics.TOTAL_PAYROLL_DAYS,
+          unpaidDates: metrics.unpaidDates
         },
         performance: {
           incompleteGoals: 0,
@@ -864,7 +908,7 @@ router.post('/calculate', auth, checkPermission('payroll', 'create'), async (req
             loan: stdDeductions.loan || 0,
             advance: stdDeductions.advance || 0,
             other: stdDeductions.other || 0,
-            lossOfPay: metrics.totalLossOfPay,
+            lossOfPay: effectiveLopAmount,
             halfDayDeduction: 0,
             lateDeduction: lateDeduction,
             penalty: penaltyToApply,
@@ -875,6 +919,7 @@ router.post('/calculate', auth, checkPermission('payroll', 'create'), async (req
           netSalary: currentNet
         },
         customComponents: customComponentsToApply,
+        observationPeriod: observationPeriodToApply,
         editHistory: editHistoryToApply,
         processedBy: req.user._id,
         processedAt: new Date(),
@@ -1127,9 +1172,173 @@ router.delete('/clear-period', auth, checkPermission('payroll', 'delete'), async
 });
 
 // Edit payroll record (bonus, penalty, and custom additions/deductions)
+// Helper: count inclusive days from a YYYY-MM-DD date range overlapping a given payroll month/year
+function calculateObservationDaysInMonth(startDateStr, endDateStr, month, year) {
+  if (!startDateStr || !endDateStr || !month || !year) return 0;
+  const parseUtcDate = (str) => {
+    const parts = String(str).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(isNaN)) return null;
+    return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+  };
+  const startUtc = parseUtcDate(startDateStr);
+  const endUtc = parseUtcDate(endDateStr);
+  if (startUtc === null || endUtc === null || endUtc < startUtc) return 0;
+
+  const monthStartUtc = Date.UTC(Number(year), Number(month) - 1, 1);
+  const monthEndUtc = Date.UTC(Number(year), Number(month), 0);
+  const overlapStart = Math.max(startUtc, monthStartUtc);
+  const overlapEnd = Math.min(endUtc, monthEndUtc);
+  if (overlapEnd < overlapStart) return 0;
+
+  return Math.round((overlapEnd - overlapStart) / 86400000) + 1;
+}
+
+// Helper: split paid days and unpaid days (LOP) by date between observation period vs rest of the month
+function calculateObservationAdjustedPay({ fullMonthlyGross, paidDays, unpaidDays = 0, perDaySalary, observationPeriod, unpaidDates = [] }) {
+  const safeGross = Number(fullMonthlyGross) || 0;
+  const safePaidDays = Math.max(0, Number(paidDays) || 0);
+  const safeUnpaidDays = Math.max(0, Number(unpaidDays) || 0);
+  const totalEligibleDays = Number((safePaidDays + safeUnpaidDays).toFixed(2));
+  const basePerDay = perDaySalary !== undefined ? (Number(perDaySalary) || 0) : (safeGross > 0 ? safeGross / 30 : 0);
+
+  if (observationPeriod && observationPeriod.enabled && Number(observationPeriod.days) > 0) {
+    const obsDays = Math.min(totalEligibleDays > 0 ? totalEligibleDays : 30, Number(observationPeriod.days) || 0);
+    const obsPerDay = Math.max(0, Number(observationPeriod.perDayAmount) || 0);
+    const obsStart = String(observationPeriod.startDate || '');
+    const obsEnd = String(observationPeriod.endDate || '');
+
+    let obsUnpaidDays = 0;
+    if (obsStart && obsEnd && Array.isArray(unpaidDates) && unpaidDates.length > 0) {
+      const rawObsUnpaid = unpaidDates
+        .filter(u => u && u.date && u.date >= obsStart && u.date <= obsEnd)
+        .reduce((sum, u) => sum + (Number(u.unpaid) || 0), 0);
+      obsUnpaidDays = Math.min(obsDays, Math.min(safeUnpaidDays, Number(rawObsUnpaid.toFixed(2))));
+    } else if (safePaidDays < obsDays) {
+      obsUnpaidDays = Number((obsDays - safePaidDays).toFixed(2));
+    }
+
+    const restUnpaidDays = Math.max(0, Number((safeUnpaidDays - obsUnpaidDays).toFixed(2)));
+    const obsPaidDays = Math.max(0, Number((obsDays - obsUnpaidDays).toFixed(2)));
+    const restTotalDays = Math.max(0, Number((totalEligibleDays - obsDays).toFixed(2)));
+    const restPaidDays = Math.max(0, Number((restTotalDays - restUnpaidDays).toFixed(2)));
+
+    const obsSalary = Number((obsPaidDays * obsPerDay).toFixed(2));
+    const restSalary = Number((restPaidDays * basePerDay).toFixed(2));
+    const earnedSalary = Number((obsSalary + restSalary).toFixed(2));
+
+    const obsLopAmount = Number((obsUnpaidDays * obsPerDay).toFixed(2));
+    const restLopAmount = Number((restUnpaidDays * basePerDay).toFixed(2));
+    const totalLopAmount = Number((obsLopAmount + restLopAmount).toFixed(2));
+
+    const monthlyObsDaysCap = Math.min(30, obsDays);
+    const monthlyRestDays = Math.max(0, 30 - monthlyObsDaysCap);
+    const monthlyAdjustedGross = Number((monthlyObsDaysCap * obsPerDay + monthlyRestDays * basePerDay).toFixed(2));
+
+    return {
+      isApplied: true,
+      effectiveObsDays: obsPaidDays,
+      obsPaidDays,
+      obsUnpaidDays,
+      restTotalDays,
+      restPaidDays,
+      restUnpaidDays,
+      obsSalary,
+      restSalary,
+      earnedSalary,
+      obsLopAmount,
+      restLopAmount,
+      totalLopAmount,
+      monthlyAdjustedGross
+    };
+  }
+
+  const regularEarned = safeGross > 0 ? Number((safePaidDays * basePerDay).toFixed(2)) : 0;
+  const regularLop = Number((safeUnpaidDays * basePerDay).toFixed(2));
+  return {
+    isApplied: false,
+    effectiveObsDays: 0,
+    obsPaidDays: 0,
+    obsUnpaidDays: 0,
+    restTotalDays: totalEligibleDays,
+    restPaidDays: safePaidDays,
+    restUnpaidDays: safeUnpaidDays,
+    obsSalary: 0,
+    restSalary: regularEarned,
+    earnedSalary: regularEarned,
+    obsLopAmount: 0,
+    restLopAmount: regularLop,
+    totalLopAmount: regularLop,
+    monthlyAdjustedGross: safeGross
+  };
+}
+
+// Helper: resolve employee's live monthly attendance snapshot & unpaidDates for a given month/year
+async function fetchEmployeeLiveAttendanceSnapshot(employeeId, month, year) {
+  if (!employeeId || !month || !year) return null;
+  const emp = await User.findById(employeeId).select('shiftType shiftHistory joiningDate dateOfJoining hireDate').lean();
+  if (!emp) return null;
+
+  const startDate = new Date(year, month - 1, 1);
+  startDate.setHours(0, 0, 0, 0);
+  const endDate = new Date(year, month, 0);
+  endDate.setHours(23, 59, 59, 999);
+  const totalDaysInMonth = endDate.getDate();
+
+  const todayNow = new Date();
+  const today = new Date(todayNow.getFullYear(), todayNow.getMonth(), todayNow.getDate());
+
+  const [allShiftConfigs, holidays, leaves, attendances] = await Promise.all([
+    ShiftConfig.find({}).lean(),
+    Holiday.find({ date: { $gte: startDate, $lte: endDate } }).lean(),
+    Leave.find({
+      employee: emp._id,
+      status: { $nin: ['rejected', 'Rejected'] },
+      startDate: { $lte: endDate },
+      endDate: { $gte: startDate }
+    }).lean(),
+    Attendance.find({
+      employee: { $in: [emp._id, emp._id.toString()] },
+      date: { $gte: startDate, $lte: endDate }
+    }).lean()
+  ]);
+
+  const defaultShift = allShiftConfigs.find(s => s.type === 'morning') || allShiftConfigs[0];
+  const defaultWeekoffDays = defaultShift?.weekoff || 1;
+  const holidayDays = new Set(holidays.map(h => new Date(h.date).getDate()));
+  const leaveMap = new Map();
+  leaves.forEach(leave => {
+    let cur = new Date(Math.max(new Date(leave.startDate).getTime(), startDate.getTime()));
+    const last = new Date(Math.min(new Date(leave.endDate).getTime(), endDate.getTime()));
+    cur.setHours(0, 0, 0, 0);
+    last.setHours(23, 59, 59, 999);
+    while (cur <= last) {
+      leaveMap.set(cur.getDate(), leave);
+      cur.setDate(cur.getDate() + 1);
+    }
+  });
+
+  const metrics = calculateMonthlyAttendanceMetrics({
+    employee: emp,
+    totalDaysInMonth,
+    year: parseInt(year, 10),
+    month: parseInt(month, 10),
+    today,
+    endDate,
+    defaultWeekoffDays,
+    allShiftConfigs,
+    holidayDays,
+    leaveMap,
+    attendances,
+    lateCheckInRule: null,
+    lateThreshold: '10:10 AM',
+    perDaySalary: 0
+  });
+  return metrics;
+}
+
 router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) => {
   try {
-    const { bonus, penalty, customComponents, remarks } = req.body;
+    const { bonus, penalty, customComponents, observationPeriod, remarks } = req.body;
     
     const payroll = await Payroll.findById(req.params.id);
     if (!payroll) {
@@ -1146,6 +1355,9 @@ router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) 
     const prevGross = payroll.salaryDetails?.grossSalary || 0;
     const prevNet = payroll.salaryDetails?.netSalary || 0;
     const prevComponents = Array.isArray(payroll.customComponents) ? JSON.parse(JSON.stringify(payroll.customComponents)) : [];
+    const prevObservationTotal = (payroll.observationPeriod?.enabled && Number(payroll.observationPeriod?.totalAmount) > 0)
+      ? Number(payroll.observationPeriod.totalAmount)
+      : 0;
 
     // Update fields
     if (bonus !== undefined) {
@@ -1158,11 +1370,40 @@ router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) 
       payroll.salaryDetails.deductions.penalty = Number(penalty) || 0;
     }
 
+    // Sync live attendance & unpaid dates so non-paid payroll edits always reflect latest attendance/leaves (matching Attendance Details)
+    if (payroll.employee && payroll.payPeriod?.month && payroll.payPeriod?.year) {
+      const liveMetrics = await fetchEmployeeLiveAttendanceSnapshot(payroll.employee, payroll.payPeriod.month, payroll.payPeriod.year);
+      if (liveMetrics) {
+        payroll.workingDays = {
+          total: liveMetrics.TOTAL_PAYROLL_DAYS,
+          present: liveMetrics.presentCount,
+          halfDay: liveMetrics.halfDayCount,
+          leave: Number((liveMetrics.paidLeaveDays + liveMetrics.unpaidLeaveDays).toFixed(1)),
+          weekoff: liveMetrics.elapsedWeekOffCount,
+          holiday: liveMetrics.elapsedHolidayCount,
+          absent: Number((liveMetrics.absentCount + liveMetrics.unpaidLeaveDays).toFixed(1))
+        };
+        payroll.leaves = {
+          paid: Number(liveMetrics.paidLeaveDays.toFixed(1)),
+          unpaid: Number(liveMetrics.unpaidLeaveDays.toFixed(1))
+        };
+        if (!payroll.attendance) payroll.attendance = {};
+        payroll.attendance.present = liveMetrics.presentCount;
+        payroll.attendance.total = liveMetrics.TOTAL_PAYROLL_DAYS;
+        payroll.attendance.unpaidDates = liveMetrics.unpaidDates || [];
+        payroll.markModified('workingDays');
+        payroll.markModified('leaves');
+        payroll.markModified('attendance');
+      }
+    }
+
     // Ensure LOP and paid-days earned gross are accurately preserved
     const absentDays = payroll.workingDays?.absent || 0;
     const halfDays = payroll.workingDays?.halfDay || 0;
     const unpaidDays = absentDays + (halfDays * 0.5);
-    const paidDays = Math.max(0, 30 - unpaidDays);
+    const eligibleTotalDays = Math.min(30, payroll.workingDays?.total || 30);
+    const paidDays = Math.max(0, eligibleTotalDays - unpaidDays);
+    const unpaidDates = Array.isArray(payroll.attendance?.unpaidDates) ? payroll.attendance.unpaidDates : [];
 
     const allowances = payroll.salaryDetails?.allowances || {};
     const totalAllowances = (allowances.hra || 0) + (allowances.da || 0) + (allowances.conveyance || 0) + (allowances.food || 0) + (allowances.transport || 0) + (allowances.medical || 0) + (allowances.other || 0);
@@ -1171,8 +1412,6 @@ router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) 
     const earnedGross = fullMonthlyGross > 0 ? Number((paidDays * perDaySalary).toFixed(2)) : (payroll.salaryDetails?.grossSalary || 0);
     const calculatedLop = unpaidDays > 0 ? Number((unpaidDays * perDaySalary).toFixed(2)) : 0;
 
-    // Loss of Pay is strictly calculated on unpaidDays (e.g. 0.5 for half-day = 0.5 * per-day salary)
-    payroll.salaryDetails.deductions.lossOfPay = calculatedLop;
     payroll.salaryDetails.deductions.halfDayDeduction = 0;
 
     // Process custom additions and deductions
@@ -1187,6 +1426,73 @@ router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) 
         }));
     }
 
+    // Process separate observation period configuration
+    if (observationPeriod !== undefined) {
+      const targetMonth = payroll.payPeriod?.month;
+      const targetYear = payroll.payPeriod?.year;
+      if (observationPeriod && observationPeriod.enabled) {
+        const perDay = Math.max(0, Number(observationPeriod.perDayAmount) || 0);
+        const obsDays = calculateObservationDaysInMonth(
+          observationPeriod.startDate,
+          observationPeriod.endDate,
+          targetMonth,
+          targetYear
+        );
+        payroll.observationPeriod = {
+          enabled: true,
+          startDate: String(observationPeriod.startDate || ''),
+          endDate: String(observationPeriod.endDate || ''),
+          perDayAmount: perDay,
+          days: obsDays,
+          paidDays: obsDays,
+          unpaidDays: 0,
+          lopAmount: 0,
+          restDays: Math.max(0, eligibleTotalDays - obsDays),
+          restAmount: 0,
+          totalAmount: obsDays > 0 ? Number((obsDays * perDay).toFixed(2)) : 0
+        };
+      } else {
+        payroll.observationPeriod = {
+          enabled: false,
+          startDate: '',
+          endDate: '',
+          perDayAmount: 0,
+          days: 0,
+          paidDays: 0,
+          unpaidDays: 0,
+          lopAmount: 0,
+          restDays: 0,
+          restAmount: 0,
+          totalAmount: 0
+        };
+      }
+      payroll.markModified('observationPeriod');
+    }
+
+    const obsSplitCalc = calculateObservationAdjustedPay({
+      fullMonthlyGross,
+      paidDays,
+      unpaidDays,
+      perDaySalary,
+      observationPeriod: payroll.observationPeriod,
+      unpaidDates
+    });
+
+    if (payroll.observationPeriod && payroll.observationPeriod.enabled) {
+      payroll.observationPeriod.paidDays = obsSplitCalc.obsPaidDays;
+      payroll.observationPeriod.unpaidDays = obsSplitCalc.obsUnpaidDays;
+      payroll.observationPeriod.lopAmount = obsSplitCalc.obsLopAmount;
+      payroll.observationPeriod.restDays = obsSplitCalc.restPaidDays;
+      payroll.observationPeriod.restAmount = obsSplitCalc.restSalary;
+      payroll.observationPeriod.totalAmount = obsSplitCalc.obsSalary;
+      payroll.markModified('observationPeriod');
+    }
+
+    const effectiveLop = obsSplitCalc.isApplied ? obsSplitCalc.totalLopAmount : calculatedLop;
+    payroll.salaryDetails.deductions.lossOfPay = effectiveLop;
+
+    const earnedAfterObservation = fullMonthlyGross > 0 ? obsSplitCalc.earnedSalary : earnedGross;
+
     const customAdditions = (payroll.customComponents || [])
       .filter(c => (c.type || '').toLowerCase() === 'addition')
       .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
@@ -1195,7 +1501,7 @@ router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) 
       .filter(c => (c.type || '').toLowerCase() === 'deduction')
       .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
 
-    const newGross = Number((fullMonthlyGross + customAdditions).toFixed(2));
+    const newGross = Number((obsSplitCalc.monthlyAdjustedGross + customAdditions).toFixed(2));
     payroll.salaryDetails.grossSalary = newGross;
 
     const totalStdDeductions =
@@ -1208,11 +1514,11 @@ router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) 
       (payroll.salaryDetails.deductions?.penalty || 0) +
       (payroll.salaryDetails.deductions?.lateDeduction || 0);
 
-    const totalDeductions = Number((calculatedLop + totalStdDeductions + customDeductions).toFixed(2));
+    const totalDeductions = Number((effectiveLop + totalStdDeductions + customDeductions).toFixed(2));
     payroll.salaryDetails.totalDeductions = totalDeductions;
 
-    // Final Net salary = earnedGross + bonus + customAdditions - totalStdDeductions - customDeductions
-    const finalNet = Number(Math.max(0, earnedGross + (payroll.salaryDetails.bonus || 0) + customAdditions - totalStdDeductions - customDeductions).toFixed(2));
+    // Final Net salary = (Observation Days Salary + Rest Days Salary) + bonus + customAdditions - totalStdDeductions - customDeductions
+    const finalNet = Number(Math.max(0, earnedAfterObservation + (payroll.salaryDetails.bonus || 0) + customAdditions - totalStdDeductions - customDeductions).toFixed(2));
     payroll.salaryDetails.netSalary = finalNet;
 
     // Build changes summary for audit history
@@ -1224,6 +1530,11 @@ router.put('/:id', auth, checkPermission('payroll', 'update'), async (req, res) 
     }
     if (newPenalty !== prevPenalty) {
       changes.push(`Penalty: ₹${prevPenalty.toFixed(2)} → ₹${newPenalty.toFixed(2)}`);
+    }
+    if (payroll.observationPeriod?.enabled) {
+      changes.push(`Observation Period (${payroll.observationPeriod.startDate} to ${payroll.observationPeriod.endDate}: ${obsSplitCalc.obsPaidDays}d × ₹${payroll.observationPeriod.perDayAmount}/day = ₹${obsSplitCalc.obsSalary.toFixed(2)}, Rest: ${obsSplitCalc.restPaidDays}d = ₹${obsSplitCalc.restSalary.toFixed(2)}, LOP: ₹${effectiveLop.toFixed(2)})`);
+    } else if (prevObservationTotal > 0) {
+      changes.push('Observation Period: Removed');
     }
     const currentComponents = payroll.customComponents || [];
     if (JSON.stringify(currentComponents) !== JSON.stringify(prevComponents)) {
@@ -1396,6 +1707,7 @@ router.post('/recalculate-selected', auth, checkPermission('payroll', 'create'),
       if (empId) {
         preservedDraftData.set(empId, {
           customComponents: p.customComponents || [],
+          observationPeriod: p.observationPeriod || { enabled: false },
           bonus: p.salaryDetails?.bonus || 0,
           penalty: p.salaryDetails?.deductions?.penalty || 0,
           editHistory: p.editHistory || []
@@ -1490,6 +1802,7 @@ router.post('/recalculate-selected', auth, checkPermission('payroll', 'create'),
 
       const preserved = preservedDraftData.get(employee._id.toString());
       const customComponentsToApply = preserved?.customComponents || [];
+      const observationPeriodToApply = preserved?.observationPeriod || { enabled: false, startDate: '', endDate: '', perDayAmount: 0, days: 0, totalAmount: 0 };
       const bonusToApply = preserved?.bonus || 0;
       const penaltyToApply = preserved?.penalty || 0;
       const editHistoryToApply = preserved?.editHistory || [];
@@ -1501,11 +1814,28 @@ router.post('/recalculate-selected', auth, checkPermission('payroll', 'create'),
         .filter(c => (c.type || '').toLowerCase() === 'deduction')
         .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
 
+      const obsSplitCalc = calculateObservationAdjustedPay({
+        fullMonthlyGross: grossSalaryAmt,
+        paidDays: metrics.paidDaysForCalc,
+        unpaidDays: metrics.totalUnpaidDays,
+        perDaySalary,
+        observationPeriod: observationPeriodToApply,
+        unpaidDates: metrics.unpaidDates
+      });
+      if (observationPeriodToApply && observationPeriodToApply.enabled) {
+        observationPeriodToApply.paidDays = obsSplitCalc.obsPaidDays;
+        observationPeriodToApply.unpaidDays = obsSplitCalc.obsUnpaidDays;
+        observationPeriodToApply.lopAmount = obsSplitCalc.obsLopAmount;
+        observationPeriodToApply.restDays = obsSplitCalc.restPaidDays;
+        observationPeriodToApply.restAmount = obsSplitCalc.restSalary;
+        observationPeriodToApply.totalAmount = obsSplitCalc.obsSalary;
+      }
       const lateDeduction = 0;
       const penaltyDeductions = Number((lateDeduction + penaltyToApply).toFixed(2));
-      const totalDeductionsCalc = Number((metrics.totalLossOfPay + totalStdDeductions + penaltyDeductions + customDeductions).toFixed(2));
-      const calculatedGross = Number((grossSalaryAmt + customAdditions).toFixed(2));
-      const currentNet = Number(Math.max(0, metrics.earnedGross + bonusToApply + customAdditions - totalStdDeductions - penaltyDeductions - customDeductions).toFixed(2));
+      const effectiveLopAmount = obsSplitCalc.isApplied ? obsSplitCalc.totalLopAmount : metrics.totalLossOfPay;
+      const totalDeductionsCalc = Number((effectiveLopAmount + totalStdDeductions + penaltyDeductions + customDeductions).toFixed(2));
+      const calculatedGross = Number((obsSplitCalc.monthlyAdjustedGross + customAdditions).toFixed(2));
+      const currentNet = Number(Math.max(0, obsSplitCalc.earnedSalary + bonusToApply + customAdditions - totalStdDeductions - penaltyDeductions - customDeductions).toFixed(2));
 
       const payroll = new Payroll({
         employee: employee._id.toString(),
@@ -1528,7 +1858,8 @@ router.post('/recalculate-selected', auth, checkPermission('payroll', 'create'),
         attendance: {
           lateCheckIns: metrics.lateCount,
           present: metrics.presentCount,
-          total: metrics.TOTAL_PAYROLL_DAYS
+          total: metrics.TOTAL_PAYROLL_DAYS,
+          unpaidDates: metrics.unpaidDates
         },
         performance: {
           incompleteGoals: 0,
@@ -1554,7 +1885,7 @@ router.post('/recalculate-selected', auth, checkPermission('payroll', 'create'),
             loan: stdDeductions.loan || 0,
             advance: stdDeductions.advance || 0,
             other: stdDeductions.other || 0,
-            lossOfPay: metrics.totalLossOfPay,
+            lossOfPay: effectiveLopAmount,
             halfDayDeduction: 0,
             lateDeduction: lateDeduction,
             penalty: penaltyToApply,
@@ -1565,6 +1896,7 @@ router.post('/recalculate-selected', auth, checkPermission('payroll', 'create'),
           netSalary: currentNet
         },
         customComponents: customComponentsToApply,
+        observationPeriod: observationPeriodToApply,
         editHistory: editHistoryToApply,
         processedBy: req.user._id,
         processedAt: new Date(),
@@ -1895,7 +2227,24 @@ router.get('/employee-attendance/:employeeId', auth, async (req, res) => {
 
     const basicSalary = structure?.basicSalary || 0;
     const TOTAL_PAYROLL_DAYS = 30;
-    const presentEarnings = Number((metrics.paidDaysForCalc * perDaySalary).toFixed(2));
+    const savedPayrollRecord = await Payroll.findOne({
+      employee: employeeId.toString(),
+      'payPeriod.month': parseInt(month, 10),
+      'payPeriod.year': parseInt(year, 10)
+    }).select('observationPeriod customComponents salaryDetails workingDays').lean();
+
+    const obsSplitCalc = calculateObservationAdjustedPay({
+      fullMonthlyGross: grossSalaryAmt,
+      paidDays: metrics.paidDaysForCalc,
+      unpaidDays: metrics.totalUnpaidDays,
+      perDaySalary,
+      observationPeriod: savedPayrollRecord?.observationPeriod,
+      unpaidDates: metrics.unpaidDates
+    });
+
+    const presentEarnings = obsSplitCalc.isApplied
+      ? obsSplitCalc.earnedSalary
+      : Number((metrics.paidDaysForCalc * perDaySalary).toFixed(2));
     const lateDeduction = 0;
 
     let payrollData = null;
@@ -1921,9 +2270,9 @@ router.get('/employee-attendance/:employeeId', auth, async (req, res) => {
         netSalary: netSalary,
         deductionBreakdown: {
           lateDeduction: lateDeduction,
-          halfDayDeduction: metrics.halfDayDeduction,
+          halfDayDeduction: obsSplitCalc.isApplied ? obsSplitCalc.obsLopAmount : metrics.halfDayDeduction,
           goalDeduction: goalDeduction,
-          lossOfPay: metrics.totalLossOfPay
+          lossOfPay: obsSplitCalc.isApplied ? obsSplitCalc.totalLopAmount : metrics.totalLossOfPay
         }
       };
     }
@@ -1945,12 +2294,25 @@ router.get('/employee-attendance/:employeeId', auth, async (req, res) => {
           weekoff: defaultWeekoffDays
         }
       },
+      observationPeriod: savedPayrollRecord?.observationPeriod?.enabled ? {
+        ...savedPayrollRecord.observationPeriod,
+        obsPaidDays: obsSplitCalc.obsPaidDays,
+        obsUnpaidDays: obsSplitCalc.obsUnpaidDays,
+        obsLopAmount: obsSplitCalc.obsLopAmount,
+        restPaidDays: obsSplitCalc.restPaidDays,
+        restUnpaidDays: obsSplitCalc.restUnpaidDays,
+        restLopAmount: obsSplitCalc.restLopAmount,
+        obsSalary: obsSplitCalc.obsSalary,
+        restSalary: obsSplitCalc.restSalary,
+        totalLopAmount: obsSplitCalc.totalLopAmount
+      } : null,
       salaryBreakdown: {
         basicSalary: basicSalary,
         perDaySalary: Number(perDaySalary.toFixed(2)),
         presentEarnings: presentEarnings,
-        halfDayDeduction: metrics.halfDayDeduction,
-        absentLossOfPay: metrics.absentLossOfPay,
+        halfDayDeduction: obsSplitCalc.isApplied ? obsSplitCalc.obsLopAmount : metrics.halfDayDeduction,
+        absentLossOfPay: obsSplitCalc.isApplied ? obsSplitCalc.restLopAmount : metrics.absentLossOfPay,
+        totalLopAmount: obsSplitCalc.isApplied ? obsSplitCalc.totalLopAmount : metrics.totalLossOfPay,
         lateDeduction: lateDeduction
       },
       month: parseInt(month, 10),
@@ -1969,6 +2331,7 @@ router.get('/employee-attendance/:employeeId', auth, async (req, res) => {
         lateDays: metrics.lateCount,
         totalWorkingHours: Math.round(metrics.totalWorkingHours * 100) / 100
       },
+      unpaidDates: metrics.unpaidDates,
       dailyBreakdown: metrics.dailyBreakdown,
       payroll: payrollData
     });
@@ -2187,7 +2550,31 @@ router.get('/:id/payslip-pdf', auth, async (req, res) => {
         }
       }
 
-      // Calculate accurate LOP including half-days
+      // For non-paid payrolls, sync live attendance & leaves so Salary Slip matches Attendance Details 100%
+      if (payroll.status !== 'paid' && empId && payroll.payPeriod?.month && payroll.payPeriod?.year) {
+        const liveMetrics = await fetchEmployeeLiveAttendanceSnapshot(empId, payroll.payPeriod.month, payroll.payPeriod.year);
+        if (liveMetrics) {
+          payroll.workingDays = {
+            total: liveMetrics.TOTAL_PAYROLL_DAYS,
+            present: liveMetrics.presentCount,
+            halfDay: liveMetrics.halfDayCount,
+            leave: Number((liveMetrics.paidLeaveDays + liveMetrics.unpaidLeaveDays).toFixed(1)),
+            weekoff: liveMetrics.elapsedWeekOffCount,
+            holiday: liveMetrics.elapsedHolidayCount,
+            absent: Number((liveMetrics.absentCount + liveMetrics.unpaidLeaveDays).toFixed(1))
+          };
+          payroll.leaves = {
+            paid: Number(liveMetrics.paidLeaveDays.toFixed(1)),
+            unpaid: Number(liveMetrics.unpaidLeaveDays.toFixed(1))
+          };
+          if (!payroll.attendance) payroll.attendance = {};
+          payroll.attendance.present = liveMetrics.presentCount;
+          payroll.attendance.total = liveMetrics.TOTAL_PAYROLL_DAYS;
+          payroll.attendance.unpaidDates = liveMetrics.unpaidDates || [];
+        }
+      }
+
+      // Calculate accurate LOP including half-days & unpaid leaves
       const absentDays = Number(payroll.workingDays?.absent) || 0;
       const halfDays = Number(payroll.workingDays?.halfDay ?? payroll.workingDays?.halfDays) || 0;
       const unpaidDays = absentDays + (halfDays * 0.5);
@@ -2206,28 +2593,60 @@ router.get('/:id/payslip-pdf', auth, async (req, res) => {
       const totalPenalties = manualPenalty + latePenalty + goalPenalty;
       const stdDed = (Number(d.pf) || 0) + (Number(d.esi) || 0) + (Number(d.tax) || 0) + (Number(d.loan) || 0) + (Number(d.advance) || 0) + (Number(d.other) || 0);
 
-      const effectiveLop = calculatedLop;
-
       const customComponents = Array.isArray(payroll.customComponents) ? payroll.customComponents : [];
       const customAddTotal = customComponents.filter(c => (c.type || '').toLowerCase() === 'addition').reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
       const customDedTotal = customComponents.filter(c => (c.type || '').toLowerCase() === 'deduction').reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+      const eligibleTotalDays = Math.min(30, Number(payroll.workingDays?.total) || 30);
+      const paidDays = Math.max(0, eligibleTotalDays - unpaidDays);
+      let unpaidDates = Array.isArray(payroll.attendance?.unpaidDates) ? payroll.attendance.unpaidDates : [];
+      if (payroll.observationPeriod?.enabled && unpaidDays > 0 && unpaidDates.length === 0 && empId && payroll.payPeriod?.month && payroll.payPeriod?.year) {
+        const snap = await fetchEmployeeLiveAttendanceSnapshot(empId, payroll.payPeriod.month, payroll.payPeriod.year);
+        unpaidDates = snap?.unpaidDates || [];
+      }
+      const obsSplitCalc = calculateObservationAdjustedPay({
+        fullMonthlyGross: fullGross,
+        paidDays,
+        unpaidDays,
+        perDaySalary,
+        observationPeriod: payroll.observationPeriod,
+        unpaidDates
+      });
 
-      const netSalary = Number((fullGross + (payroll.salaryDetails?.bonus || 0) + customAddTotal - effectiveLop - stdDed - totalPenalties - customDedTotal).toFixed(2));
+      const resolvedLop = obsSplitCalc.isApplied ? obsSplitCalc.totalLopAmount : calculatedLop;
+      if (payroll.observationPeriod && payroll.observationPeriod.enabled) {
+        payroll.observationPeriod.paidDays = obsSplitCalc.obsPaidDays;
+        payroll.observationPeriod.unpaidDays = obsSplitCalc.obsUnpaidDays;
+        payroll.observationPeriod.lopAmount = obsSplitCalc.obsLopAmount;
+        payroll.observationPeriod.restDays = obsSplitCalc.restPaidDays;
+        payroll.observationPeriod.restAmount = obsSplitCalc.restSalary;
+        payroll.observationPeriod.totalAmount = obsSplitCalc.obsSalary;
+      }
+
+      const netSalary = Number(Math.max(0, obsSplitCalc.earnedSalary + (payroll.salaryDetails?.bonus || 0) + customAddTotal - stdDed - totalPenalties - customDedTotal).toFixed(2));
+      const adjustedGross = Number((obsSplitCalc.monthlyAdjustedGross + customAddTotal).toFixed(2));
 
       if (!payroll.salaryDetails) payroll.salaryDetails = {};
       if (!payroll.salaryDetails.deductions) payroll.salaryDetails.deductions = {};
-      payroll.salaryDetails.deductions.lossOfPay = effectiveLop;
+      payroll.salaryDetails.deductions.lossOfPay = resolvedLop;
       payroll.salaryDetails.deductions.halfDayDeduction = 0;
+      payroll.salaryDetails.grossSalary = adjustedGross;
       payroll.salaryDetails.netSalary = netSalary;
-      payroll.salaryDetails.totalDeductions = effectiveLop + stdDed + totalPenalties + customDedTotal;
+      payroll.salaryDetails.totalDeductions = resolvedLop + stdDed + totalPenalties + customDedTotal;
 
       await Payroll.findByIdAndUpdate(payroll._id, {
+        workingDays: payroll.workingDays,
+        leaves: payroll.leaves,
+        'attendance.present': payroll.attendance?.present,
+        'attendance.total': payroll.attendance?.total,
+        'attendance.unpaidDates': unpaidDates,
         'salaryDetails.basicSalary': payroll.salaryDetails.basicSalary,
         'salaryDetails.allowances': payroll.salaryDetails.allowances,
-        'salaryDetails.deductions.lossOfPay': effectiveLop,
+        'salaryDetails.deductions.lossOfPay': resolvedLop,
         'salaryDetails.deductions.halfDayDeduction': 0,
+        'salaryDetails.grossSalary': adjustedGross,
         'salaryDetails.netSalary': netSalary,
         'salaryDetails.totalDeductions': payroll.salaryDetails.totalDeductions,
+        observationPeriod: payroll.observationPeriod,
         salaryStructure: structure?._id || payroll.salaryStructure
       });
     } catch (syncErr) {
@@ -2522,11 +2941,28 @@ async function recalculateDraftPayrollForEmployee(employeeId, month, year) {
       .filter(c => (c.type || '').toLowerCase() === 'deduction')
       .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
 
+    const obsSplitCalc = calculateObservationAdjustedPay({
+      fullMonthlyGross: grossSalaryAmt,
+      paidDays: metrics.paidDaysForCalc,
+      unpaidDays: metrics.totalUnpaidDays,
+      perDaySalary,
+      observationPeriod: draftPayroll.observationPeriod,
+      unpaidDates: metrics.unpaidDates
+    });
+    if (draftPayroll.observationPeriod && draftPayroll.observationPeriod.enabled) {
+      draftPayroll.observationPeriod.paidDays = obsSplitCalc.obsPaidDays;
+      draftPayroll.observationPeriod.unpaidDays = obsSplitCalc.obsUnpaidDays;
+      draftPayroll.observationPeriod.lopAmount = obsSplitCalc.obsLopAmount;
+      draftPayroll.observationPeriod.restDays = obsSplitCalc.restPaidDays;
+      draftPayroll.observationPeriod.restAmount = obsSplitCalc.restSalary;
+      draftPayroll.observationPeriod.totalAmount = obsSplitCalc.obsSalary;
+    }
     const lateDeduction = 0;
     const penaltyDeductions = Number((lateDeduction + penaltyToApply).toFixed(2));
-    const totalDeductionsCalc = Number((metrics.totalLossOfPay + totalStdDeductions + penaltyDeductions + customDeductions).toFixed(2));
-    const calculatedGross = Number((grossSalaryAmt + customAdditions).toFixed(2));
-    const currentNet = Number(Math.max(0, metrics.earnedGross + bonusToApply + customAdditions - totalStdDeductions - penaltyDeductions - customDeductions).toFixed(2));
+    const effectiveLopAmount = obsSplitCalc.isApplied ? obsSplitCalc.totalLopAmount : metrics.totalLossOfPay;
+    const totalDeductionsCalc = Number((effectiveLopAmount + totalStdDeductions + penaltyDeductions + customDeductions).toFixed(2));
+    const calculatedGross = Number((obsSplitCalc.monthlyAdjustedGross + customAdditions).toFixed(2));
+    const currentNet = Number(Math.max(0, obsSplitCalc.earnedSalary + bonusToApply + customAdditions - totalStdDeductions - penaltyDeductions - customDeductions).toFixed(2));
 
     draftPayroll.workingDays = {
       total: metrics.TOTAL_PAYROLL_DAYS,
@@ -2544,11 +2980,12 @@ async function recalculateDraftPayrollForEmployee(employeeId, month, year) {
     draftPayroll.attendance = {
       lateCheckIns: metrics.lateCount,
       present: metrics.presentCount,
-      total: metrics.TOTAL_PAYROLL_DAYS
+      total: metrics.TOTAL_PAYROLL_DAYS,
+      unpaidDates: metrics.unpaidDates
     };
     if (!draftPayroll.salaryDetails) draftPayroll.salaryDetails = {};
     if (!draftPayroll.salaryDetails.deductions) draftPayroll.salaryDetails.deductions = {};
-    draftPayroll.salaryDetails.deductions.lossOfPay = metrics.totalLossOfPay;
+    draftPayroll.salaryDetails.deductions.lossOfPay = effectiveLopAmount;
     draftPayroll.salaryDetails.grossSalary = calculatedGross;
     draftPayroll.salaryDetails.totalDeductions = totalDeductionsCalc;
     draftPayroll.salaryDetails.netSalary = currentNet;

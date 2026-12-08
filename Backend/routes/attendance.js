@@ -4373,8 +4373,9 @@ router.post('/upload-selfie', auth, async (req, res) => {
       const shiftInfo = getCurrentShiftInfo(req.user, now);
 
       const AttendanceConfig = require('../models/AttendanceConfig');
-      const dbConfig = await AttendanceConfig.findOne({ isActive: true });
-      const markLateAfter = dbConfig && dbConfig.markLateAfter !== undefined ? dbConfig.markLateAfter : 0.25;
+      const dbConfig = await AttendanceConfig.findOne({ isActive: true })
+        .select('checkinWindowBefore')
+        .lean();
       const checkinWindowBefore = dbConfig && dbConfig.checkinWindowBefore !== undefined ? dbConfig.checkinWindowBefore : 15;
 
       const windowStart = new Date(shiftInfo.shiftStart.getTime() - (checkinWindowBefore * 60000));
@@ -4394,33 +4395,37 @@ router.post('/upload-selfie', auth, async (req, res) => {
     const startOfDay = new Date();
     startOfDay.setHours(0, 0, 0, 0);
 
-    let existingSelfie = await Selfie.findOne({
+    // Select only _id so large legacy base64 strings are not pulled back from MongoDB
+    const existingSelfie = await Selfie.findOne({
       employee: req.user._id,
       createdAt: { $gte: startOfDay }
-    }).sort({ createdAt: -1 });
+    })
+      .select('_id')
+      .sort({ createdAt: -1 })
+      .lean();
 
+    let targetSelfieId;
     if (existingSelfie) {
-      if (type === 'checkout') {
-        existingSelfie.checkOutImage = image;
-        existingSelfie.checkOutTime = new Date();
-      } else {
-        existingSelfie.image = image;
-      }
-      await existingSelfie.save();
+      targetSelfieId = existingSelfie._id;
+      const setPayload = type === 'checkout'
+        ? { checkOutImage: image, checkOutTime: new Date() }
+        : { image };
+      await Selfie.updateOne({ _id: targetSelfieId }, { $set: setPayload });
     } else {
-      if (type === 'checkout') {
-        await Selfie.create({
-          employee: req.user._id,
-          image: '', // Can be empty if checkout selfie is taken without checkin
-          checkOutImage: image,
-          checkOutTime: new Date()
-        });
-      } else {
-        await Selfie.create({
-          employee: req.user._id,
-          image: image
-        });
-      }
+      const createdSelfie = await Selfie.create(
+        type === 'checkout'
+          ? {
+              employee: req.user._id,
+              image: '',
+              checkOutImage: image,
+              checkOutTime: new Date()
+            }
+          : {
+              employee: req.user._id,
+              image
+            }
+      );
+      targetSelfieId = createdSelfie._id;
     }
 
     // ⚡ RESPOND IMMEDIATELY
@@ -4431,23 +4436,17 @@ router.post('/upload-selfie', auth, async (req, res) => {
       try {
         const { uploadSelfieToR2 } = require('../utils/selfieHandler');
         const result = await uploadSelfieToR2(image, req.user.employeeId || req.user._id.toString(), type);
-        
-        // Reload document to avoid conflicts
-        const selfieToUpdate = await Selfie.findById(existingSelfie._id);
-        if (selfieToUpdate) {
-          if (type === 'checkout') {
-            selfieToUpdate.checkOutImage = result.url;
-            selfieToUpdate.checkOutImageR2Key = result.key;
-          } else {
-            selfieToUpdate.image = result.url;
-            selfieToUpdate.imageR2Key = result.key;
-          }
-          await selfieToUpdate.save();
+
+        if (targetSelfieId && result?.url) {
+          const r2Set = type === 'checkout'
+            ? { checkOutImage: result.url, checkOutImageR2Key: result.key }
+            : { image: result.url, imageR2Key: result.key };
+          await Selfie.updateOne({ _id: targetSelfieId }, { $set: r2Set });
           console.log(`✅ R2 upload completed for ${req.user.employeeId}`);
         }
       } catch (bgError) {
         console.error(`❌ Background R2 upload failed:`, bgError);
-        // Base64 is already saved as fallback
+        // Compressed JPEG base64 is already saved as fallback
       }
     });
 

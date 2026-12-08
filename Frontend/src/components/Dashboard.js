@@ -395,6 +395,7 @@ function Dashboard() {
   const [cachedLocation, setCachedLocation] = useState(null);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
+  const selfieCaptureTimerRef = useRef(null);
 
   const [cameraError, setCameraError] = useState(null);
   const [showLateReasonModal, setShowLateReasonModal] = useState(false);
@@ -435,6 +436,7 @@ function Dashboard() {
   }, [errorToast]);
 
   useEffect(() => {
+    let cancelled = false;
     if (showSelfieModal && !selfieImage) {
       setCameraError(null);
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -442,13 +444,20 @@ function Dashboard() {
         return;
       }
 
-      navigator.mediaDevices.getUserMedia({ video: true })
+      navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+      })
         .then(stream => {
+          if (cancelled) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+          }
           if (videoRef.current) {
             videoRef.current.srcObject = stream;
           }
         })
         .catch(err => {
+          if (cancelled) return;
           console.error("Camera access error:", err);
           setCameraError("Failed to access camera. Please ensure you have granted camera permissions.");
         });
@@ -457,6 +466,11 @@ function Dashboard() {
     }
 
     return () => {
+      cancelled = true;
+      if (selfieCaptureTimerRef.current) {
+        clearTimeout(selfieCaptureTimerRef.current);
+        selfieCaptureTimerRef.current = null;
+      }
       if (videoRef.current?.srcObject) {
         videoRef.current.srcObject.getTracks().forEach(track => track.stop());
       }
@@ -1120,6 +1134,75 @@ function Dashboard() {
       setIsCheckingOut(false);
       alert('Failed to check out. Please try again.');
     }
+  };
+
+  // Capture mirrored frame as lightweight JPEG (~20-35 KB) for instant upload
+  const captureSelfieFrame = () => {
+    if (selfieCaptureTimerRef.current) {
+      clearTimeout(selfieCaptureTimerRef.current);
+      selfieCaptureTimerRef.current = null;
+    }
+    if (!videoRef.current || !canvasRef.current) return;
+    const canvas = canvasRef.current;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.translate(canvas.width, 0);
+    context.scale(-1, 1);
+    context.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+    const imgData = canvas.toDataURL('image/jpeg', 0.72);
+    setSelfieImage(imgData);
+
+    if (videoRef.current.srcObject) {
+      videoRef.current.srcObject.getTracks().forEach(track => track.stop());
+    }
+  };
+
+  const scheduleSelfieAutoCapture = () => {
+    if (selfieCaptureTimerRef.current) {
+      clearTimeout(selfieCaptureTimerRef.current);
+    }
+    selfieCaptureTimerRef.current = setTimeout(() => {
+      captureSelfieFrame();
+    }, 1500);
+  };
+
+  const handleRetakeSelfie = () => {
+    if (selfieCaptureTimerRef.current) {
+      clearTimeout(selfieCaptureTimerRef.current);
+      selfieCaptureTimerRef.current = null;
+    }
+    // Setting selfieImage to null triggers the camera useEffect cleanly without duplicate getUserMedia calls
+    setSelfieImage(null);
+  };
+
+  const handleUploadSelfie = () => {
+    if (!selfieImage || isUploadingSelfie) return;
+    const imageToUpload = selfieImage;
+    const typeToUpload = selfieType;
+    setIsUploadingSelfie(true);
+
+    api.post('/attendance/upload-selfie', { image: imageToUpload, type: typeToUpload, location: cachedLocation })
+      .then(() => {
+        if (typeToUpload === 'checkout') {
+          setCheckOutSelfie(imageToUpload);
+          setIsCheckOutSelfieUploaded(true);
+          setCheckOutTime(new Date().toISOString());
+        } else {
+          setCheckInSelfie(imageToUpload);
+          setIsCheckInSelfieUploaded(true);
+          setCheckInTime(new Date().toISOString());
+        }
+        setSelfieImage(null);
+        setShowSelfieModal(false);
+        setIsUploadingSelfie(false);
+      })
+      .catch(err => {
+        console.error('Error uploading selfie:', err);
+        alert(getAttendanceErrorMessage(err, 'Unable to upload your selfie right now. Please try again.'));
+        setIsUploadingSelfie(false);
+      });
   };
 
   const getBreakOptionAvailability = () => {
@@ -3668,227 +3751,109 @@ const getTotalBreakDurationString = () => {
                   </div>
 
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px', justifyItems: 'center', width: '100%' }}>
-                    {/* LEFT COLUMN: Check-in */}
-                    <div style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-                      {isCheckInSelfieUploaded && checkInSelfie ? (
-                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
-                          <div style={{ width: '100%', maxWidth: '300px', borderRadius: '16px', overflow: 'hidden', border: '2px solid #e2e8f0', aspectRatio: '4/3' }}>
-                            <img src={checkInSelfie} alt="Check-in Selfie" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                          </div>
-                          <span style={{ fontSize: '14px', fontWeight: 600, color: '#475569', textAlign: 'center' }}>
-                            Check-in Selfie <br />
-                            <span style={{ fontSize: '12px', color: '#94a3b8' }}>
-                              {checkInTime ? new Date(checkInTime).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : 'Uploaded'}
+                    {[
+                      {
+                        slotType: 'checkin',
+                        label: 'Check-in Selfie',
+                        pendingLabel: 'Pending Check-in Selfie',
+                        isUploaded: isCheckInSelfieUploaded,
+                        uploadedSrc: checkInSelfie,
+                        uploadedAt: checkInTime
+                      },
+                      {
+                        slotType: 'checkout',
+                        label: 'Check-out Selfie',
+                        pendingLabel: 'Pending Check-out Selfie',
+                        isUploaded: isCheckOutSelfieUploaded,
+                        uploadedSrc: checkOutSelfie,
+                        uploadedAt: checkOutTime
+                      }
+                    ].map((slot) => (
+                      <div key={slot.slotType} style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                        {slot.isUploaded && slot.uploadedSrc ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                            <div style={{ width: '100%', maxWidth: '300px', borderRadius: '16px', overflow: 'hidden', border: '2px solid #e2e8f0', aspectRatio: '4/3' }}>
+                              <img src={slot.uploadedSrc} alt={slot.label} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                            </div>
+                            <span style={{ fontSize: '14px', fontWeight: 600, color: '#475569', textAlign: 'center' }}>
+                              {slot.label} <br />
+                              <span style={{ fontSize: '12px', color: '#94a3b8' }}>
+                                {slot.uploadedAt ? new Date(slot.uploadedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : 'Uploaded'}
+                              </span>
                             </span>
-                          </span>
-                        </div>
-                      ) : (selfieType === 'checkin' ? (
-                        <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px', width: '100%' }}>
-                          {cameraError ? (
-                            <div style={{ padding: '20px', background: '#fee2e2', color: '#b91c1c', borderRadius: '12px', fontSize: '14px', border: '1px solid #fecaca', width: '100%', maxWidth: '400px' }}>
-                              {cameraError}
-                            </div>
-                          ) : !selfieImage ? (
-                            <div style={{ position: 'relative', width: '100%', maxWidth: '400px', borderRadius: '16px', overflow: 'hidden', backgroundColor: '#0f172a', aspectRatio: '4/3' }}>
-                              <video
-                                ref={videoRef}
-                                autoPlay
-                                playsInline
-                                muted
-                                style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scaleX(-1)' }}
-                                onCanPlay={() => {
-                                  setTimeout(() => {
-                                    if (videoRef.current && canvasRef.current) {
-                                      const context = canvasRef.current.getContext('2d');
-                                      context.translate(canvasRef.current.width, 0);
-                                      context.scale(-1, 1);
-                                      context.drawImage(videoRef.current, 0, 0, canvasRef.current.width, canvasRef.current.height);
-                                      const imgData = canvasRef.current.toDataURL('image/png');
-                                      setSelfieImage(imgData);
-                                      if (videoRef.current.srcObject) {
-                                        videoRef.current.srcObject.getTracks().forEach(track => track.stop());
-                                      }
-                                    }
-                                  }, 3000);
-                                }}
-                              />
-                              <div style={{ position: 'absolute', bottom: '16px', left: '0', right: '0', textAlign: 'center', color: 'white', fontWeight: 'bold', textShadow: '0px 2px 4px rgba(0,0,0,0.8)' }}>
-                                Capturing in 3 seconds...
-                              </div>
-                              <canvas ref={canvasRef} width={640} height={480} style={{ display: 'none' }} />
-                            </div>
-                          ) : (
-                            <div style={{ position: 'relative', width: '100%', maxWidth: '400px', borderRadius: '16px', overflow: 'hidden', border: '2px solid #e2e8f0', aspectRatio: '4/3' }}>
-                              <img src={selfieImage} alt="Captured Selfie" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                            </div>
-                          )}
-
-                          {selfieImage && (
-                            <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'center', gap: '12px' }}>
-                              <button
-                                onClick={() => {
-                                  setSelfieImage(null);
-                                  navigator.mediaDevices.getUserMedia({ video: true })
-                                    .then(stream => {
-                                      if (videoRef.current) videoRef.current.srcObject = stream;
-                                    })
-                                    .catch(err => {
-                                      console.error("Camera access error:", err);
-                                      setCameraError("Failed to access camera.");
-                                    });
-                                }}
-                                style={{
-                                  padding: '10px 20px', borderRadius: '12px', fontSize: '14px', fontWeight: 600,
-                                  background: 'white', color: '#475569', border: '1px solid #cbd5e1', cursor: 'pointer', transition: 'all 0.2s ease'
-                                }}
-                              >
-                                Retake
-                              </button>
-                              <button
-                                disabled={isUploadingSelfie}
-                                onClick={() => {
-                                  setIsUploadingSelfie(true);
-                                  api.post('/attendance/upload-selfie', { image: selfieImage, type: selfieType, location: cachedLocation })
-                                    .then(response => {
-                                      setCheckInSelfie(selfieImage);
-                                      setIsCheckInSelfieUploaded(true);
-                                      setCheckInTime(new Date().toISOString());
-                                      setSelfieImage(null);
-                                      setShowSelfieModal(false);
-                                      setIsUploadingSelfie(false);
-                                    })
-                                    .catch(err => {
-                                      console.error('Error uploading selfie:', err);
-                                      alert(getAttendanceErrorMessage(err, 'Unable to upload your selfie right now. Please try again.'));
-                                      setIsUploadingSelfie(false);
-                                    });
-                                }}
-                                style={{
-                                  padding: '10px 20px', borderRadius: '12px', fontSize: '14px', fontWeight: 600,
-                                  background: '#0ea5e9', color: 'white', border: 'none', cursor: isUploadingSelfie ? 'not-allowed' : 'pointer', transition: 'all 0.2s ease', boxShadow: '0 4px 12px rgba(14, 165, 233, 0.2)',
-                                  opacity: isUploadingSelfie ? 0.7 : 1, display: 'flex', alignItems: 'center', gap: '8px'
-                                }}
-                              >
-                                {isUploadingSelfie ? <><Loader2 size={14} className="spin-animation" /> Uploading...</> : 'Upload Selfie'}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div style={{ width: '100%', maxWidth: '300px', aspectRatio: '4/3', border: '2px dashed #cbd5e1', borderRadius: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>Pending Check-in Selfie</div>
-                      ))}
-                    </div>
-
-                    {/* RIGHT COLUMN: Check-out */}
-                    <div style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-                      {isCheckOutSelfieUploaded && checkOutSelfie ? (
-                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
-                          <div style={{ width: '100%', maxWidth: '300px', borderRadius: '16px', overflow: 'hidden', border: '2px solid #e2e8f0', aspectRatio: '4/3' }}>
-                            <img src={checkOutSelfie} alt="Check-out Selfie" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                           </div>
-                          <span style={{ fontSize: '14px', fontWeight: 600, color: '#475569', textAlign: 'center' }}>
-                            Check-out Selfie <br />
-                            <span style={{ fontSize: '12px', color: '#94a3b8' }}>
-                              {checkOutTime ? new Date(checkOutTime).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : 'Uploaded'}
-                            </span>
-                          </span>
-                        </div>
-                      ) : (selfieType === 'checkout' ? (
-                        <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px', width: '100%' }}>
-                          {cameraError ? (
-                            <div style={{ padding: '20px', background: '#fee2e2', color: '#b91c1c', borderRadius: '12px', fontSize: '14px', border: '1px solid #fecaca', width: '100%', maxWidth: '400px' }}>
-                              {cameraError}
-                            </div>
-                          ) : !selfieImage ? (
-                            <div style={{ position: 'relative', width: '100%', maxWidth: '400px', borderRadius: '16px', overflow: 'hidden', backgroundColor: '#0f172a', aspectRatio: '4/3' }}>
-                              <video
-                                ref={videoRef}
-                                autoPlay
-                                playsInline
-                                muted
-                                style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scaleX(-1)' }}
-                                onCanPlay={() => {
-                                  setTimeout(() => {
-                                    if (videoRef.current && canvasRef.current) {
-                                      const context = canvasRef.current.getContext('2d');
-                                      context.translate(canvasRef.current.width, 0);
-                                      context.scale(-1, 1);
-                                      context.drawImage(videoRef.current, 0, 0, canvasRef.current.width, canvasRef.current.height);
-                                      const imgData = canvasRef.current.toDataURL('image/png');
-                                      setSelfieImage(imgData);
-                                      if (videoRef.current.srcObject) {
-                                        videoRef.current.srcObject.getTracks().forEach(track => track.stop());
-                                      }
-                                    }
-                                  }, 3000);
-                                }}
-                              />
-                              <div style={{ position: 'absolute', bottom: '16px', left: '0', right: '0', textAlign: 'center', color: 'white', fontWeight: 'bold', textShadow: '0px 2px 4px rgba(0,0,0,0.8)' }}>
-                                Capturing in 3 seconds...
+                        ) : (selfieType === slot.slotType ? (
+                          <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px', width: '100%' }}>
+                            {cameraError ? (
+                              <div style={{ padding: '20px', background: '#fee2e2', color: '#b91c1c', borderRadius: '12px', fontSize: '14px', border: '1px solid #fecaca', width: '100%', maxWidth: '400px' }}>
+                                {cameraError}
                               </div>
-                              <canvas ref={canvasRef} width={640} height={480} style={{ display: 'none' }} />
-                            </div>
-                          ) : (
-                            <div style={{ position: 'relative', width: '100%', maxWidth: '400px', borderRadius: '16px', overflow: 'hidden', border: '2px solid #e2e8f0', aspectRatio: '4/3' }}>
-                              <img src={selfieImage} alt="Captured Selfie" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                            </div>
-                          )}
+                            ) : !selfieImage ? (
+                              <div style={{ position: 'relative', width: '100%', maxWidth: '400px', borderRadius: '16px', overflow: 'hidden', backgroundColor: '#0f172a', aspectRatio: '4/3' }}>
+                                <video
+                                  ref={videoRef}
+                                  autoPlay
+                                  playsInline
+                                  muted
+                                  style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scaleX(-1)' }}
+                                  onCanPlay={scheduleSelfieAutoCapture}
+                                />
+                                <div style={{ position: 'absolute', bottom: '12px', left: '0', right: '0', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                                  <span style={{ color: 'white', fontWeight: 'bold', fontSize: '13px', textShadow: '0px 2px 4px rgba(0,0,0,0.8)' }}>
+                                    Capturing automatically...
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={captureSelfieFrame}
+                                    style={{
+                                      padding: '6px 14px', borderRadius: '999px', fontSize: '12px', fontWeight: 600,
+                                      background: '#0ea5e9', color: 'white', border: 'none', cursor: 'pointer',
+                                      boxShadow: '0 2px 8px rgba(0,0,0,0.35)'
+                                    }}
+                                  >
+                                    Capture Now
+                                  </button>
+                                </div>
+                                <canvas ref={canvasRef} width={480} height={360} style={{ display: 'none' }} />
+                              </div>
+                            ) : (
+                              <div style={{ position: 'relative', width: '100%', maxWidth: '400px', borderRadius: '16px', overflow: 'hidden', border: '2px solid #e2e8f0', aspectRatio: '4/3' }}>
+                                <img src={selfieImage} alt="Captured Selfie" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                              </div>
+                            )}
 
-                          {selfieImage && (
-                            <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'center', gap: '12px' }}>
-                              <button
-                                onClick={() => {
-                                  setSelfieImage(null);
-                                  navigator.mediaDevices.getUserMedia({ video: true })
-                                    .then(stream => {
-                                      if (videoRef.current) videoRef.current.srcObject = stream;
-                                    })
-                                    .catch(err => {
-                                      console.error("Camera access error:", err);
-                                      setCameraError("Failed to access camera.");
-                                    });
-                                }}
-                                style={{
-                                  padding: '10px 20px', borderRadius: '12px', fontSize: '14px', fontWeight: 600,
-                                  background: 'white', color: '#475569', border: '1px solid #cbd5e1', cursor: 'pointer', transition: 'all 0.2s ease'
-                                }}
-                              >
-                                Retake
-                              </button>
-                              <button
-                                disabled={isUploadingSelfie}
-                                onClick={() => {
-                                  setIsUploadingSelfie(true);
-                                  api.post('/attendance/upload-selfie', { image: selfieImage, type: selfieType, location: cachedLocation })
-                                    .then(response => {
-                                      setCheckOutSelfie(selfieImage);
-                                      setIsCheckOutSelfieUploaded(true);
-                                      setCheckOutTime(new Date().toISOString());
-                                      setSelfieImage(null);
-                                      setShowSelfieModal(false);
-                                      setIsUploadingSelfie(false);
-                                    })
-                                    .catch(err => {
-                                      console.error('Error uploading selfie:', err);
-                                      alert(getAttendanceErrorMessage(err, 'Unable to upload your selfie right now. Please try again.'));
-                                      setIsUploadingSelfie(false);
-                                    });
-                                }}
-                                style={{
-                                  padding: '10px 20px', borderRadius: '12px', fontSize: '14px', fontWeight: 600,
-                                  background: '#0ea5e9', color: 'white', border: 'none', cursor: isUploadingSelfie ? 'not-allowed' : 'pointer', transition: 'all 0.2s ease', boxShadow: '0 4px 12px rgba(14, 165, 233, 0.2)',
-                                  opacity: isUploadingSelfie ? 0.7 : 1, display: 'flex', alignItems: 'center', gap: '8px'
-                                }}
-                              >
-                                {isUploadingSelfie ? <><Loader2 size={14} className="spin-animation" /> Uploading...</> : 'Upload Selfie'}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div style={{ width: '100%', maxWidth: '300px', aspectRatio: '4/3', border: '2px dashed #cbd5e1', borderRadius: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>Pending Check-out Selfie</div>
-                      ))}
-                    </div>
+                            {selfieImage && (
+                              <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'center', gap: '12px' }}>
+                                <button
+                                  type="button"
+                                  onClick={handleRetakeSelfie}
+                                  style={{
+                                    padding: '10px 20px', borderRadius: '12px', fontSize: '14px', fontWeight: 600,
+                                    background: 'white', color: '#475569', border: '1px solid #cbd5e1', cursor: 'pointer', transition: 'all 0.2s ease'
+                                  }}
+                                >
+                                  Retake
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isUploadingSelfie}
+                                  onClick={handleUploadSelfie}
+                                  style={{
+                                    padding: '10px 20px', borderRadius: '12px', fontSize: '14px', fontWeight: 600,
+                                    background: '#0ea5e9', color: 'white', border: 'none', cursor: isUploadingSelfie ? 'not-allowed' : 'pointer', transition: 'all 0.2s ease', boxShadow: '0 4px 12px rgba(14, 165, 233, 0.2)',
+                                    opacity: isUploadingSelfie ? 0.7 : 1, display: 'flex', alignItems: 'center', gap: '8px'
+                                  }}
+                                >
+                                  {isUploadingSelfie ? <><Loader2 size={14} className="spin-animation" /> Uploading...</> : 'Upload Selfie'}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div style={{ width: '100%', maxWidth: '300px', aspectRatio: '4/3', border: '2px dashed #cbd5e1', borderRadius: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>{slot.pendingLabel}</div>
+                        ))}
+                      </div>
+                    ))}
                   </div>
                 </section>
               )}

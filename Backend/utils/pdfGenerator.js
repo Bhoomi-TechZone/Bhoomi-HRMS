@@ -170,7 +170,8 @@ const generateSalaryReceiptPDF = async (payroll) => {
             const absentDays = Number(payroll.workingDays?.absent) || 0;
             const halfDays = Number(payroll.workingDays?.halfDay ?? payroll.workingDays?.halfDays) || 0;
             const lopDays = absentDays + (halfDays * 0.5);
-            const paidDays = Math.max(0, 30 - lopDays);
+            const eligibleTotalDays = Math.min(30, Number(payroll.workingDays?.total) || 30);
+            const paidDays = Math.max(0, eligibleTotalDays - lopDays);
             const bankAcc = employee.accountNumber || '—';
 
             const lopDaysDisplay = Number.isInteger(lopDays) ? `${lopDays} Days` : `${lopDays.toFixed(1)} Days`;
@@ -272,15 +273,58 @@ const generateSalaryReceiptPDF = async (payroll) => {
             const customAdditions = customComponents.filter(c => (c.type || '').toLowerCase() === 'addition' && Number(c.amount) > 0);
             const customDeductions = customComponents.filter(c => (c.type || '').toLowerCase() === 'deduction' && Number(c.amount) > 0);
 
-            const earningsItems = [
-                ['Basic Salary', basicSal],
-                ['House Rent Allowance (HRA)', hra],
-                ['Conveyance Allowance', conveyance],
-                ['Food Allowance', food]
-            ];
-            if (da > 0) earningsItems.push(['Dearness Allowance (DA)', da]);
-            if (medical > 0) earningsItems.push(['Medical Allowance', medical]);
-            if (otherAllowance > 0) earningsItems.push(['Other Allowance', otherAllowance]);
+            const obsPeriod = payroll.observationPeriod;
+            const obsEnabled = Boolean(obsPeriod?.enabled && Number(obsPeriod?.days) > 0);
+            const fullGrossAmt = basicSal + hra + conveyance + food + da + medical + otherAllowance;
+            const perDayRate = fullGrossAmt > 0 ? (fullGrossAmt / 30) : 0;
+            const obsDaysCount = obsEnabled ? Math.min(30, Number(obsPeriod.days) || 0) : 0;
+            const obsPerDay = obsEnabled ? Math.max(0, Number(obsPeriod.perDayAmount) || 0) : 0;
+            const obsEarnedPay = Number((obsDaysCount * obsPerDay).toFixed(2));
+            const restRegDaysCount = Math.max(0, 30 - obsDaysCount);
+            const restRegPay = Number((restRegDaysCount * perDayRate).toFixed(2));
+            const fmtShortDate = (str) => {
+                if (!str) return '';
+                const parts = String(str).split('-').map(Number);
+                if (parts.length !== 3 || parts.some(isNaN)) return str;
+                return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'UTC' });
+            };
+            const obsRangeLabel = (obsPeriod?.startDate && obsPeriod?.endDate)
+                ? `${fmtShortDate(obsPeriod.startDate)} - ${fmtShortDate(obsPeriod.endDate)}: `
+                : '';
+
+            const earningsItems = [];
+            if (obsEnabled) {
+                // 1. Show Observation Period first with date range, days, daily rate & total amount
+                earningsItems.push([`Observation (${obsRangeLabel}${obsDaysCount}d x Rs.${obsPerDay}/d)`, obsEarnedPay]);
+
+                // 2. Show Basic Salary, HRA, Conveyance, Food, etc. prorated for Rest Days as previous on salary slip
+                const restRatio = restRegDaysCount / 30;
+                const restComponents = [
+                    { label: `Basic Salary (${restRegDaysCount}d)`, val: Number((basicSal * restRatio).toFixed(2)) },
+                    { label: `House Rent Allowance (HRA)`, val: Number((hra * restRatio).toFixed(2)) },
+                    { label: `Conveyance Allowance`, val: Number((conveyance * restRatio).toFixed(2)) },
+                    { label: `Food Allowance`, val: Number((food * restRatio).toFixed(2)) }
+                ];
+                if (da > 0) restComponents.push({ label: 'Dearness Allowance (DA)', val: Number((da * restRatio).toFixed(2)) });
+                if (medical > 0) restComponents.push({ label: 'Medical Allowance', val: Number((medical * restRatio).toFixed(2)) });
+                if (otherAllowance > 0) restComponents.push({ label: 'Other Allowance', val: Number((otherAllowance * restRatio).toFixed(2)) });
+
+                // Reconcile any 0.01 rounding delta on Basic Salary so displayed rest rows sum exactly to restRegPay
+                const restSum = Number(restComponents.reduce((s, r) => s + r.val, 0).toFixed(2));
+                const diff = Number((restRegPay - restSum).toFixed(2));
+                if (Math.abs(diff) > 0 && Math.abs(diff) <= 1 && restComponents.length > 0) {
+                    restComponents[0].val = Number((restComponents[0].val + diff).toFixed(2));
+                }
+                restComponents.forEach(r => earningsItems.push([r.label, r.val]));
+            } else {
+                earningsItems.push(['Basic Salary', basicSal]);
+                earningsItems.push(['House Rent Allowance (HRA)', hra]);
+                earningsItems.push(['Conveyance Allowance', conveyance]);
+                earningsItems.push(['Food Allowance', food]);
+                if (da > 0) earningsItems.push(['Dearness Allowance (DA)', da]);
+                if (medical > 0) earningsItems.push(['Medical Allowance', medical]);
+                if (otherAllowance > 0) earningsItems.push(['Other Allowance', otherAllowance]);
+            }
             earningsItems.push(['Additional Bonus', bonus]);
             customAdditions.forEach(c => {
                 const label = `${c.title}${c.remarks ? ' (' + c.remarks + ')' : ''}`;
@@ -288,11 +332,11 @@ const generateSalaryReceiptPDF = async (payroll) => {
             });
 
             // Deductions Rows: Penalty, LOP, PF, ESI, Tax, Loan/Advance, Other
-            const fullGrossAmt = basicSal + hra + conveyance + food + da + medical + otherAllowance;
-            const perDayRate = fullGrossAmt > 0 ? (fullGrossAmt / 30) : 0;
-            // Accurate LOP: strictly calculated on actual unpaid days (0.5 for half day = half day salary)
+            // When observationPeriod is active, use server-calculated date-split LOP (obsUnpaid*obsPerDay + restUnpaid*perDayRate)
             const calculatedLopAmt = lopDays > 0 ? Number((lopDays * perDayRate).toFixed(2)) : 0;
-            const lopDeduction = (lopDays !== undefined && lopDays !== null) ? calculatedLopAmt : (Number(deductions.lossOfPay) || 0);
+            const lopDeduction = obsEnabled
+                ? (Number(deductions.lossOfPay) || 0)
+                : ((lopDays !== undefined && lopDays !== null) ? calculatedLopAmt : (Number(deductions.lossOfPay) || 0));
 
             // Penalty only includes actual late deductions, goal deductions, or manual penalty (NOT half-days, which are LOP)
             const manualPenalty = Number(deductions.penalty) || 0;
@@ -317,9 +361,15 @@ const generateSalaryReceiptPDF = async (payroll) => {
                 if (!otherDed && sDed.other) otherDed = Number(sDed.other) || 0;
             }
 
+            const obsLopAmt = obsEnabled ? (Number(obsPeriod.lopAmount) || 0) : 0;
+            const regLopAmt = obsEnabled ? Math.max(0, Number((lopDeduction - obsLopAmt).toFixed(2))) : lopDeduction;
+            const lopLabel = (obsEnabled && lopDeduction > 0)
+                ? `Loss of Pay (Obs: Rs.${obsLopAmt.toFixed(0)} + Reg: Rs.${regLopAmt.toFixed(0)})`
+                : 'Loss of Pay (LOP)';
+
             const deductionItems = [
                 ['Penalty', totalPenalty, totalPenalty > 0],
-                ['Loss of Pay (LOP)', lopDeduction, lopDeduction > 0]
+                [lopLabel, lopDeduction, lopDeduction > 0]
             ];
             if (pf > 0) deductionItems.push(['Provident Fund (PF)', pf, false]);
             if (esi > 0) deductionItems.push(['Employee State Insurance (ESI)', esi, false]);
@@ -366,7 +416,8 @@ const generateSalaryReceiptPDF = async (payroll) => {
             // Total Earnings & Total Deductions Summary Row
             const customAdditionsTotal = customAdditions.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
             const customDeductionsTotal = customDeductions.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
-            const totalEarnings = fullGrossAmt + bonus + customAdditionsTotal;
+            const basePeriodEarnings = obsEnabled ? (obsEarnedPay + restRegPay) : fullGrossAmt;
+            const totalEarnings = basePeriodEarnings + bonus + customAdditionsTotal;
             const totalDeductions = totalPenalty + lopDeduction + pf + esi + tax + loan + advance + otherDed + customDeductionsTotal;
             const netPayable = Math.max(0, Number((totalEarnings - totalDeductions).toFixed(2)));
 

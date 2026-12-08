@@ -749,6 +749,137 @@ function Payroll() {
     }
   };
 
+  // Observation Period Helpers: count days within that payroll's month/year and split paid days into observation + rest days
+  const calculateObservationPeriodStats = (startDateStr, endDateStr, perDayRaw, targetMonth, targetYear) => {
+    const hasPerDayInput = perDayRaw !== '' && perDayRaw !== null && perDayRaw !== undefined;
+    const perDayAmount = parseFloat(perDayRaw);
+    const validPerDay = hasPerDayInput && !isNaN(perDayAmount) && perDayAmount >= 0 ? perDayAmount : null;
+    const hasDates = Boolean(startDateStr && endDateStr);
+    if (!hasDates) {
+      return { hasDates: false, invalidRange: false, totalSelectedDays: 0, monthDays: 0, perDayAmount: validPerDay ?? 0, hasValidPerDay: validPerDay !== null, calculatedAmount: 0 };
+    }
+    const parseUtc = (str) => {
+      const parts = String(str).split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return null;
+      return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+    };
+    const startUtc = parseUtc(startDateStr);
+    const endUtc = parseUtc(endDateStr);
+    if (startUtc === null || endUtc === null || endUtc < startUtc) {
+      return { hasDates: true, invalidRange: true, totalSelectedDays: 0, monthDays: 0, perDayAmount: validPerDay ?? 0, hasValidPerDay: validPerDay !== null, calculatedAmount: 0 };
+    }
+    const totalSelectedDays = Math.round((endUtc - startUtc) / 86400000) + 1;
+    const m = Number(targetMonth);
+    const y = Number(targetYear);
+    const monthStartUtc = Date.UTC(y, m - 1, 1);
+    const monthEndUtc = Date.UTC(y, m, 0);
+    const overlapStart = Math.max(startUtc, monthStartUtc);
+    const overlapEnd = Math.min(endUtc, monthEndUtc);
+    const monthDays = overlapEnd >= overlapStart ? Math.round((overlapEnd - overlapStart) / 86400000) + 1 : 0;
+    const safePerDay = validPerDay ?? 0;
+    const calculatedAmount = monthDays > 0 && validPerDay !== null ? Number((monthDays * safePerDay).toFixed(2)) : 0;
+    return { hasDates: true, invalidRange: false, totalSelectedDays, monthDays, perDayAmount: safePerDay, hasValidPerDay: validPerDay !== null, calculatedAmount };
+  };
+
+  const formatObsShortDate = (dateStr) => {
+    if (!dateStr) return '';
+    const parts = String(dateStr).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(isNaN)) return dateStr;
+    return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'UTC' });
+  };
+
+  const calculateObservationAdjustedPay = ({
+    fullMonthlyGross,
+    paidDays,
+    unpaidDays = 0,
+    obsEnabled,
+    obsDaysInMonth,
+    obsPerDayAmount,
+    obsStartDate = '',
+    obsEndDate = '',
+    unpaidDates = []
+  }) => {
+    const safeGross = Number(fullMonthlyGross) || 0;
+    const safePaidDays = Math.max(0, Number(paidDays) || 0);
+    const safeUnpaidDays = Math.max(0, Number(unpaidDays) || 0);
+    const totalEligibleDays = Number((safePaidDays + safeUnpaidDays).toFixed(2));
+    const basePerDay = safeGross > 0 ? (safeGross / 30) : 0;
+
+    if (obsEnabled && Number(obsDaysInMonth) > 0) {
+      const obsDays = Math.min(totalEligibleDays > 0 ? totalEligibleDays : 30, Number(obsDaysInMonth) || 0);
+      const obsPerDay = Math.max(0, Number(obsPerDayAmount) || 0);
+      const obsStart = String(obsStartDate || '');
+      const obsEnd = String(obsEndDate || '');
+
+      let obsUnpaidDays = 0;
+      if (obsStart && obsEnd && Array.isArray(unpaidDates) && unpaidDates.length > 0) {
+        const rawObsUnpaid = unpaidDates
+          .filter(u => u && u.date && u.date >= obsStart && u.date <= obsEnd)
+          .reduce((sum, u) => sum + (Number(u.unpaid) || 0), 0);
+        obsUnpaidDays = Math.min(obsDays, Math.min(safeUnpaidDays, Number(rawObsUnpaid.toFixed(2))));
+      } else if (safePaidDays < obsDays) {
+        obsUnpaidDays = Number((obsDays - safePaidDays).toFixed(2));
+      }
+
+      const restUnpaidDays = Math.max(0, Number((safeUnpaidDays - obsUnpaidDays).toFixed(2)));
+      const obsPaidDays = Math.max(0, Number((obsDays - obsUnpaidDays).toFixed(2)));
+      const restTotalDays = Math.max(0, Number((totalEligibleDays - obsDays).toFixed(2)));
+      const restPaidDays = Math.max(0, Number((restTotalDays - restUnpaidDays).toFixed(2)));
+
+      const obsSalary = Number((obsPaidDays * obsPerDay).toFixed(2));
+      const restSalary = Number((restPaidDays * basePerDay).toFixed(2));
+      const earnedSalary = Number((obsSalary + restSalary).toFixed(2));
+
+      const obsLopAmount = Number((obsUnpaidDays * obsPerDay).toFixed(2));
+      const restLopAmount = Number((restUnpaidDays * basePerDay).toFixed(2));
+      const totalLopAmount = Number((obsLopAmount + restLopAmount).toFixed(2));
+
+      const monthlyObsDaysCap = Math.min(30, obsDays);
+      const monthlyRestDays = Math.max(0, 30 - monthlyObsDaysCap);
+      const monthlyAdjustedGross = Number((monthlyObsDaysCap * obsPerDay + monthlyRestDays * basePerDay).toFixed(2));
+
+      return {
+        isApplied: true,
+        effectiveObsDays: obsPaidDays,
+        obsPaidDays,
+        obsUnpaidDays,
+        restTotalDays,
+        restPaidDays,
+        restUnpaidDays,
+        basePerDay,
+        obsPerDay,
+        obsSalary,
+        restSalary,
+        earnedSalary,
+        obsLopAmount,
+        restLopAmount,
+        totalLopAmount,
+        monthlyAdjustedGross
+      };
+    }
+
+    const regularEarned = safeGross > 0 ? Number((safePaidDays * basePerDay).toFixed(2)) : 0;
+    const regularLop = Number((safeUnpaidDays * basePerDay).toFixed(2));
+    return {
+      isApplied: false,
+      effectiveObsDays: 0,
+      obsPaidDays: 0,
+      obsUnpaidDays: 0,
+      restTotalDays: totalEligibleDays,
+      restPaidDays: safePaidDays,
+      restUnpaidDays: safeUnpaidDays,
+      basePerDay,
+      obsPerDay: 0,
+      obsSalary: 0,
+      restSalary: regularEarned,
+      earnedSalary: regularEarned,
+      obsLopAmount: 0,
+      restLopAmount: regularLop,
+      totalLopAmount: regularLop,
+      monthlyAdjustedGross: safeGross
+    };
+  };
+
   // Edit Payroll Handlers
   const handleEditPayrollClick = (payroll) => {
     setActivePayrollMenu(null);
@@ -768,11 +899,12 @@ function Payroll() {
           : 'Employee');
 
     // Attendance and paid days calculation (adjusted for mid-month joining)
-    const presentDays = payroll.attendance?.present || 0;
     const absentDays = payroll.workingDays?.absent || 0;
     const halfDays = payroll.workingDays?.halfDay || 0;
     const unpaidDays = absentDays + (halfDays * 0.5);
-    const eligibleDays = getEligibleDays(selectedYear, selectedMonth, payroll.employee?.joiningDate, payroll.workingDays?.total);
+    const targetMonth = payroll.payPeriod?.month || selectedMonth;
+    const targetYear = payroll.payPeriod?.year || selectedYear;
+    const eligibleDays = getEligibleDays(targetYear, targetMonth, payroll.employee?.joiningDate, payroll.workingDays?.total);
     const paidDays = Math.max(0, eligibleDays - unpaidDays);
 
     const allowances = payroll.salaryDetails?.allowances || {};
@@ -790,13 +922,20 @@ function Payroll() {
     const deductions = payroll.salaryDetails?.deductions || {};
     const totalStdDeductions = (deductions.pf || 0) + (deductions.esi || 0) + (deductions.tax || 0) + (deductions.loan || 0) + (deductions.advance || 0) + (deductions.other || 0);
 
+    const obs = payroll.observationPeriod || {};
+    const existingUnpaidDates = Array.isArray(payroll.attendance?.unpaidDates) ? payroll.attendance.unpaidDates : [];
+    const empObjectId = payroll.employee?._id || payroll.employee || payroll.employeeId?._id;
+
     setEditPayrollData({
       id: payroll._id,
+      month: targetMonth,
+      year: targetYear,
       employeeName: empName,
       basicSalary: basicSalary,
       fullMonthlyGross: fullMonthlyGross,
       paidDays: paidDays,
       unpaidDays: unpaidDays,
+      unpaidDates: existingUnpaidDates,
       paidDaysSalary: paidDaysSalary,
       lopAmount: lopAmount,
       bonus: payroll.salaryDetails?.bonus || 0,
@@ -807,9 +946,38 @@ function Payroll() {
       newTitle: '',
       newType: 'Addition',
       newAmount: '',
-      newRemarks: ''
+      newRemarks: '',
+      observationPeriodEnabled: Boolean(obs.enabled),
+      observationStartDate: obs.startDate || '',
+      observationEndDate: obs.endDate || '',
+      observationPerDayAmount: obs.enabled && obs.perDayAmount !== undefined && obs.perDayAmount !== null ? String(obs.perDayAmount) : ''
     });
     setShowEditPayrollModal(true);
+
+    // Sync live attendance breakdown for non-paid payrolls so Edit modal matches Attendance Details & Salary Slip 100%
+    if (payroll.status !== 'paid' && empObjectId) {
+      api.get(`/payroll/detailed-attendance/${empObjectId}?month=${targetMonth}&year=${targetYear}`)
+        .then(res => {
+          const data = res.data;
+          if (!data) return;
+          const fetchedUnpaidDates = Array.isArray(data.unpaidDates) ? data.unpaidDates : [];
+          const summary = data.summary || {};
+          const liveUnpaid = Number(((Number(summary.absentDays) || 0) + (Number(summary.unpaidLeaveDays) || 0) + ((Number(summary.halfDays) || 0) * 0.5)).toFixed(1));
+          const livePaid = Math.max(0, Number((eligibleDays - liveUnpaid).toFixed(1)));
+          const livePaidSalary = fullMonthlyGross > 0 ? Number((livePaid * perDaySalary).toFixed(2)) : paidDaysSalary;
+          const liveLop = liveUnpaid > 0 ? Number((liveUnpaid * perDaySalary).toFixed(2)) : 0;
+
+          setEditPayrollData(prev => (prev && prev.id === payroll._id ? {
+            ...prev,
+            unpaidDates: fetchedUnpaidDates,
+            unpaidDays: liveUnpaid,
+            paidDays: livePaid,
+            paidDaysSalary: livePaidSalary,
+            lopAmount: liveLop
+          } : prev));
+        })
+        .catch(() => { /* fallback silently if attendance breakdown unavailable */ });
+    }
   };
 
   const handleAddCustomComponent = () => {
@@ -853,7 +1021,36 @@ function Payroll() {
 
   const handleSaveEditPayroll = async () => {
     try {
-      // Auto-include pending input component if user filled in title & amount but didn't click "+ Add Component" before clicking "Save Changes"
+      let observationPeriodPayload = { enabled: false, startDate: '', endDate: '', perDayAmount: 0 };
+      if (editPayrollData.observationPeriodEnabled) {
+        const obsStats = calculateObservationPeriodStats(
+          editPayrollData.observationStartDate,
+          editPayrollData.observationEndDate,
+          editPayrollData.observationPerDayAmount,
+          editPayrollData.month || selectedMonth,
+          editPayrollData.year || selectedYear
+        );
+        if (!obsStats.hasDates || obsStats.invalidRange) {
+          alert('Please select a valid observation period date range (From Date and To Date)');
+          return;
+        }
+        if (obsStats.monthDays <= 0) {
+          alert('Selected observation date range has 0 days in this payroll month');
+          return;
+        }
+        if (!obsStats.hasValidPerDay || obsStats.perDayAmount < 0) {
+          alert('Please enter a valid Observation Amount Per Day (0 or greater)');
+          return;
+        }
+        observationPeriodPayload = {
+          enabled: true,
+          startDate: editPayrollData.observationStartDate,
+          endDate: editPayrollData.observationEndDate,
+          perDayAmount: obsStats.perDayAmount
+        };
+      }
+
+      // Auto-include pending input component if user filled in title & amount before clicking "Save Changes"
       let componentsToSave = [...(editPayrollData.customComponents || [])];
       const pendingTitle = (editPayrollData.newTitle || '').trim();
       const pendingAmount = parseFloat(editPayrollData.newAmount);
@@ -870,6 +1067,7 @@ function Payroll() {
         bonus: editPayrollData.bonus,
         penalty: editPayrollData.penalty,
         customComponents: componentsToSave,
+        observationPeriod: observationPeriodPayload,
         remarks: (editPayrollData.newRemarks || '').trim()
       });
       setShowEditPayrollModal(false);
@@ -3159,8 +3357,24 @@ function Payroll() {
                       const comps = Array.isArray(payroll.customComponents) ? payroll.customComponents : [];
                       const customAdditions = comps.filter(c => (c.type || '').toLowerCase() === 'addition').reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
                       const customDeductions = comps.filter(c => (c.type || '').toLowerCase() === 'deduction').reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
-                      const displayGross = Number((fullGross + customAdditions).toFixed(2));
-                      const netSalary = Number((earnedGross + (payroll.salaryDetails?.bonus || 0) + customAdditions - totalStdDeductions - totalPenalties - customDeductions).toFixed(2));
+                      const obsPeriod = payroll.observationPeriod;
+                      const obsSplitCalc = calculateObservationAdjustedPay({
+                        fullMonthlyGross: fullGross,
+                        paidDays,
+                        unpaidDays,
+                        obsEnabled: Boolean(obsPeriod?.enabled),
+                        obsDaysInMonth: obsPeriod?.days || 0,
+                        obsPerDayAmount: obsPeriod?.perDayAmount || 0,
+                        obsStartDate: obsPeriod?.startDate || '',
+                        obsEndDate: obsPeriod?.endDate || '',
+                        unpaidDates: payroll.attendance?.unpaidDates || []
+                      });
+                      const effectiveLopForRow = obsSplitCalc.isApplied
+                        ? (Number(payroll.salaryDetails?.deductions?.lossOfPay) || obsSplitCalc.totalLopAmount)
+                        : lopAmount;
+                      const effectiveEarnedGross = fullGross > 0 ? obsSplitCalc.earnedSalary : earnedGross;
+                      const displayGross = Number((obsSplitCalc.monthlyAdjustedGross + customAdditions).toFixed(2));
+                      const netSalary = Number(Math.max(0, effectiveEarnedGross + (payroll.salaryDetails?.bonus || 0) + customAdditions - totalStdDeductions - totalPenalties - customDeductions).toFixed(2));
 
                       const processedBy = (() => {
                         const pb = payroll.processedBy;
@@ -3264,13 +3478,18 @@ function Payroll() {
                             <span style={{ color: '#0f172a', fontWeight: 700, fontSize: '11px' }}>
                               {formatCurrency(displayGross)}
                             </span>
+                            {obsSplitCalc.isApplied && (
+                              <div style={{ fontSize: '9.5px', fontWeight: 700, color: '#0369a1', marginTop: '1px', whiteSpace: 'nowrap' }}>
+                                Obs ({formatObsShortDate(obsPeriod.startDate)}–{formatObsShortDate(obsPeriod.endDate)}): {obsSplitCalc.obsPaidDays}d × {formatCurrency(obsSplitCalc.obsPerDay)} = {formatCurrency(obsSplitCalc.obsSalary)}
+                              </div>
+                            )}
                             {customAdditions > 0 && (
                               <div style={{ fontSize: '9.5px', fontWeight: 700, color: '#16a34a', marginTop: '1px' }}>
                                 +{formatCurrency(customAdditions)}
                               </div>
                             )}
                           </td>
-                          <td><span style={{ color: lopAmount > 0 ? '#ef4444' : '#94a3b8', fontWeight: 700, fontSize: '11px' }}>{lopAmount > 0 ? formatCurrency(lopAmount) : '—'}</span></td>
+                          <td><span style={{ color: effectiveLopForRow > 0 ? '#ef4444' : '#94a3b8', fontWeight: 700, fontSize: '11px' }}>{effectiveLopForRow > 0 ? formatCurrency(effectiveLopForRow) : '—'}</span></td>
                           <td>
                             <span style={{
                               display: 'inline-flex',
@@ -5496,6 +5715,33 @@ function Payroll() {
           let customAdditionsTotal = customAdditions.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
           let customDeductionsTotal = customDeductions.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
 
+          const targetMonthLabel = months.find(m => m.value === (editPayrollData.month || selectedMonth))?.label || 'Selected Month';
+          const targetYearLabel = editPayrollData.year || selectedYear;
+          const obsStats = editPayrollData.observationPeriodEnabled
+            ? calculateObservationPeriodStats(
+                editPayrollData.observationStartDate,
+                editPayrollData.observationEndDate,
+                editPayrollData.observationPerDayAmount,
+                editPayrollData.month || selectedMonth,
+                editPayrollData.year || selectedYear
+              )
+            : null;
+          const obsSplitCalc = calculateObservationAdjustedPay({
+            fullMonthlyGross: editPayrollData.fullMonthlyGross || 0,
+            paidDays: editPayrollData.paidDays ?? 30,
+            unpaidDays: editPayrollData.unpaidDays || 0,
+            obsEnabled: Boolean(editPayrollData.observationPeriodEnabled && obsStats && !obsStats.invalidRange && obsStats.monthDays > 0 && obsStats.hasValidPerDay),
+            obsDaysInMonth: obsStats ? obsStats.monthDays : 0,
+            obsPerDayAmount: obsStats ? obsStats.perDayAmount : 0,
+            obsStartDate: editPayrollData.observationStartDate || '',
+            obsEndDate: editPayrollData.observationEndDate || '',
+            unpaidDates: editPayrollData.unpaidDates || []
+          });
+
+          const effectiveModalLop = obsSplitCalc.isApplied
+            ? obsSplitCalc.totalLopAmount
+            : (Number(editPayrollData.lopAmount) || 0);
+
           // If user filled in the input fields, include in live preview as well
           const pendingAmt = parseFloat(editPayrollData.newAmount);
           const hasPendingComp = !isNaN(pendingAmt) && pendingAmt > 0 && !!editPayrollData.newTitle?.trim();
@@ -5507,12 +5753,14 @@ function Payroll() {
             }
           }
 
-          const paidDaysSal = Number(editPayrollData.paidDaysSalary) || 0;
+          const paidDaysSal = obsSplitCalc.isApplied
+            ? obsSplitCalc.earnedSalary
+            : (Number(editPayrollData.paidDaysSalary) || 0);
           const bonusAmt = Number(editPayrollData.bonus) || 0;
           const penaltyAmt = Number(editPayrollData.penalty) || 0;
           const stdDed = Number(editPayrollData.totalStdDeductions) || 0;
 
-          // Net Salary is Paid Days Salary + Bonus + Custom Additions - Penalty - Custom Deductions - Std Deductions
+          // Net Salary is (Observation Days + Rest Days) Paid Salary + Bonus + Custom Additions - Penalty - Custom Deductions - Std Deductions
           const netSalaryPreview = Math.max(0, Number((paidDaysSal + bonusAmt + customAdditionsTotal - penaltyAmt - customDeductionsTotal - stdDed).toFixed(2)));
 
           return (
@@ -5543,14 +5791,18 @@ function Payroll() {
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                           <span className="struct-section-lbl" style={{ margin: 0, padding: 0, border: 'none', fontSize: '10.5px', color: '#64748b' }}>PAID DAYS SALARY</span>
                           <span style={{ fontSize: '10.5px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: '#dcfce7', color: '#15803d' }}>
-                            {editPayrollData.paidDays ?? 30}d Paid
+                            {obsSplitCalc.isApplied
+                              ? `${obsSplitCalc.effectiveObsDays}d Obs + ${obsSplitCalc.restPaidDays}d Reg`
+                              : `${editPayrollData.paidDays ?? 30}d Paid`}
                           </span>
                         </div>
                         <div style={{ fontSize: '18px', fontWeight: 800, color: '#0f172a' }}>
-                          {formatCurrency(editPayrollData.paidDaysSalary || 0)}
+                          {formatCurrency(paidDaysSal)}
                         </div>
-                        <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '6px' }}>
-                          Monthly Gross: {formatCurrency(editPayrollData.fullMonthlyGross || 0)}
+                        <div style={{ fontSize: '11px', color: '#64748b', marginTop: '6px' }}>
+                          {obsSplitCalc.isApplied
+                            ? `Obs (${formatObsShortDate(editPayrollData.observationStartDate)}–${formatObsShortDate(editPayrollData.observationEndDate)}): ${formatCurrency(obsSplitCalc.obsSalary)} + Rest: ${formatCurrency(obsSplitCalc.restSalary)}`
+                            : `Monthly Gross: ${formatCurrency(editPayrollData.fullMonthlyGross || 0)}`}
                         </div>
                       </div>
 
@@ -5559,14 +5811,21 @@ function Payroll() {
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                           <span className="struct-section-lbl" style={{ margin: 0, padding: 0, border: 'none', fontSize: '10.5px', color: '#64748b' }}>LOSS OF PAY (LOP)</span>
                           <span style={{ fontSize: '10.5px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: (editPayrollData.unpaidDays > 0) ? '#fee2e2' : '#f1f5f9', color: (editPayrollData.unpaidDays > 0) ? '#b91c1c' : '#64748b' }}>
-                            {editPayrollData.unpaidDays > 0 ? `${editPayrollData.unpaidDays}d Unpaid` : '0d'}
+                            {obsSplitCalc.isApplied && editPayrollData.unpaidDays > 0
+                              ? [
+                                  obsSplitCalc.obsUnpaidDays > 0 ? `${obsSplitCalc.obsUnpaidDays}d Obs` : null,
+                                  obsSplitCalc.restUnpaidDays > 0 ? `${obsSplitCalc.restUnpaidDays}d Reg` : null
+                                ].filter(Boolean).join(' + ')
+                              : (editPayrollData.unpaidDays > 0 ? `${editPayrollData.unpaidDays}d Unpaid` : '0d')}
                           </span>
                         </div>
-                        <div style={{ fontSize: '18px', fontWeight: 800, color: (editPayrollData.lopAmount > 0) ? '#dc2626' : '#64748b' }}>
-                          {editPayrollData.lopAmount > 0 ? `-${formatCurrency(editPayrollData.lopAmount)}` : '₹0.00'}
+                        <div style={{ fontSize: '18px', fontWeight: 800, color: (effectiveModalLop > 0) ? '#dc2626' : '#64748b' }}>
+                          {effectiveModalLop > 0 ? `-${formatCurrency(effectiveModalLop)}` : '₹0.00'}
                         </div>
                         <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '6px' }}>
-                          Base Per Day: {formatCurrency((editPayrollData.fullMonthlyGross || 0) / 30)}
+                          {obsSplitCalc.isApplied
+                            ? `Obs Rate: ${formatCurrency(obsSplitCalc.obsPerDay)}/d | Base Rate: ${formatCurrency(obsSplitCalc.basePerDay)}/d`
+                            : `Base Per Day: ${formatCurrency((editPayrollData.fullMonthlyGross || 0) / 30)}`}
                         </div>
                       </div>
 
@@ -5617,6 +5876,120 @@ function Payroll() {
                           />
                         </div>
                       </div>
+                    </div>
+
+                    {/* Separate Section: Observation Period (before Additional Components) */}
+                    <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '16px', marginBottom: '18px' }}>
+                      <label
+                        htmlFor="payroll-observation-period-checkbox"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          cursor: 'pointer',
+                          userSelect: 'none',
+                          fontSize: '13px',
+                          fontWeight: 700,
+                          color: '#1e293b'
+                        }}
+                      >
+                        <input
+                          id="payroll-observation-period-checkbox"
+                          type="checkbox"
+                          checked={Boolean(editPayrollData.observationPeriodEnabled)}
+                          onChange={(e) => setEditPayrollData({ ...editPayrollData, observationPeriodEnabled: e.target.checked })}
+                          style={{ width: '16px', height: '16px', accentColor: '#3b775e', cursor: 'pointer' }}
+                        />
+                        <span>Observation Period</span>
+                        <span style={{ fontSize: '11px', fontWeight: 500, color: '#64748b' }}>
+                          (Calculate observation pay for {targetMonthLabel} {targetYearLabel})
+                        </span>
+                      </label>
+
+                      {editPayrollData.observationPeriodEnabled && (
+                        <div
+                          style={{
+                            marginTop: '12px',
+                            padding: '14px 16px',
+                            background: '#f8fafc',
+                            border: '1px solid #e2e8f0',
+                            borderRadius: '12px'
+                          }}
+                        >
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
+                            <div className="struct-field">
+                              <label className="struct-lbl" style={{ fontSize: '11px' }}>From Date *</label>
+                              <input
+                                type="date"
+                                className="struct-input"
+                                value={editPayrollData.observationStartDate || ''}
+                                onChange={(e) => setEditPayrollData({ ...editPayrollData, observationStartDate: e.target.value })}
+                                style={{ fontSize: '12.5px', background: '#fff' }}
+                              />
+                            </div>
+                            <div className="struct-field">
+                              <label className="struct-lbl" style={{ fontSize: '11px' }}>To Date *</label>
+                              <input
+                                type="date"
+                                className="struct-input"
+                                min={editPayrollData.observationStartDate || undefined}
+                                value={editPayrollData.observationEndDate || ''}
+                                onChange={(e) => setEditPayrollData({ ...editPayrollData, observationEndDate: e.target.value })}
+                                style={{ fontSize: '12.5px', background: '#fff' }}
+                              />
+                            </div>
+                            <div className="struct-field">
+                              <label className="struct-lbl" style={{ fontSize: '11px' }}>Amount Per Day *</label>
+                              <div style={{ position: 'relative' }}>
+                                <span style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8', fontSize: '13px', fontWeight: 600 }}>₹</span>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  className="struct-input"
+                                  placeholder="0.00"
+                                  value={editPayrollData.observationPerDayAmount || ''}
+                                  onChange={(e) => setEditPayrollData({ ...editPayrollData, observationPerDayAmount: e.target.value })}
+                                  style={{ paddingLeft: '26px', fontSize: '12.5px', background: '#fff' }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+
+                          {obsStats && obsStats.hasDates && (
+                            <div
+                              style={{
+                                marginTop: '10px',
+                                padding: '8px 12px',
+                                borderRadius: '8px',
+                                fontSize: '12px',
+                                fontWeight: 600,
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                background: obsStats.invalidRange || obsStats.monthDays === 0 ? '#fef2f2' : '#f0fdf4',
+                                color: obsStats.invalidRange || obsStats.monthDays === 0 ? '#b91c1c' : '#166534',
+                                border: obsStats.invalidRange || obsStats.monthDays === 0 ? '1px solid #fecaca' : '1px solid #bbf7d0'
+                              }}
+                            >
+                               <span>
+                                 {obsStats.invalidRange
+                                   ? 'To Date must be on or after From Date.'
+                                   : obsStats.monthDays === 0
+                                     ? `0 days from the selected range fall in ${targetMonthLabel} ${targetYearLabel}.`
+                                     : obsStats.hasValidPerDay
+                                       ? `Obs (${formatObsShortDate(editPayrollData.observationStartDate)}–${formatObsShortDate(editPayrollData.observationEndDate)}): ${obsSplitCalc.obsPaidDays}d × ${formatCurrency(obsSplitCalc.obsPerDay)} = ${formatCurrency(obsSplitCalc.obsSalary)}${obsSplitCalc.obsUnpaidDays > 0 ? ` (${obsSplitCalc.obsUnpaidDays}d absent)` : ''}  •  Rest: ${obsSplitCalc.restPaidDays}d × ${formatCurrency(obsSplitCalc.basePerDay)} = ${formatCurrency(obsSplitCalc.restSalary)}`
+                                       : `${obsStats.monthDays} observation day${obsStats.monthDays === 1 ? '' : 's'} in ${targetMonthLabel} ${targetYearLabel}${obsStats.totalSelectedDays > obsStats.monthDays ? ` (out of ${obsStats.totalSelectedDays} selected)` : ''} — enter Amount Per Day`}
+                               </span>
+                               {!obsStats.invalidRange && obsStats.monthDays > 0 && obsStats.hasValidPerDay && (
+                                 <span style={{ fontWeight: 800, fontSize: '13px', whiteSpace: 'nowrap', marginLeft: '10px' }}>
+                                   Total: {formatCurrency(obsSplitCalc.earnedSalary)}
+                                 </span>
+                               )}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {/* Section: Additional Components */}
@@ -6797,17 +7170,30 @@ function Payroll() {
                             <span style={{ fontSize: '10px', fontWeight: 700, color: '#166534', textTransform: 'uppercase', display: 'block' }}>Paid Days Earned</span>
                             <span style={{ fontSize: '14px', fontWeight: 700, color: '#15803d' }}>+₹{detailedAttendanceData.salaryBreakdown.presentEarnings?.toLocaleString('en-IN') || 0}</span>
                           </div>
+                          {detailedAttendanceData.observationPeriod?.enabled && (
+                            <>
+                              <div style={{ width: '1px', height: '24px', background: '#e9d5ff' }} />
+                              <div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0369a1', textTransform: 'uppercase', display: 'block' }}>
+                                  Observation ({formatObsShortDate(detailedAttendanceData.observationPeriod.startDate)} – {formatObsShortDate(detailedAttendanceData.observationPeriod.endDate)})
+                                </span>
+                                <span style={{ fontSize: '12.5px', fontWeight: 700, color: '#0c4a6e' }}>
+                                  Obs: {detailedAttendanceData.observationPeriod.obsPaidDays}d × ₹{detailedAttendanceData.observationPeriod.perDayAmount} = ₹{detailedAttendanceData.observationPeriod.obsSalary?.toLocaleString('en-IN')} | Rest: {detailedAttendanceData.observationPeriod.restPaidDays}d = ₹{detailedAttendanceData.observationPeriod.restSalary?.toLocaleString('en-IN')}
+                                </span>
+                              </div>
+                            </>
+                          )}
                         </div>
 
                         <div style={{ display: 'flex', gap: '14px', alignItems: 'center', flexWrap: 'wrap' }}>
                           {detailedAttendanceData.salaryBreakdown.halfDayDeduction > 0 && (
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 10px', borderRadius: '6px', background: '#fef3c7', color: '#92400e', fontSize: '11px', fontWeight: 700, border: '1px solid #fde68a' }}>
-                              Half-day Deducted: -₹{detailedAttendanceData.salaryBreakdown.halfDayDeduction.toLocaleString('en-IN')}
+                              {detailedAttendanceData.observationPeriod?.enabled ? 'Observation LOP' : 'Half-day Deducted'}: -₹{detailedAttendanceData.salaryBreakdown.halfDayDeduction.toLocaleString('en-IN')}
                             </span>
                           )}
                           {detailedAttendanceData.salaryBreakdown.absentLossOfPay > 0 && (
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 10px', borderRadius: '6px', background: '#fee2e2', color: '#991b1b', fontSize: '11px', fontWeight: 700, border: '1px solid #fecaca' }}>
-                              Absent Loss of Pay: -₹{detailedAttendanceData.salaryBreakdown.absentLossOfPay.toLocaleString('en-IN')}
+                              {detailedAttendanceData.observationPeriod?.enabled ? 'Regular LOP' : 'Absent Loss of Pay'}: -₹{detailedAttendanceData.salaryBreakdown.absentLossOfPay.toLocaleString('en-IN')}
                             </span>
                           )}
                           {detailedAttendanceData.salaryBreakdown.lateDeduction > 0 && (

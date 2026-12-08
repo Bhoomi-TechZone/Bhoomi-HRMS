@@ -25,6 +25,7 @@ import Assignments from "./components/Assignments";
 import Clients from "./components/Clients";
 import Notifications from "./components/Notifications";
 import Toast from "./components/Toast";
+import IridescentChatWidget from "./components/IridescentChatWidget";
 import Deals from "./components/Deals";
 import Pipeline from "./components/Pipeline";
 import ClientPayments from "./components/ClientPayments";
@@ -615,6 +616,7 @@ function AppContent() {
         {/* Catch-all fallback */}
         <Route path="*" element={<Navigate to={ROUTES.DASHBOARD.OVERVIEW} replace />} />
       </Routes>
+      {user && !isCareersPage && <IridescentChatWidget />}
     </>
   );
 }
