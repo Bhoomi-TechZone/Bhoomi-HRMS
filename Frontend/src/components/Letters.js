@@ -7,10 +7,24 @@ import './Letters.css';
 import { generateNDAHtml, generateNDADocx } from '../utils/ndaTemplateGenerator';
 import { saveAs } from 'file-saver';
 import { downloadHtmlAsPdf } from '../utils/pdfDownloadHelper';
+import UserAvatar from './UserAvatar';
 
 const LETTER_TYPES = [
-  'offer_letter', 'joining_letter', 'experience_letter', 'nda', 'exit_certificate'
+  { value: 'offer_letter', label: 'Offer Letter' },
+  { value: 'nda', label: 'NDA' },
+  { value: 'experience_letter', label: 'Experience Letter' },
+  { value: 'exit_certificate', label: 'Relieving Letter' },
 ];
+
+const toLocalDateStr = (dateVal) => {
+  if (!dateVal) return '';
+  const d = new Date(dateVal);
+  if (Number.isNaN(d.getTime())) return '';
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+};
 
 // Convert a public-folder image URL to a base64 data URI so Puppeteer (which has
 // no web-server context) can embed it in the generated PDF.
@@ -53,6 +67,12 @@ function Letters() {
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [showFilterDropdown, setShowFilterDropdown] = useState(false);
+  const [filterEmployee, setFilterEmployee] = useState('all');
+  const [showEmpFilterDropdown, setShowEmpFilterDropdown] = useState(false);
+  const [empFilterSearch, setEmpFilterSearch] = useState('');
+  const [filterDatePreset, setFilterDatePreset] = useState('all'); // 'all' | 'today' | 'week' | 'month' | 'custom'
+  const [filterDate, setFilterDate] = useState('');
+  const [showDateFilterDropdown, setShowDateFilterDropdown] = useState(false);
   const [openMenuId, setOpenMenuId] = useState(null);
   const itemsPerPage = 10;
 
@@ -99,7 +119,6 @@ function Letters() {
   const [ndaEmpSearch, setNdaEmpSearch] = useState('');
   const [ndaEmpDropdownOpen, setNdaEmpDropdownOpen] = useState(false);
   const [genDropdownOpen, setGenDropdownOpen] = useState(false);
-  const [expandedLetterSection, setExpandedLetterSection] = useState(null);
   const [joiningLetterForm, setJoiningLetterForm] = useState({
     letterDate: new Date().toISOString().split('T')[0],
     candidateName: '',
@@ -487,6 +506,7 @@ function Letters() {
         performanceExpectations: '',
       });
       setBtplEmpSearch('');
+      setBtplEmpDropdownOpen(false);
       setShowBTPLOfferLetterModal(true);
     } else if (letterType === 'Joining' && department === 'Sales') {
       handleOpenJoiningLetter();
@@ -1928,6 +1948,38 @@ function Letters() {
     }
   };
 
+  const autofillOfferLetterFromEmployee = (emp) => {
+    const fullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim();
+    let mgrObj = emp.assignedManager;
+    if (mgrObj && typeof mgrObj === 'string') {
+      mgrObj = employees.find((e) => e._id === mgrObj) || null;
+    }
+    const mgrText = mgrObj?.firstName
+      ? `${mgrObj.firstName} ${mgrObj.lastName || ''}`.trim() + (mgrObj.designation ? ` (${mgrObj.designation})` : '')
+      : '';
+    const empMonthly = emp.monthlySalary || emp.salary || '';
+    const empAnnual = emp.annualCTC || (empMonthly && !Number.isNaN(Number(empMonthly)) ? String(Number(empMonthly) * 12) : '');
+
+    setBtplEmpSearch(fullName);
+    setBtplEmpDropdownOpen(false);
+    setBtplOfferLetterForm((f) => ({
+      ...f,
+      selectedEmployeeId: emp._id,
+      name: fullName,
+      designation: emp.designation || emp.role?.name || f.designation,
+      department: emp.department || f.department,
+      dateOfJoining: emp.joiningDate
+        ? new Date(emp.joiningDate).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+        : f.dateOfJoining,
+      officeTiming: emp.shiftStartTime && emp.shiftEndTime
+        ? `${emp.shiftStartTime} – ${emp.shiftEndTime}`
+        : f.officeTiming,
+      reportingManager: mgrText || f.reportingManager,
+      monthlySalary: empMonthly ? String(empMonthly) : f.monthlySalary,
+      annualCTC: empAnnual ? String(empAnnual) : f.annualCTC,
+    }));
+  };
+
   const handleGenerateBTPLOfferLetter = async (form) => {
     setGenerating(true);
     try {
@@ -2103,12 +2155,16 @@ function Letters() {
       let downloaded = false;
       try {
         const res = await api.get(`/document-generator/${docId}/download`, { responseType: 'blob' });
-        
-        if (res.data && res.data.type !== 'application/json' && res.data.size > 500) {
-          const url = window.URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
+        if (res.data && !res.data.type?.includes('json') && res.data.size > 100) {
+          const isDocx = res.data.type?.includes('wordprocessingml') || doc?.r2Key?.toLowerCase().endsWith('.docx');
+          const mimeType = isDocx
+            ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+            : 'application/pdf';
+          const outName = isDocx ? cleanFileName.replace(/\.pdf$/i, '.docx') : cleanFileName;
+          const url = window.URL.createObjectURL(new Blob([res.data], { type: mimeType }));
           const a = document.createElement('a');
           a.href = url;
-          a.download = cleanFileName;
+          a.download = outName;
           document.body.appendChild(a);
           a.click();
           a.remove();
@@ -2116,12 +2172,18 @@ function Letters() {
           downloaded = true;
         }
       } catch (serverErr) {
-        console.warn('Server download failed, using client-side generator:', serverErr.message);
+        console.warn('Server download failed, fetching full document fallback:', serverErr.message);
       }
 
       if (!downloaded) {
-        if (doc?.finalHtml && doc.finalHtml.length > 50 && !doc.finalHtml.includes('Document generated in DOCX format.')) {
-          await downloadHtmlAsPdf(doc.finalHtml, cleanFileName);
+        let fullDoc = doc;
+        if (!fullDoc?.finalHtml) {
+          const detailRes = await api.get(`/document-generator/${docId}`);
+          fullDoc = detailRes.data;
+        }
+
+        if (fullDoc?.finalHtml && fullDoc.finalHtml.length > 50 && !fullDoc.finalHtml.includes('Document generated in DOCX format.')) {
+          await downloadHtmlAsPdf(fullDoc.finalHtml, cleanFileName);
           downloaded = true;
         } else {
           throw new Error('Document content not available for PDF generation');
@@ -2139,6 +2201,22 @@ function Letters() {
     catch (e) { alert('Error deleting letter'); }
   };
 
+  const letterEmployeeOptions = useMemo(() => {
+    const map = new Map();
+    documents.forEach((d) => {
+      const empName = (
+        d.metadata?.clientName ||
+        (d.employee ? `${d.employee.firstName || ''} ${d.employee.lastName || ''}`.trim() : '')
+      ).trim();
+      if (!empName) return;
+      const key = empName.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, { name: empName, employee: d.employee || null });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [documents]);
+
   const filteredDocs = documents.filter(d => {
     const isFilterAll = !filterType || filterType === 'all';
     const typeStr = (filterType || '').toLowerCase().replace(/_/g, ' ');
@@ -2150,7 +2228,33 @@ function Letters() {
       docType.includes(typeStr) ||
       templateName.includes(typeStr) ||
       (typeStr === 'nda' && (templateName.includes('nda') || templateName.includes('disclosure') || docTitle.includes('nda'))) ||
-      (typeStr === 'exit certificate' && (templateName.includes('exit') || docTitle.includes('exit')));
+      (typeStr === 'exit certificate' && (templateName.includes('exit') || templateName.includes('relieving') || docTitle.includes('exit') || docTitle.includes('relieving')));
+
+    const recipientName = (
+      d.metadata?.clientName ||
+      (d.employee ? `${d.employee.firstName || ''} ${d.employee.lastName || ''}`.trim() : '')
+    ).trim();
+    const matchesEmployee =
+      filterEmployee === 'all' ||
+      recipientName.toLowerCase() === filterEmployee.toLowerCase();
+
+    let matchesDate = true;
+    if (filterDatePreset !== 'all') {
+      const docDateStr = toLocalDateStr(d.createdAt);
+      const now = new Date();
+      const todayStr = toLocalDateStr(now);
+      if (filterDatePreset === 'today') {
+        matchesDate = docDateStr === todayStr;
+      } else if (filterDatePreset === 'week') {
+        const weekAgo = new Date(now);
+        weekAgo.setDate(now.getDate() - 6);
+        matchesDate = docDateStr >= toLocalDateStr(weekAgo) && docDateStr <= todayStr;
+      } else if (filterDatePreset === 'month') {
+        matchesDate = docDateStr.slice(0, 7) === todayStr.slice(0, 7);
+      } else if (filterDatePreset === 'custom' && filterDate) {
+        matchesDate = docDateStr === filterDate;
+      }
+    }
 
     const term = (searchTerm || '').trim().toLowerCase();
     const matchesSearch = !term ||
@@ -2161,7 +2265,7 @@ function Letters() {
       (d.employee && `${d.employee.firstName || ''} ${d.employee.lastName || ''}`.toLowerCase().includes(term)) ||
       (d.generatedBy && `${d.generatedBy.firstName || ''} ${d.generatedBy.lastName || ''}`.toLowerCase().includes(term));
 
-    return matchesFilter && matchesSearch;
+    return matchesFilter && matchesEmployee && matchesDate && matchesSearch;
   });
 
 
@@ -2174,7 +2278,7 @@ function Letters() {
   const paginatedDocs = filteredDocs.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
   // Reset to page 1 when filters change
-  useEffect(() => { setCurrentPage(1); }, [searchTerm, filterType]);
+  useEffect(() => { setCurrentPage(1); }, [searchTerm, filterType, filterEmployee, filterDatePreset, filterDate]);
 
   // Close menu when clicking outside
   useEffect(() => {
@@ -2185,10 +2289,16 @@ function Letters() {
       if (showFilterDropdown && !e.target.closest('.letters-filter-btn') && !e.target.closest('.letters-filter-dropdown')) {
         setShowFilterDropdown(false);
       }
+      if (showEmpFilterDropdown && !e.target.closest('.letters-emp-filter-btn') && !e.target.closest('.letters-emp-filter-dropdown')) {
+        setShowEmpFilterDropdown(false);
+      }
+      if (showDateFilterDropdown && !e.target.closest('.letters-date-filter-btn') && !e.target.closest('.letters-date-filter-dropdown')) {
+        setShowDateFilterDropdown(false);
+      }
     };
     document.addEventListener('click', handleClickOutside);
     return () => document.removeEventListener('click', handleClickOutside);
-  }, [openMenuId, showFilterDropdown]);
+  }, [openMenuId, showFilterDropdown, showEmpFilterDropdown, showDateFilterDropdown]);
 
   const filteredEmployees = employees.filter(e =>
     `${e.firstName} ${e.lastName}`.toLowerCase().includes(employeeSearch.toLowerCase()) ||
@@ -2254,7 +2364,7 @@ function Letters() {
       <div className="docgen-header">
         <div className="docgen-header-left">
           <div>
-            <div className="docgen-title">Letters</div>
+            <div className="docgen-title">Letter Management</div>
             <div className="docgen-subtitle">Generate and manage employee letters</div>
           </div>
         </div>
@@ -2278,40 +2388,20 @@ function Letters() {
           {genDropdownOpen && (
             <div className="gen-letter-dropdown">
               <div className="gld-section" onClick={e => e.stopPropagation()}>
-                {/* Offer Letter - Single Item */}
                 <button className="gld-item" onClick={() => handleLetterSelection('Offer', 'BTPL')}>
                   <div className="gld-item-details">
                     <div className="gld-item-title">Offer Letter</div>
-                    <div className="gld-item-desc">Generate offer letter from template</div>
+                    <div className="gld-item-desc">Generate employee offer letter</div>
                   </div>
                 </button>
 
-                {/* Compliance Section */}
-                <div
-                  className={`gld-expand-item ${expandedLetterSection === 'compliance' ? 'active' : ''}`}
-                  onClick={() => setExpandedLetterSection(expandedLetterSection === 'compliance' ? null : 'compliance')}
-                >
+                <button className="gld-item" onClick={() => handleLetterSelection('NDA', 'Compliance')}>
                   <div className="gld-item-details">
-                    <div className="gld-item-title">Compliance</div>
-                    <div className="gld-item-desc">Non-Disclosure Agreements</div>
+                    <div className="gld-item-title">NDA</div>
+                    <div className="gld-item-desc">Non-disclosure agreement</div>
                   </div>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"
-                    style={{ marginLeft: 'auto', transition: 'transform 0.2s', transform: expandedLetterSection === 'compliance' ? 'rotate(180deg)' : 'none' }}>
-                    <polyline points="6 9 12 15 18 9" />
-                  </svg>
-                </div>
-                {expandedLetterSection === 'compliance' && (
-                  <div className="gld-inline-submenu">
-                    <button className="gld-submenu-item" onClick={() => handleLetterSelection('NDA', 'Compliance')}>
-                      Generate NDA
-                    </button>
-                  </div>
-                )}
+                </button>
 
-                {/* Divider */}
-                <div style={{ height: '1px', background: '#f1f5f9', margin: '6px 10px' }} />
-
-                {/* Experience Letter */}
                 <button className="gld-item" onClick={() => handleLetterSelection('Experience')}>
                   <div className="gld-item-details">
                     <div className="gld-item-title">Experience Letter</div>
@@ -2319,11 +2409,10 @@ function Letters() {
                   </div>
                 </button>
 
-                {/* Exit Certificate */}
                 <button className="gld-item" onClick={() => handleLetterSelection('Exit')}>
                   <div className="gld-item-details">
-                    <div className="gld-item-title">Exit Certificate</div>
-                    <div className="gld-item-desc">Relieving & conduct record</div>
+                    <div className="gld-item-title">Relieving Letter</div>
+                    <div className="gld-item-desc">Relieving &amp; conduct record</div>
                   </div>
                 </button>
               </div>
@@ -2354,7 +2443,8 @@ function Letters() {
                 className="letters-filter-btn"
                 onClick={(e) => {
                   setShowFilterDropdown(!showFilterDropdown);
-                  // Store button position for fixed dropdown
+                  setShowEmpFilterDropdown(false);
+                  setShowDateFilterDropdown(false);
                   const rect = e.currentTarget.getBoundingClientRect();
                   e.currentTarget.dataset.dropTop = rect.bottom + 6;
                   e.currentTarget.dataset.dropLeft = rect.left;
@@ -2364,11 +2454,11 @@ function Letters() {
                   alignItems: 'center',
                   gap: '5px',
                   padding: '5px 9px',
-                  border: `1px solid ${filterType ? '#3b775e' : '#e2e8f0'}`,
+                  border: `1px solid ${filterType && filterType !== 'all' ? '#3b775e' : '#e2e8f0'}`,
                   borderRadius: '8px',
                   fontSize: '11px',
-                  color: filterType ? '#3b775e' : '#475569',
-                  background: filterType ? '#f0fdf4' : '#fff',
+                  color: filterType && filterType !== 'all' ? '#3b775e' : '#475569',
+                  background: filterType && filterType !== 'all' ? '#f0fdf4' : '#fff',
                   cursor: 'pointer',
                   fontFamily: "'Inter', 'Segoe UI', sans-serif",
                   fontWeight: 500,
@@ -2376,7 +2466,7 @@ function Letters() {
                   whiteSpace: 'nowrap'
                 }}
               >
-                {(!filterType || filterType === 'all') ? 'All Types' : filterType.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())}
+                {(!filterType || filterType === 'all') ? 'All Types' : (LETTER_TYPES.find(t => t.value === filterType)?.label || filterType.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()))}
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                   <polyline points="6 9 12 15 18 9" />
                 </svg>
@@ -2425,8 +2515,8 @@ function Letters() {
                     </button>
                     {LETTER_TYPES.map(t => (
                       <button
-                        key={t}
-                        onClick={() => { setFilterType(t); setShowFilterDropdown(false); }}
+                        key={t.value}
+                        onClick={() => { setFilterType(t.value); setShowFilterDropdown(false); }}
                         style={{
                           display: 'block',
                           width: '100%',
@@ -2434,17 +2524,287 @@ function Letters() {
                           padding: '7px 10px',
                           borderRadius: '8px',
                           border: 'none',
-                          background: filterType === t ? '#f0fdf4' : 'transparent',
-                          color: filterType === t ? '#15803d' : '#475569',
+                          background: filterType === t.value ? '#f0fdf4' : 'transparent',
+                          color: filterType === t.value ? '#15803d' : '#475569',
                           fontSize: '12px',
-                          fontWeight: filterType === t ? 600 : 400,
+                          fontWeight: filterType === t.value ? 600 : 400,
                           cursor: 'pointer',
                           fontFamily: "'Inter', 'Segoe UI', sans-serif"
                         }}
                       >
-                        {t.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())}
+                        {t.label}
                       </button>
                     ))}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Filter Employee Button */}
+            <div style={{ position: 'relative' }}>
+              <button
+                className="letters-emp-filter-btn"
+                onClick={() => {
+                  setShowEmpFilterDropdown(prev => !prev);
+                  setShowFilterDropdown(false);
+                  setShowDateFilterDropdown(false);
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '5px 9px',
+                  border: `1px solid ${filterEmployee !== 'all' ? '#3b775e' : '#e2e8f0'}`,
+                  borderRadius: '8px',
+                  fontSize: '11px',
+                  color: filterEmployee !== 'all' ? '#3b775e' : '#475569',
+                  background: filterEmployee !== 'all' ? '#f0fdf4' : '#fff',
+                  cursor: 'pointer',
+                  fontFamily: "'Inter', 'Segoe UI', sans-serif",
+                  fontWeight: 500,
+                  transition: 'all 0.15s',
+                  whiteSpace: 'nowrap',
+                  maxWidth: '170px',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis'
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                  <circle cx="12" cy="7" r="4" />
+                </svg>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {filterEmployee === 'all' ? 'All Employees' : filterEmployee}
+                </span>
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ flexShrink: 0 }}>
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+
+              {showEmpFilterDropdown && (() => {
+                const btn = document.querySelector('.letters-emp-filter-btn');
+                const rect = btn?.getBoundingClientRect();
+                const empMatches = letterEmployeeOptions.filter(o =>
+                  !empFilterSearch.trim() || o.name.toLowerCase().includes(empFilterSearch.trim().toLowerCase())
+                );
+                return (
+                  <div
+                    className="letters-emp-filter-dropdown"
+                    style={{
+                      position: 'fixed',
+                      top: `${rect ? rect.bottom + 6 : 0}px`,
+                      left: `${rect ? rect.left : 0}px`,
+                      zIndex: 9999,
+                      background: '#fff',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: '14px',
+                      boxShadow: '0 8px 32px rgba(15,23,42,0.13)',
+                      padding: '10px',
+                      width: '230px'
+                    }}
+                  >
+                    <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '6px', padding: '0 4px' }}>
+                      Employee
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Search employee..."
+                      value={empFilterSearch}
+                      onChange={e => setEmpFilterSearch(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '6px 9px',
+                        borderRadius: '8px',
+                        border: '1px solid #e2e8f0',
+                        fontSize: '12px',
+                        marginBottom: '6px',
+                        outline: 'none',
+                        boxSizing: 'border-box'
+                      }}
+                    />
+                    <div style={{ maxHeight: '220px', overflowY: 'auto' }}>
+                      <button
+                        onClick={() => { setFilterEmployee('all'); setShowEmpFilterDropdown(false); }}
+                        style={{
+                          display: 'block',
+                          width: '100%',
+                          textAlign: 'left',
+                          padding: '7px 10px',
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: filterEmployee === 'all' ? '#f0fdf4' : 'transparent',
+                          color: filterEmployee === 'all' ? '#15803d' : '#475569',
+                          fontSize: '12px',
+                          fontWeight: filterEmployee === 'all' ? 600 : 400,
+                          cursor: 'pointer',
+                          fontFamily: "'Inter', 'Segoe UI', sans-serif"
+                        }}
+                      >
+                        All Employees
+                      </button>
+                      {empMatches.map(opt => (
+                        <button
+                          key={opt.name}
+                          onClick={() => { setFilterEmployee(opt.name); setShowEmpFilterDropdown(false); }}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            width: '100%',
+                            textAlign: 'left',
+                            padding: '6px 10px',
+                            borderRadius: '8px',
+                            border: 'none',
+                            background: filterEmployee === opt.name ? '#f0fdf4' : 'transparent',
+                            color: filterEmployee === opt.name ? '#15803d' : '#475569',
+                            fontSize: '12px',
+                            fontWeight: filterEmployee === opt.name ? 600 : 400,
+                            cursor: 'pointer',
+                            fontFamily: "'Inter', 'Segoe UI', sans-serif"
+                          }}
+                        >
+                          <UserAvatar user={opt.employee} name={opt.name} size={20} bg="#166534" fontSize={9} />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{opt.name}</span>
+                        </button>
+                      ))}
+                      {empMatches.length === 0 && (
+                        <div style={{ padding: '10px', textAlign: 'center', fontSize: '11.5px', color: '#94a3b8' }}>
+                          No matching employees
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Filter Generated Date Button */}
+            <div style={{ position: 'relative' }}>
+              <button
+                className="letters-date-filter-btn"
+                onClick={() => {
+                  setShowDateFilterDropdown(prev => !prev);
+                  setShowFilterDropdown(false);
+                  setShowEmpFilterDropdown(false);
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '5px 9px',
+                  border: `1px solid ${filterDatePreset !== 'all' ? '#3b775e' : '#e2e8f0'}`,
+                  borderRadius: '8px',
+                  fontSize: '11px',
+                  color: filterDatePreset !== 'all' ? '#3b775e' : '#475569',
+                  background: filterDatePreset !== 'all' ? '#f0fdf4' : '#fff',
+                  cursor: 'pointer',
+                  fontFamily: "'Inter', 'Segoe UI', sans-serif",
+                  fontWeight: 500,
+                  transition: 'all 0.15s',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                  <line x1="16" y1="2" x2="16" y2="6" />
+                  <line x1="8" y1="2" x2="8" y2="6" />
+                  <line x1="3" y1="10" x2="21" y2="10" />
+                </svg>
+                <span>
+                  {filterDatePreset === 'all'
+                    ? 'All Dates'
+                    : filterDatePreset === 'today'
+                      ? 'Today'
+                      : filterDatePreset === 'week'
+                        ? 'Last 7 Days'
+                        : filterDatePreset === 'month'
+                          ? 'This Month'
+                          : (filterDate ? new Date(`${filterDate}T00:00:00`).toLocaleDateString('en-IN') : 'Custom Date')}
+                </span>
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+
+              {showDateFilterDropdown && (() => {
+                const btn = document.querySelector('.letters-date-filter-btn');
+                const rect = btn?.getBoundingClientRect();
+                const presets = [
+                  { value: 'all', label: 'All Dates' },
+                  { value: 'today', label: 'Today' },
+                  { value: 'week', label: 'Last 7 Days' },
+                  { value: 'month', label: 'This Month' },
+                ];
+                return (
+                  <div
+                    className="letters-date-filter-dropdown"
+                    style={{
+                      position: 'fixed',
+                      top: `${rect ? rect.bottom + 6 : 0}px`,
+                      left: `${rect ? rect.left : 0}px`,
+                      zIndex: 9999,
+                      background: '#fff',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: '14px',
+                      boxShadow: '0 8px 32px rgba(15,23,42,0.13)',
+                      padding: '10px',
+                      width: '215px'
+                    }}
+                  >
+                    <div style={{ fontSize: '10px', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '6px', padding: '0 4px' }}>
+                      Generated Date
+                    </div>
+                    {presets.map(p => (
+                      <button
+                        key={p.value}
+                        onClick={() => {
+                          setFilterDatePreset(p.value);
+                          if (p.value !== 'custom') setFilterDate('');
+                          setShowDateFilterDropdown(false);
+                        }}
+                        style={{
+                          display: 'block',
+                          width: '100%',
+                          textAlign: 'left',
+                          padding: '7px 10px',
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: filterDatePreset === p.value ? '#f0fdf4' : 'transparent',
+                          color: filterDatePreset === p.value ? '#15803d' : '#475569',
+                          fontSize: '12px',
+                          fontWeight: filterDatePreset === p.value ? 600 : 400,
+                          cursor: 'pointer',
+                          fontFamily: "'Inter', 'Segoe UI', sans-serif"
+                        }}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                    <div style={{ borderTop: '1px solid #f1f5f9', marginTop: '6px', paddingTop: '8px' }}>
+                      <div style={{ fontSize: '10.5px', fontWeight: 600, color: '#64748b', marginBottom: '4px', padding: '0 2px' }}>
+                        Specific Date
+                      </div>
+                      <input
+                        type="date"
+                        value={filterDate}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setFilterDate(val);
+                          setFilterDatePreset(val ? 'custom' : 'all');
+                          if (val) setShowDateFilterDropdown(false);
+                        }}
+                        style={{
+                          width: '100%',
+                          padding: '6px 8px',
+                          borderRadius: '8px',
+                          border: '1px solid #e2e8f0',
+                          fontSize: '12px',
+                          color: '#0f172a',
+                          outline: 'none',
+                          boxSizing: 'border-box'
+                        }}
+                      />
+                    </div>
                   </div>
                 );
               })()}
@@ -2457,14 +2817,15 @@ function Letters() {
           <div className="letters-skeleton-table">
             {[...Array(6)].map((_, i) => (
               <div key={i} className="letters-skeleton-row">
+                <div className="letters-skeleton-cell" style={{ width: '5%' }} />
                 <div className="letters-skeleton-cell" style={{ width: '8%' }} />
-                <div className="letters-skeleton-cell" style={{ width: '22%' }} />
+                <div className="letters-skeleton-cell" style={{ width: '21%' }} />
                 <div className="letters-skeleton-cell" style={{ width: '13%' }} />
-                <div className="letters-skeleton-cell" style={{ width: '14%' }} />
+                <div className="letters-skeleton-cell" style={{ width: '13%' }} />
                 <div className="letters-skeleton-cell" style={{ width: '13%' }} />
                 <div className="letters-skeleton-cell" style={{ width: '10%' }} />
                 <div className="letters-skeleton-cell" style={{ width: '10%' }} />
-                <div className="letters-skeleton-cell" style={{ width: '6%' }} />
+                <div className="letters-skeleton-cell" style={{ width: '5%' }} />
               </div>
             ))}
           </div>
@@ -2473,6 +2834,7 @@ function Letters() {
             <table className="docgen-table">
               <thead>
                 <tr>
+                  <th style={{ width: '64px' }}>Sr. No.</th>
                   <th>Doc #</th>
                   <th>Title</th>
                   <th>Type</th>
@@ -2486,13 +2848,16 @@ function Letters() {
               <tbody>
                 {filteredDocs.length === 0 ? (
                   <tr>
-                    <td colSpan="8" className="docgen-empty">
+                    <td colSpan="9" className="docgen-empty">
                       No letters generated yet. Click "Generate Letter" to get started.
                     </td>
                   </tr>
                 ) : (
-                  paginatedDocs.map((doc) => (
+                  paginatedDocs.map((doc, index) => (
                     <tr key={doc._id}>
+                      <td style={{ fontWeight: 600, color: '#64748b' }}>
+                        {(currentPage - 1) * itemsPerPage + index + 1}
+                      </td>
                       <td className="docgen-doc-number">{doc.documentNumber}</td>
                       <td className="docgen-doc-title">{doc.title}</td>
                       <td>{doc.metadata?.templateName || doc.template?.name || doc.template?.type?.replace(/_/g, ' ') || '—'}</td>
@@ -2882,13 +3247,13 @@ function Letters() {
 
                                 <div className="jl-field jl-full">
                   <label className="jl-label">Mobile Number <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 9876543210"
+                  <input type="text" className="jl-input" placeholder="Enter mobile number"
                     value={ndaForm.mobileNo}
                     onChange={e => setNdaForm(f => ({ ...f, mobileNo: e.target.value }))} required />
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Email ID <span className="jl-req">*</span></label>
-                  <input type="email" className="jl-input" placeholder="e.g. rahul@example.com"
+                  <input type="email" className="jl-input" placeholder="Enter email address"
                     value={ndaForm.emailId}
                     onChange={e => setNdaForm(f => ({ ...f, emailId: e.target.value }))} required />
                 </div>
@@ -2900,28 +3265,28 @@ function Letters() {
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Candidate Full Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Rahul Sharma"
+                  <input type="text" className="jl-input" placeholder="Enter full name"
                     value={joiningLetterForm.candidateName}
                     onChange={e => setJoiningLetterForm(f => ({ ...f, candidateName: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Position / Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Sales Executive"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={joiningLetterForm.position}
                     onChange={e => setJoiningLetterForm(f => ({ ...f, position: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Department</label>
-                  <input type="text" className="jl-input" placeholder="e.g. Sales"
+                  <input type="text" className="jl-input" placeholder="Enter department"
                     value={joiningLetterForm.department}
                     onChange={e => setJoiningLetterForm(f => ({ ...f, department: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Monthly Salary (CTC) <span className="jl-req">*</span></label>
-                  <input type="number" className="jl-input" placeholder="e.g. 25000"
+                  <input type="number" className="jl-input" placeholder="Enter monthly salary"
                     value={joiningLetterForm.salary}
                     onChange={e => setJoiningLetterForm(f => ({ ...f, salary: e.target.value }))} required />
                 </div>
@@ -2951,25 +3316,25 @@ function Letters() {
                 <div className="jl-form-grid" style={{ marginTop: 10 }}>
                   <div className="jl-field">
                     <label className="jl-label">Late Threshold</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 10:15 AM"
+                    <input type="text" className="jl-input" placeholder="Enter late threshold"
                       value={joiningLetterForm.lateThreshold}
                       onChange={e => setJoiningLetterForm(f => ({ ...f, lateThreshold: e.target.value }))} />
                   </div>
                   <div className="jl-field">
                     <label className="jl-label">Full Day After</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 12:00 PM"
+                    <input type="text" className="jl-input" placeholder="Enter threshold time"
                       value={joiningLetterForm.fullDayAfter}
                       onChange={e => setJoiningLetterForm(f => ({ ...f, fullDayAfter: e.target.value }))} />
                   </div>
                   <div className="jl-field">
                     <label className="jl-label">Half-Day Start</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 10:30 AM"
+                    <input type="text" className="jl-input" placeholder="Enter half-day start"
                       value={joiningLetterForm.halfDayStart}
                       onChange={e => setJoiningLetterForm(f => ({ ...f, halfDayStart: e.target.value }))} />
                   </div>
                   <div className="jl-field">
                     <label className="jl-label">Half-Day End</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 12:00 PM"
+                    <input type="text" className="jl-input" placeholder="Enter threshold time"
                       value={joiningLetterForm.halfDayEnd}
                       onChange={e => setJoiningLetterForm(f => ({ ...f, halfDayEnd: e.target.value }))} />
                   </div>
@@ -3046,21 +3411,21 @@ function Letters() {
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Candidate Full Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Rahul Sharma"
+                  <input type="text" className="jl-input" placeholder="Enter full name"
                     value={itOfferLetterForm.candidateName}
                     onChange={e => setItOfferLetterForm(f => ({ ...f, candidateName: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Position / Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Software Developer"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={itOfferLetterForm.position}
                     onChange={e => setItOfferLetterForm(f => ({ ...f, position: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Monthly Stipend (₹) <span className="jl-req">*</span></label>
-                  <input type="number" className="jl-input" placeholder="e.g. 20000"
+                  <input type="number" className="jl-input" placeholder="Enter monthly stipend"
                     value={itOfferLetterForm.salary}
                     onChange={e => setItOfferLetterForm(f => ({ ...f, salary: e.target.value }))} required />
                 </div>
@@ -3074,28 +3439,28 @@ function Letters() {
 
                 <div className="jl-field">
                   <label className="jl-label">Observation Period</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 3 Days Unpaid"
+                  <input type="text" className="jl-input" placeholder="Enter observation period"
                     value={itOfferLetterForm.observationPeriod}
                     onChange={e => setItOfferLetterForm(f => ({ ...f, observationPeriod: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Working Days</label>
-                  <input type="text" className="jl-input" placeholder="e.g. Monday to Saturday"
+                  <input type="text" className="jl-input" placeholder="Enter working days"
                     value={itOfferLetterForm.workingDays}
                     onChange={e => setItOfferLetterForm(f => ({ ...f, workingDays: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Office Hours</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 10:00 AM to 7:00 PM"
+                  <input type="text" className="jl-input" placeholder="Enter office hours"
                     value={itOfferLetterForm.officeHours}
                     onChange={e => setItOfferLetterForm(f => ({ ...f, officeHours: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Reporting Time</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 09:45 AM"
+                  <input type="text" className="jl-input" placeholder="Enter reporting time"
                     value={itOfferLetterForm.reportingTime}
                     onChange={e => setItOfferLetterForm(f => ({ ...f, reportingTime: e.target.value }))} />
                 </div>
@@ -3169,63 +3534,63 @@ function Letters() {
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Candidate Full Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Rahul Sharma"
+                  <input type="text" className="jl-input" placeholder="Enter full name"
                     value={salesOfferLetterForm.candidateName}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, candidateName: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Position / Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Sales Executive"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={salesOfferLetterForm.position}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, position: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Monthly Salary (Post-Training) <span className="jl-req">*</span></label>
-                  <input type="number" className="jl-input" placeholder="e.g. 25000"
+                  <input type="number" className="jl-input" placeholder="Enter monthly salary"
                     value={salesOfferLetterForm.salary}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, salary: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Training Period</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 15 Days"
+                  <input type="text" className="jl-input" placeholder="Enter training period"
                     value={salesOfferLetterForm.trainingPeriod}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, trainingPeriod: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Training Stipend (₹)</label>
-                  <input type="number" className="jl-input" placeholder="e.g. 5000"
+                  <input type="number" className="jl-input" placeholder="Enter training stipend"
                     value={salesOfferLetterForm.stipend}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, stipend: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Monthly Sales Target (₹)</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 91,000"
+                  <input type="text" className="jl-input" placeholder="Enter monthly sales target"
                     value={salesOfferLetterForm.salesTarget}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, salesTarget: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Working Days</label>
-                  <input type="text" className="jl-input" placeholder="e.g. Monday to Saturday"
+                  <input type="text" className="jl-input" placeholder="Enter working days"
                     value={salesOfferLetterForm.workingDays}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, workingDays: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Office Hours</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 10:00 AM to 7:00 PM"
+                  <input type="text" className="jl-input" placeholder="Enter office hours"
                     value={salesOfferLetterForm.officeHours}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, officeHours: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Reporting Time</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 09:45 AM"
+                  <input type="text" className="jl-input" placeholder="Enter reporting time"
                     value={salesOfferLetterForm.reportingTime}
                     onChange={e => setSalesOfferLetterForm(f => ({ ...f, reportingTime: e.target.value }))} />
                 </div>
@@ -3299,35 +3664,35 @@ function Letters() {
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Candidate Full Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Rahul Sharma"
+                  <input type="text" className="jl-input" placeholder="Enter full name"
                     value={itJoiningLetterForm.candidateName}
                     onChange={e => setItJoiningLetterForm(f => ({ ...f, candidateName: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Position / Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Software Developer"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={itJoiningLetterForm.position}
                     onChange={e => setItJoiningLetterForm(f => ({ ...f, position: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Monthly Salary (CTC) <span className="jl-req">*</span></label>
-                  <input type="number" className="jl-input" placeholder="e.g. 25000"
+                  <input type="number" className="jl-input" placeholder="Enter monthly salary"
                     value={itJoiningLetterForm.salary}
                     onChange={e => setItJoiningLetterForm(f => ({ ...f, salary: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Working Hours</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 10:00 AM – 7:00 PM"
+                  <input type="text" className="jl-input" placeholder="Enter working hours"
                     value={itJoiningLetterForm.workingHours}
                     onChange={e => setItJoiningLetterForm(f => ({ ...f, workingHours: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Probation Period</label>
-                  <input type="text" className="jl-input" placeholder="e.g. 1 Month"
+                  <input type="text" className="jl-input" placeholder="Enter probation period"
                     value={itJoiningLetterForm.probationPeriod}
                     onChange={e => setItJoiningLetterForm(f => ({ ...f, probationPeriod: e.target.value }))} />
                 </div>
@@ -3343,25 +3708,25 @@ function Letters() {
                 <div className="jl-form-grid" style={{ marginTop: 10 }}>
                   <div className="jl-field">
                     <label className="jl-label">Late Threshold</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 10:15 AM"
+                    <input type="text" className="jl-input" placeholder="Enter late threshold"
                       value={itJoiningLetterForm.lateThreshold}
                       onChange={e => setItJoiningLetterForm(f => ({ ...f, lateThreshold: e.target.value }))} />
                   </div>
                   <div className="jl-field">
                     <label className="jl-label">Full Day After</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 12:00 PM"
+                    <input type="text" className="jl-input" placeholder="Enter threshold time"
                       value={itJoiningLetterForm.fullDayAfter}
                       onChange={e => setItJoiningLetterForm(f => ({ ...f, fullDayAfter: e.target.value }))} />
                   </div>
                   <div className="jl-field">
                     <label className="jl-label">Half-Day Start</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 10:30 AM"
+                    <input type="text" className="jl-input" placeholder="Enter half-day start"
                       value={itJoiningLetterForm.halfDayStart}
                       onChange={e => setItJoiningLetterForm(f => ({ ...f, halfDayStart: e.target.value }))} />
                   </div>
                   <div className="jl-field">
                     <label className="jl-label">Half-Day End</label>
-                    <input type="text" className="jl-input" placeholder="e.g. 12:00 PM"
+                    <input type="text" className="jl-input" placeholder="Enter threshold time"
                       value={itJoiningLetterForm.halfDayEnd}
                       onChange={e => setItJoiningLetterForm(f => ({ ...f, halfDayEnd: e.target.value }))} />
                   </div>
@@ -3435,13 +3800,13 @@ function Letters() {
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Employee Full Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Arzu Mehreen"
+                  <input type="text" className="jl-input" placeholder="Enter full name"
                     value={exitLetterForm.candidateName}
                     onChange={e => setExitLetterForm(f => ({ ...f, candidateName: e.target.value }))} required />
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Position / Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Web Developer"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={exitLetterForm.position}
                     onChange={e => setExitLetterForm(f => ({ ...f, position: e.target.value }))} required />
                 </div>
@@ -3565,37 +3930,37 @@ function Letters() {
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Employee Full Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Rahul Sharma"
+                  <input type="text" className="jl-input" placeholder="Enter full name"
                     value={ndaForm.employeeName}
                     onChange={e => setNdaForm(f => ({ ...f, employeeName: e.target.value }))} required />
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Father's Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Ramesh Sharma"
+                  <input type="text" className="jl-input" placeholder="Enter father's name"
                     value={ndaForm.fathersName}
                     onChange={e => setNdaForm(f => ({ ...f, fathersName: e.target.value }))} required />
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Full Address <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 123, Main Street, Delhi - 110001"
+                  <input type="text" className="jl-input" placeholder="Enter full address"
                     value={ndaForm.fullAddress}
                     onChange={e => setNdaForm(f => ({ ...f, fullAddress: e.target.value }))} required />
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Mobile Number <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 9876543210"
+                  <input type="text" className="jl-input" placeholder="Enter mobile number"
                     value={ndaForm.mobileNo}
                     onChange={e => setNdaForm(f => ({ ...f, mobileNo: e.target.value }))} required />
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Email ID <span className="jl-req">*</span></label>
-                  <input type="email" className="jl-input" placeholder="e.g. rahul@example.com"
+                  <input type="email" className="jl-input" placeholder="Enter email address"
                     value={ndaForm.emailId}
                     onChange={e => setNdaForm(f => ({ ...f, emailId: e.target.value }))} required />
                 </div>
                 <div className="jl-field jl-full">
                   <label className="jl-label">Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Software Developer"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={ndaForm.designation}
                     onChange={e => setNdaForm(f => ({ ...f, designation: e.target.value }))} required />
                 </div>
@@ -3672,21 +4037,21 @@ function Letters() {
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Candidate Full Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Arzu Mehreen"
+                  <input type="text" className="jl-input" placeholder="Enter full name"
                     value={experienceLetterForm.candidateName}
                     onChange={e => setExperienceLetterForm(f => ({ ...f, candidateName: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Position / Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Python Developer"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={experienceLetterForm.position}
                     onChange={e => setExperienceLetterForm(f => ({ ...f, position: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Department</label>
-                  <input type="text" className="jl-input" placeholder="e.g. IT / Sales"
+                  <input type="text" className="jl-input" placeholder="Enter department"
                     value={experienceLetterForm.department}
                     onChange={e => setExperienceLetterForm(f => ({ ...f, department: e.target.value }))} />
                 </div>
@@ -3705,7 +4070,7 @@ function Letters() {
 
                 <div className="jl-field">
                   <label className="jl-label">Reason for Resignation</label>
-                  <input type="text" className="jl-input" placeholder="e.g. Growth / Personal"
+                  <input type="text" className="jl-input" placeholder="Enter reason for resignation"
                     value={experienceLetterForm.reasonForResignation}
                     onChange={e => setExperienceLetterForm(f => ({ ...f, reasonForResignation: e.target.value }))} />
                 </div>
@@ -3763,44 +4128,84 @@ function Letters() {
           <button
             className="letters-kebab-item"
             onClick={async () => {
+              const targetId = openMenuId;
               setOpenMenuId(null);
-              const doc = paginatedDocs.find(d => d._id === openMenuId);
-              if (doc) {
-                // For PDF-based documents (like Offer Letter BTPL10), open PDF directly
-                if (doc.pdfPath || doc.pdfUrl) {
-                  try {
-                    // Fetch PDF and open in new tab
-                    const res = await api.get(`/document-generator/${doc._id}/preview`, { 
-                      responseType: 'blob' 
-                    });
-                    
-                    if (res.data) {
-                      const pdfBlob = new Blob([res.data], { type: 'application/pdf' });
-                      const pdfUrl = window.URL.createObjectURL(pdfBlob);
-                      const win = window.open(pdfUrl, '_blank');
-                      if (!win) {
-                        alert('Please allow popups to preview the document');
-                      }
-                      // Clean up after a delay
-                      setTimeout(() => window.URL.revokeObjectURL(pdfUrl), 10000);
-                    }
-                  } catch (err) {
-                    console.error('Preview error:', err);
-                    // Fallback to HTML preview
-                    const win = window.open('', '_blank', 'width=900,height=1150');
-                    if (win) {
-                      win.document.write(doc.finalHtml || '<p>No content available</p>');
-                      win.document.close();
-                    }
+              const doc = paginatedDocs.find(d => d._id === targetId);
+              if (!doc) return;
+
+              const win = window.open('', '_blank', 'width=960,height=1150');
+              if (!win) {
+                alert('Please allow popups to preview the document');
+                return;
+              }
+              win.document.write('<div style="font-family:Inter,sans-serif;padding:40px;text-align:center;color:#475569;">Loading letter preview...</div>');
+
+              const isDocxFile = doc.r2Key?.toLowerCase().endsWith('.docx') || doc.pdfUrl?.toLowerCase().endsWith('.docx');
+              if (!isDocxFile && (doc.pdfPath || doc.pdfUrl || doc.r2Key)) {
+                try {
+                  const res = await api.get(`/document-generator/${doc._id}/preview`, {
+                    responseType: 'blob'
+                  });
+                  if (res.data && !res.data.type?.includes('json') && res.data.size > 100) {
+                    const pdfBlob = new Blob([res.data], { type: 'application/pdf' });
+                    const pdfUrl = window.URL.createObjectURL(pdfBlob);
+                    win.location.href = pdfUrl;
+                    setTimeout(() => window.URL.revokeObjectURL(pdfUrl), 60000);
+                    return;
                   }
-                } else {
-                  // For HTML-based documents, use existing preview
-                  const win = window.open('', '_blank', 'width=900,height=1150');
-                  if (win) {
-                    win.document.write(doc.finalHtml || '<p>No content available</p>');
-                    win.document.close();
-                  }
+                } catch (err) {
+                  console.warn('PDF preview unavailable, falling back to HTML preview:', err.message);
                 }
+              }
+
+              try {
+                let htmlContent = doc.finalHtml;
+                let fullDoc = doc;
+                if (!htmlContent) {
+                  const detailRes = await api.get(`/document-generator/${doc._id}`);
+                  fullDoc = detailRes.data;
+                  htmlContent = fullDoc?.finalHtml;
+                }
+
+                const isNda = fullDoc && (
+                  fullDoc.metadata?.templateName?.toLowerCase().includes('nda') ||
+                  fullDoc.metadata?.templateName?.toLowerCase().includes('disclosure') ||
+                  fullDoc.title?.toLowerCase().includes('nda')
+                );
+
+                if (
+                  (!htmlContent || htmlContent.includes('Document generated in DOCX format.')) &&
+                  isNda
+                ) {
+                  const [logoSrc, bgSrc, signSrc] = await Promise.all([
+                    imgToBase64('/nda_logo.png'),
+                    imgToBase64('/nda_bg.png'),
+                    imgToBase64('/Niki Sign.png'),
+                  ]);
+                  const pd = fullDoc.placeholderData || {};
+                  htmlContent = generateNDAHtml({
+                    ndaForm: {
+                      employeeName: pd.employeeName || fullDoc.metadata?.clientName || '',
+                      designation: pd.designation || fullDoc.metadata?.position || '',
+                      joiningDate: pd.joiningDate || fullDoc.metadata?.joiningDate || '',
+                      fullAddress: pd.fullAddress || fullDoc.metadata?.location || '',
+                      ...pd,
+                    },
+                    logoSrc,
+                    bgSrc,
+                    signSrc,
+                    hrName: 'Nicki Verma',
+                  });
+                }
+
+                win.document.open();
+                win.document.write(htmlContent || '<p style="font-family:sans-serif;padding:24px;">No content available</p>');
+                win.document.close();
+              } catch (detailErr) {
+                console.error('HTML preview fallback error:', detailErr);
+                win.document.open();
+                win.document.write('<p style="font-family:sans-serif;padding:24px;">Unable to load preview for this letter.</p>');
+                win.document.close();
               }
             }}
           >
@@ -3987,92 +4392,6 @@ function Letters() {
 
               <div className="jl-modal-body" style={{ flex: 1, overflowY: 'auto', paddingRight: 10 }}>
 
-              {/* Employee Selector - Commented Out
-              <div className="jl-field jl-full" style={{ marginBottom: 20, position: 'relative' }}>
-                <label className="jl-label">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#166534" strokeWidth="2" style={{ marginRight: 6, verticalAlign: 'middle' }}>
-                    <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                    <circle cx="12" cy="7" r="4" />
-                  </svg>
-                  Select Employee (Optional - for autofill)
-                </label>
-                <input
-                  type="text"
-                  className="jl-input"
-                  placeholder="Type employee name to autofill details..."
-                  value={btplEmpSearch}
-                  onChange={e => {
-                    setBtplEmpSearch(e.target.value);
-                    setBtplEmpDropdownOpen(true);
-                  }}
-                  onFocus={() => setBtplEmpDropdownOpen(true)}
-                />
-                {btplEmpDropdownOpen && btplEmpSearch && (
-                  <div style={{
-                    position: 'absolute',
-                    top: '100%',
-                    left: 0,
-                    right: 0,
-                    background: '#fff',
-                    border: '1px solid #e2e8f0',
-                    borderRadius: 8,
-                    marginTop: 4,
-                    maxHeight: 200,
-                    overflowY: 'auto',
-                    zIndex: 1000,
-                    boxShadow: '0 4px 6px -1px rgba(0,0,0,0.1)'
-                  }}>
-                    {employees
-                      .filter(e => `${e.firstName} ${e.lastName}`.toLowerCase().includes(btplEmpSearch.toLowerCase()))
-                      .slice(0, 5)
-                      .map(emp => (
-                        <div
-                          key={emp._id}
-                          onClick={() => {
-                            const fullName = `${emp.firstName} ${emp.lastName}`;
-                            setBtplEmpSearch(fullName);
-                            setBtplEmpDropdownOpen(false);
-                            setBtplOfferLetterForm(f => ({
-                              ...f,
-                              selectedEmployeeId: emp._id,
-                              name: fullName,
-                              designation: emp.designation || f.designation,
-                              department: emp.department || f.department,
-                              dateOfJoining: emp.joiningDate ? new Date(emp.joiningDate).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : f.dateOfJoining,
-                            }));
-                          }}
-                          style={{
-                            padding: '10px 12px',
-                            cursor: 'pointer',
-                            borderBottom: '1px solid #f1f5f9',
-                            transition: 'background 0.15s'
-                          }}
-                          onMouseEnter={e => e.target.style.background = '#f8fafc'}
-                          onMouseLeave={e => e.target.style.background = '#fff'}
-                        >
-                          <div style={{ fontWeight: 500, fontSize: 13, color: '#0f172a' }}>
-                            {emp.firstName} {emp.lastName}
-                          </div>
-                          <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 2 }}>
-                            {emp.designation || 'No designation'} • {emp.department || 'No department'}
-                          </div>
-                        </div>
-                      ))
-                    }
-                    {employees.filter(e => `${e.firstName} ${e.lastName}`.toLowerCase().includes(btplEmpSearch.toLowerCase())).length === 0 && (
-                      <div style={{ padding: 12, fontSize: 12, color: '#64748b', textAlign: 'center' }}>
-                        No employees found
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div style={{ padding: '12px 16px', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, marginBottom: 20 }}>
-                <div style={{ fontSize: 12, color: '#166534', fontWeight: 500 }}>💡 Tip: Select an employee to autofill Name, Designation, Department, and Date of Joining. All fields remain editable.</div>
-              </div>
-              */}
-
               <div className="jl-form-grid">
 
                 {/* Basic Information */}
@@ -4082,44 +4401,156 @@ function Letters() {
                   </div>
                 </div>
 
-                <div className="jl-field jl-full">
+                <div className="jl-field jl-full" style={{ position: 'relative' }}>
                   <label className="jl-label">Candidate Name <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Hitakshi Sharma"
-                    value={btplOfferLetterForm.name}
-                    onChange={e => setBtplOfferLetterForm(f => ({ ...f, name: e.target.value }))} required />
+                  <div style={{ position: 'relative' }}>
+                    <input
+                      type="text"
+                      className="jl-input"
+                      placeholder="Select employee or type candidate name..."
+                      value={btplOfferLetterForm.name}
+                      onFocus={() => setBtplEmpDropdownOpen(true)}
+                      onBlur={() => setTimeout(() => setBtplEmpDropdownOpen(false), 180)}
+                      onChange={e => {
+                        const val = e.target.value;
+                        setBtplEmpSearch(val);
+                        setBtplEmpDropdownOpen(true);
+                        setBtplOfferLetterForm(f => ({ ...f, selectedEmployeeId: '', name: val }));
+                      }}
+                      style={{ paddingRight: 36 }}
+                      autoComplete="off"
+                      required
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setBtplEmpDropdownOpen(prev => !prev);
+                      }}
+                      title="Select employee"
+                      style={{
+                        position: 'absolute',
+                        right: 8,
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        background: 'none',
+                        border: 'none',
+                        cursor: 'pointer',
+                        color: '#64748b',
+                        display: 'flex',
+                        alignItems: 'center',
+                        padding: 4
+                      }}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <polyline points="6 9 12 15 18 9" />
+                      </svg>
+                    </button>
+                  </div>
+                  {btplEmpDropdownOpen && (
+                    <div style={{
+                      position: 'absolute',
+                      top: '100%',
+                      left: 0,
+                      right: 0,
+                      background: '#ffffff',
+                      border: '1px solid #cbd5e1',
+                      borderRadius: 10,
+                      marginTop: 4,
+                      maxHeight: 230,
+                      overflowY: 'auto',
+                      zIndex: 1000,
+                      boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.14)'
+                    }}>
+                      {(() => {
+                        const q = (btplEmpSearch || '').trim().toLowerCase();
+                        const matched = employees.filter((e) => {
+                          if (e.isActive === false) return false;
+                          if (!q) return true;
+                          const fullName = `${e.firstName || ''} ${e.lastName || ''}`.toLowerCase();
+                          return (
+                            fullName.includes(q) ||
+                            (e.employeeId || '').toLowerCase().includes(q) ||
+                            (e.designation || '').toLowerCase().includes(q) ||
+                            (e.department || '').toLowerCase().includes(q)
+                          );
+                        }).slice(0, 15);
+
+                        if (matched.length === 0) {
+                          return (
+                            <div style={{ padding: '12px 14px', fontSize: 12.5, color: '#64748b', textAlign: 'center' }}>
+                              No matching employee — continue typing to use custom name
+                            </div>
+                          );
+                        }
+
+                        return matched.map((emp) => (
+                          <div
+                            key={emp._id}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              autofillOfferLetterFromEmployee(emp);
+                            }}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 10,
+                              padding: '9px 12px',
+                              cursor: 'pointer',
+                              borderBottom: '1px solid #f1f5f9',
+                              background: btplOfferLetterForm.selectedEmployeeId === emp._id ? '#f0fdf4' : '#ffffff'
+                            }}
+                            onMouseEnter={e => e.currentTarget.style.background = '#f8fafc'}
+                            onMouseLeave={e => e.currentTarget.style.background = btplOfferLetterForm.selectedEmployeeId === emp._id ? '#f0fdf4' : '#ffffff'}
+                          >
+                            <UserAvatar user={emp} size={28} bg="#166534" fontSize={11} />
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontWeight: 600, fontSize: 13, color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {emp.firstName} {emp.lastName} {emp.employeeId ? `(${emp.employeeId})` : ''}
+                              </div>
+                              <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {emp.designation || emp.role?.name || 'No designation'} • {emp.department || 'No department'}
+                              </div>
+                            </div>
+                          </div>
+                        ));
+                      })()}
+                    </div>
+                  )}
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Designation <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. DevOps Engineer"
+                  <input type="text" className="jl-input" placeholder="Enter designation"
                     value={btplOfferLetterForm.designation}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, designation: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Department <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Development"
+                  <input type="text" className="jl-input" placeholder="Enter department"
                     value={btplOfferLetterForm.department}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, department: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Date Of Joining <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 28th September 2026"
+                  <input type="text" className="jl-input" placeholder="Enter date of joining"
                     value={btplOfferLetterForm.dateOfJoining}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, dateOfJoining: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Employment Type <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Full-Time"
+                  <input type="text" className="jl-input" placeholder="Enter employment type"
                     value={btplOfferLetterForm.employmentType}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, employmentType: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Office Location <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 2nd Floor A-43, Sector 63 Noida 201301"
+                  <input type="text" className="jl-input" placeholder="Enter office location"
                     value={btplOfferLetterForm.officeLocation}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, officeLocation: e.target.value }))} required />
                 </div>
@@ -4133,14 +4564,14 @@ function Letters() {
 
                 <div className="jl-field">
                   <label className="jl-label">Annual CTC</label>
-                  <input type="text" className="jl-input" placeholder="e.g. Rs. 3,60,000/-"
+                  <input type="text" className="jl-input" placeholder="Enter annual CTC"
                     value={btplOfferLetterForm.annualCTC}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, annualCTC: e.target.value }))} />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Monthly Salary <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Per Month or Rs. 30,000"
+                  <input type="text" className="jl-input" placeholder="Enter monthly salary"
                     value={btplOfferLetterForm.monthlySalary}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, monthlySalary: e.target.value }))} required />
                 </div>
@@ -4161,21 +4592,21 @@ function Letters() {
 
                 <div className="jl-field">
                   <label className="jl-label">Working Days <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 06 Days"
+                  <input type="text" className="jl-input" placeholder="Enter working days"
                     value={btplOfferLetterForm.workingDays}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, workingDays: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Working Hours <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 09 Hours"
+                  <input type="text" className="jl-input" placeholder="Enter working hours"
                     value={btplOfferLetterForm.workingHours}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, workingHours: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Office Timing <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 11:00 Am – 08:00 Pm"
+                  <input type="text" className="jl-input" placeholder="Enter office timing"
                     value={btplOfferLetterForm.officeTiming}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, officeTiming: e.target.value }))} required />
                 </div>
@@ -4189,28 +4620,28 @@ function Letters() {
 
                 <div className="jl-field">
                   <label className="jl-label">Daily Observation Period <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 01 Day (Unpaid)"
+                  <input type="text" className="jl-input" placeholder="Enter observation period"
                     value={btplOfferLetterForm.observationPeriod}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, observationPeriod: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Probation Period <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 03 months"
+                  <input type="text" className="jl-input" placeholder="Enter probation period"
                     value={btplOfferLetterForm.probationPeriod}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, probationPeriod: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field">
                   <label className="jl-label">Notice Period <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. 45 Days"
+                  <input type="text" className="jl-input" placeholder="Enter notice period"
                     value={btplOfferLetterForm.noticePeriod}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, noticePeriod: e.target.value }))} required />
                 </div>
 
                 <div className="jl-field jl-full">
                   <label className="jl-label">Reporting Manager <span className="jl-req">*</span></label>
-                  <input type="text" className="jl-input" placeholder="e.g. Mr. Aman Dwivedi (Managing Director)"
+                  <input type="text" className="jl-input" placeholder="Enter reporting manager"
                     value={btplOfferLetterForm.reportingManager}
                     onChange={e => setBtplOfferLetterForm(f => ({ ...f, reportingManager: e.target.value }))} required />
                 </div>

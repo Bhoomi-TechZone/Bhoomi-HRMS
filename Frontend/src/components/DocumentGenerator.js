@@ -125,8 +125,13 @@ function DocumentGenerator() {
       }
 
       if (!downloaded) {
-        if (doc?.finalHtml && doc.finalHtml.length > 50 && !doc.finalHtml.includes('Document generated in DOCX format.')) {
-          await downloadHtmlAsPdf(doc.finalHtml, cleanFileName);
+        let fullDoc = doc;
+        if (!fullDoc?.finalHtml) {
+          const detailRes = await api.get(`/document-generator/${docId}`);
+          fullDoc = detailRes.data;
+        }
+        if (fullDoc?.finalHtml && fullDoc.finalHtml.length > 50 && !fullDoc.finalHtml.includes('Document generated in DOCX format.')) {
+          await downloadHtmlAsPdf(fullDoc.finalHtml, cleanFileName);
           downloaded = true;
         } else {
           throw new Error('Document content not available for PDF generation');

@@ -57,16 +57,12 @@ function generateOfferLetterHTML(data = {}) {
   // If all items were duplicates or empty, fall back to default performance expectations
   const perfList = dedupedPerfList.length > 0 ? dedupedPerfList : defaultPerfList;
 
-  // Dynamic budget calculation to guarantee LOW MARGINS and ZERO FOOTER OVERLAP
-  // Page 1 content height breakdown:
-  // Header (~30mm) + Title (~8mm) + To block (~18mm) + Details Table (~66mm) + Sec 1 (~16mm) + Sec 2 intro (~10mm) = ~148-155mm.
-  // Footer is 16mm at bottom (281-297mm).
-  // Target safe zone for content bottom: 255mm - 263mm.
-  // Space available for Section 2 content on Page 1: ~90-95mm.
-  const calcBulletH = (item) => (item.length > 70 ? 5.8 : 3.4);
-  const estCoreHeight = coreList.reduce((acc, item) => acc + calcBulletH(item), 0) + 3;
-  const estPerfHeight = perfList.reduce((acc, item) => acc + calcBulletH(item), 0) + 3;
-  const secCHeight = 30;
+  // Dynamic budget calculation to guarantee full-page balance and ZERO footer overlap
+  // Strip HTML tags before estimating line wrapping at ~115 chars/line across 192mm width
+  const calcBulletH = (item) => (item.replace(/<[^>]+>/g, '').length > 115 ? 6.6 : 4.0);
+  const estCoreHeight = coreList.reduce((acc, item) => acc + calcBulletH(item), 0) + 4;
+  const estPerfHeight = perfList.reduce((acc, item) => acc + calcBulletH(item), 0) + 4;
+  const secCHeight = 36;
 
   let page1CoreItems = [];
   let page2CoreItems = [];
@@ -74,8 +70,8 @@ function generateOfferLetterHTML(data = {}) {
   let p1HasSecC = true;
   let layoutMode = '3page-compact';
 
-  if (estCoreHeight + estPerfHeight + secCHeight <= 100) {
-    // Short core list (up to ~7 items): Sections 2A, 2B, and 2C all fit on Page 1 line-wise.
+  if (estCoreHeight + estPerfHeight + secCHeight <= 112) {
+    // Short/default core list (up to ~8 items): Sections 2A, 2B, and 2C fit cleanly on Page 1.
     page1CoreItems = coreList;
     page2CoreItems = [];
     p1HasSecB = true;
@@ -319,82 +315,82 @@ function generateOfferLetterHTML(data = {}) {
   `;
 
   const secAssetsDataHtml = `
-    <div class="subsec-heading" style="margin-top: 4px;">Company Assets, Confidentiality and Data Protection</div>
-    <p style="font-size: 8.3pt;">
+    <div class="subsec-heading" style="margin-top: 6px;">Company Assets, Confidentiality and Data Protection</div>
+    <p>
       The Employee acknowledges that all company assets, equipment, documents, records, software, devices, access credentials, confidential information, business data, customer data, intellectual property, and other materials provided to or accessed by the Employee during employment shall remain the sole property of the Company. If the Employee voluntarily resigns or leaves employment for any reason, the Employee shall, on or before the last working day or immediately upon the Company's request, hand over all Company assets and property in his/her possession or control. The Employee shall not retain any physical or electronic copy of Company data, documents, files, credentials, or confidential information after separation.
     </p>
-    <p style="margin-top: 1.5px; font-size: 8.3pt;">
+    <p>
       Failure to return Company assets or to comply with the above obligations may result in the Company seeking recovery of the applicable costs/losses, imposing contractual remedies to the extent permitted by applicable law, and initiating appropriate civil or criminal legal proceedings where warranted.
     </p>
-    <p style="font-size: 8.3pt;">
+    <p>
       These obligations relating to confidentiality, Company property, data protection, and unauthorized use or disclosure shall survive the termination or cessation of employment to the extent permitted by applicable law.
     </p>
   `;
 
   const secLeavePolicyHtml = `
-    <div class="sec-heading" style="color: #2C7946; border-bottom: 1px solid #2C7946; padding-bottom: 2px; margin-top: 4px;">
+    <div class="sec-heading" style="color: #2C7946; border-bottom: 1px solid #2C7946; padding-bottom: 2px; margin-top: 7px;">
       Leave Policy for All Employees
     </div>
-    <p style="font-size: 8.3pt;">
+    <p>
       Please be informed that the following leave policy will be applicable to all employees, including both junior and senior staff members:
     </p>
     <div class="bullet-list">
-      <div class="bullet-item" style="font-size: 8.1pt;"><strong>Saturday or Monday Leave:</strong> If an employee takes uninformed or sudden leave on Saturday or Monday (the beginning or end of the week), Sunday will also be considered unpaid. In such cases, a total of 2 days will be unpaid.</div>
-      <div class="bullet-item" style="font-size: 8.1pt;"><strong>Leave on Both Saturday and Monday:</strong> If an employee remains absent on both Saturday and Monday without prior information or approval, Sunday will also be included, resulting in 3 days of unpaid leave.</div>
-      <div class="bullet-item" style="font-size: 8.1pt;"><strong>Emergency or Genuine Reasons:</strong> In case of a medical emergency, health issue, or any other urgent and unavoidable situation, the HR team will review the matter based on valid supporting documents and verification. If the reason is found to be genuine and approved by HR, the additional unpaid deduction for Saturday or Monday will not apply; however, Sunday will remain unpaid as per the applicable policy.</div>
+      <div class="bullet-item"><strong>Saturday or Monday Leave:</strong> If an employee takes uninformed or sudden leave on Saturday or Monday (the beginning or end of the week), Sunday will also be considered unpaid. In such cases, a total of 2 days will be unpaid.</div>
+      <div class="bullet-item"><strong>Leave on Both Saturday and Monday:</strong> If an employee remains absent on both Saturday and Monday without prior information or approval, Sunday will also be included, resulting in 3 days of unpaid leave.</div>
+      <div class="bullet-item"><strong>Emergency or Genuine Reasons:</strong> In case of a medical emergency, health issue, or any other urgent and unavoidable situation, the HR team will review the matter based on valid supporting documents and verification. If the reason is found to be genuine and approved by HR, the additional unpaid deduction for Saturday or Monday will not apply; however, Sunday will remain unpaid as per the applicable policy.</div>
     </div>
 
-    <div class="subsec-heading" style="margin-top: 2.5px; font-size: 8.3pt;">Leave Rules:</div>
-    <p style="font-size: 8.1pt; margin: 1px 0;">
+    <div class="subsec-heading" style="margin-top: 5px;">Leave Rules:</div>
+    <p style="margin: 2px 0;">
       <strong>1. During Probation:</strong> No paid leave. &nbsp;|&nbsp; <strong>2. After Probation:</strong> <strong>01 paid leave/month</strong> for medical or emergencies.
     </p>
-    <p style="font-size: 8.1pt; margin: 1px 0;">
+    <p style="margin: 2px 0;">
       <strong>3. Validity:</strong> Must be utilized within calendar month. &nbsp;|&nbsp; <strong>4. Approval:</strong> Prior HR approval required.
     </p>
   `;
 
   const secSalaryTermsHtml = `
-    <div class="sec-heading" style="color: #2C7946; border-bottom: 1px solid #2C7946; padding-bottom: 2px; margin-top: 3.5px;">
+    <div class="sec-heading" style="color: #2C7946; border-bottom: 1px solid #2C7946; padding-bottom: 2px; margin-top: 7px;">
       SALARY &amp; PAYMENT TERMS
     </div>
-    <p style="font-size: 8.1pt; margin: 1px 0;">
+    <p style="margin: 2px 0;">
       <strong>a)</strong> Salary disbursed on or before 10th - 15th of every month. <strong>b)</strong> Leaving job within 15 days results in no FNF; 15 days completely unpaid. <strong>c)</strong> Full &amp; Final Settlement within 45 days upon clearances.
     </p>
   `;
 
   const sec11AndAcceptanceHtml = `
-    <div class="sec-heading" style="margin-top: 3px;">11. General Terms &amp; Acceptance</div>
-    <p style="font-size: 8.1pt; margin: 1px 0;">
+    <div class="sec-heading" style="margin-top: 6px;">11. General Terms &amp; Acceptance</div>
+    <p style="margin: 2px 0;">
       Offer subject to background verification. Either party may terminate with <strong>${noticePeriod || '45 Days'} written notice</strong>. Employment governed by applicable laws. Please sign and return a copy as acceptance.
     </p>
 
-    <div class="signature-row" style="margin-top: 4px; margin-bottom: 2px;">
+    <div class="signature-row" style="margin-top: 10px; margin-bottom: 6px;">
       <div class="sig-col">
-        <div style="font-weight: bold; font-size: 8.5pt;">Sincerely,</div>
-        <div style="font-weight: bold; font-size: 8.5pt; color: #2C7946;">For Bhoomi Techzone Private Limited</div>
-        <img src="${signBase64}" class="sig-img" alt="HR Signature" style="height: 34px;" />
-        <div style="font-weight: bold; font-size: 8.5pt;">Name: Nipur Vishnoi</div>
-        <div style="font-size: 8pt; color: #333;">Designation: Sr. HR Admin</div>
+        <div style="font-weight: bold; font-size: 9pt;">Sincerely,</div>
+        <div style="font-weight: bold; font-size: 9pt; color: #2C7946;">For Bhoomi Techzone Private Limited</div>
+        <img src="${signBase64}" class="sig-img" alt="HR Signature" style="height: 38px;" />
+        <div style="font-weight: bold; font-size: 9pt;">Name: Nipur Vishnoi</div>
+        <div style="font-size: 8.4pt; color: #333;">Designation: Sr. HR Admin</div>
       </div>
       <div class="sig-col" style="display: flex; flex-direction: column; align-items: flex-end;">
-        <div style="width: 210px;">
-          <div style="font-weight: bold; font-size: 8.5pt; margin-bottom: 14px; text-align: left;">Candidate Acceptance</div>
-          <div style="font-size: 8pt; text-align: left; margin-bottom: 3px;">
+        <div style="width: 215px;">
+          <div style="font-weight: bold; font-size: 9pt; margin-bottom: 18px; text-align: left;">Candidate Acceptance</div>
+          <div style="font-size: 8.5pt; text-align: left; margin-bottom: 5px;">
             <span>Signature: ___________________</span>
           </div>
-          <div style="font-size: 8pt; text-align: left;">
+          <div style="font-size: 8.5pt; text-align: left;">
             <span>Date: _________________________</span>
           </div>
         </div>
       </div>
     </div>
 
-    <div class="acceptance-card" style="padding: 4px 8px; margin-top: 3px;">
-      <div class="acceptance-title" style="font-size: 8.5pt; margin-bottom: 2px;">EMPLOYEE ACCEPTANCE</div>
-      <p style="font-size: 7.6pt; line-height: 1.28; text-align: justify; margin-bottom: 3px;">
+    <div class="acceptance-card" style="padding: 7px 10px; margin-top: 6px;">
+      <div class="acceptance-title" style="font-size: 9pt; margin-bottom: 4px;">EMPLOYEE ACCEPTANCE</div>
+      <p style="font-size: 8.2pt; line-height: 1.35; text-align: justify; margin-bottom: 6px;">
         I, <strong>${name || '___________________________'}</strong>, confirm that I have read, understood, and accepted the terms and conditions contained in this offer letter, including confidentiality, NDA, intellectual-property, and Company policy requirements.
       </p>
-      <div style="display: flex; justify-content: space-between; font-size: 8pt; font-weight: bold;">
+      <div style="display: flex; justify-content: space-between; font-size: 8.4pt; font-weight: bold;">
         <div>Name: <span style="font-weight: normal;">${name || '___________________'}</span></div>
         <div>Signature: <span style="font-weight: normal;">___________________</span></div>
         <div>Date: <span style="font-weight: normal;">___________________</span></div>
@@ -430,7 +426,7 @@ function generateOfferLetterHTML(data = {}) {
     width: 210mm;
     height: 297mm;
     max-height: 297mm;
-    padding: 3mm 8mm 18mm 8mm;
+    padding: 4mm 9mm 18mm 9mm;
     margin: 0 auto;
     position: relative;
     page-break-after: always;
@@ -532,23 +528,23 @@ function generateOfferLetterHTML(data = {}) {
   .details-table {
     width: 100%;
     border-collapse: collapse;
-    margin: 1px 0 2px 0;
-    font-size: 7.3pt;
+    margin: 3px 0 5px 0;
+    font-size: 8.0pt;
   }
   .details-table th {
     border: 1px solid #000;
-    padding: 1.2px 5px;
+    padding: 2.5px 6px;
     background: #fff;
-    font-size: 7.7pt;
+    font-size: 8.4pt;
     font-weight: bold;
     text-align: center;
     letter-spacing: 0.3px;
   }
   .details-table td {
     border: 1px solid #000;
-    padding: 0.7px 5px;
+    padding: 1.8px 6px;
     vertical-align: middle;
-    line-height: 1.15;
+    line-height: 1.24;
   }
   .details-table td:first-child {
     font-weight: bold;
@@ -562,43 +558,43 @@ function generateOfferLetterHTML(data = {}) {
 
   /* Section styles */
   .sec-heading {
-    font-size: 8.1pt;
+    font-size: 8.8pt;
     font-weight: bold;
-    margin: 1.2px 0 0.5px 0;
+    margin: 4.5px 0 2px 0;
     color: #000;
   }
   .subsec-heading {
-    font-size: 7.8pt;
+    font-size: 8.4pt;
     font-weight: bold;
-    margin: 0.8px 0 0.4px 0;
+    margin: 3.5px 0 1.5px 0;
     color: #000;
   }
   p {
-    margin: 0.8px 0;
+    margin: 2px 0;
     text-align: justify;
-    line-height: 1.20;
-    font-size: 8.0pt;
+    line-height: 1.28;
+    font-size: 8.5pt;
   }
   .bullet-list {
-    margin-left: 6px;
-    margin-top: 0.5px;
-    margin-bottom: 1.2px;
+    margin-left: 7px;
+    margin-top: 1.5px;
+    margin-bottom: 2.5px;
   }
   .bullet-list.two-col {
     display: grid;
     grid-template-columns: 1fr 1fr;
     column-gap: 12px;
-    row-gap: 1px;
+    row-gap: 1.5px;
     margin-left: 0;
-    margin-top: 0.5px;
-    margin-bottom: 1.2px;
+    margin-top: 1.5px;
+    margin-bottom: 2.5px;
   }
   .bullet-item {
     position: relative;
-    padding-left: 9px;
-    margin: 0.45px 0;
-    font-size: 7.6pt;
-    line-height: 1.18;
+    padding-left: 10px;
+    margin: 1.2px 0;
+    font-size: 8.2pt;
+    line-height: 1.26;
     text-align: justify;
     word-break: break-word;
   }
@@ -606,7 +602,7 @@ function generateOfferLetterHTML(data = {}) {
     content: "•";
     position: absolute;
     left: 1px;
-    font-size: 7.6pt;
+    font-size: 8.2pt;
   }
 
   /* Signature & Acceptance block */

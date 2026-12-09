@@ -101,6 +101,28 @@ async function getSignedUrlForR2(key, expiresIn = 3600) {
 }
 
 /**
+ * Download file buffer directly from Cloudflare R2
+ * @param {string} key - The file key/path in R2
+ * @returns {Promise<Buffer>}
+ */
+async function getBufferFromR2(key) {
+    const command = new GetObjectCommand({
+        Bucket: R2_BUCKET,
+        Key: key,
+    });
+    const response = await r2Client.send(command);
+    if (typeof response.Body?.transformToByteArray === 'function') {
+        const byteArray = await response.Body.transformToByteArray();
+        return Buffer.from(byteArray);
+    }
+    const chunks = [];
+    for await (const chunk of response.Body) {
+        chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+}
+
+/**
  * Check if file exists in R2
  * @param {string} key - The file key/path in R2
  * @returns {Promise<boolean>}
@@ -275,6 +297,7 @@ module.exports = {
     uploadToR2,
     deleteFromR2,
     getSignedUrlForR2,
+    getBufferFromR2,
     fileExistsInR2,
     createR2Multer,
     uploadR2Middleware,

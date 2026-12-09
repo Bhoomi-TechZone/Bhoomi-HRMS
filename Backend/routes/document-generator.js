@@ -8,7 +8,7 @@ const checkPermission = require('../middleware/checkPermission');
 const puppeteer = require('puppeteer');
 const path = require('path');
 const fs = require('fs').promises;
-const { uploadToR2, deleteFromR2, getSignedUrlForR2 } = require('../utils/cloudflareStorage');
+const { uploadToR2, deleteFromR2, getBufferFromR2, extractKeyFromUrl } = require('../utils/cloudflareStorage');
 
 // Ensure uploads directory exists (for legacy support and temp files)
 const uploadsDir = path.join(__dirname, '../uploads/documents/generated');
@@ -309,46 +309,62 @@ function getChromeExecutablePath() {
   return undefined;
 }
 
-// Generate PDF from HTML and upload to R2
-async function generatePDFAndUploadToR2(html, fileName, folder = 'generated-documents') {
-  let browser;
-  let tempPdfPath;
-  
-  try {
-    const execPath = getChromeExecutablePath();
-    browser = await puppeteer.launch({
-      ...(execPath ? { executablePath: execPath } : {}),
-      headless: true,
-      args: [
-        '--no-sandbox', 
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-web-security',
-        '--disable-features=VizDisplayCompositor'
-      ],
-      timeout: 60000
-    });
+let sharedBrowser = null;
+let sharedBrowserPromise = null;
 
-    const page = await browser.newPage();
-    
-    // Set page timeout
+async function getSharedBrowser() {
+  if (sharedBrowser && sharedBrowser.connected) {
+    return sharedBrowser;
+  }
+  if (sharedBrowserPromise) {
+    return sharedBrowserPromise;
+  }
+  const execPath = getChromeExecutablePath();
+  sharedBrowserPromise = puppeteer.launch({
+    ...(execPath ? { executablePath: execPath } : {}),
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-web-security',
+      '--disable-features=VizDisplayCompositor'
+    ],
+    timeout: 60000
+  }).then((b) => {
+    sharedBrowser = b;
+    sharedBrowser.on('disconnected', () => {
+      sharedBrowser = null;
+      sharedBrowserPromise = null;
+    });
+    return b;
+  }).catch((err) => {
+    sharedBrowser = null;
+    sharedBrowserPromise = null;
+    throw err;
+  });
+  return sharedBrowserPromise;
+}
+
+// Generate PDF from HTML in memory (reusing shared Chrome) and upload directly to Cloudflare R2
+async function generatePDFAndUploadToR2(html, fileName, folder = 'generated-documents') {
+  let page;
+
+  try {
+    const browser = await getSharedBrowser();
+    page = await browser.newPage();
+
     await page.setDefaultNavigationTimeout(60000);
     await page.setDefaultTimeout(60000);
-    
+
     await page.setContent(html, {
-      waitUntil: ['load', 'domcontentloaded'],
+      waitUntil: ['domcontentloaded'],
       timeout: 60000
     });
 
-    // Small delay for web fonts and layout settling
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise(resolve => setTimeout(resolve, 100));
 
-    // Generate PDF to temp location first
-    await fs.mkdir(uploadsDir, { recursive: true });
-    tempPdfPath = path.join(uploadsDir, `temp-${Date.now()}-${fileName}`);
-
-    await page.pdf({
-      path: tempPdfPath,
+    const pdfOutput = await page.pdf({
       format: 'A4',
       printBackground: true,
       margin: {
@@ -359,43 +375,42 @@ async function generatePDFAndUploadToR2(html, fileName, folder = 'generated-docu
       }
     });
 
-    await browser.close();
-    browser = null;
+    await page.close();
+    page = null;
 
-    // Read PDF buffer and upload to R2
-    const pdfBuffer = await fs.readFile(tempPdfPath);
+    const pdfBuffer = Buffer.from(pdfOutput);
     const r2Result = await uploadToR2(pdfBuffer, folder, fileName, 'application/pdf');
 
-    // Delete temp file
-    try {
-      await fs.unlink(tempPdfPath);
-    } catch (unlinkErr) {
-      console.warn('Could not delete temp PDF:', unlinkErr);
-    }
-
-    return r2Result;
+    return { ...r2Result, buffer: pdfBuffer };
   } catch (error) {
     console.error('PDF Generation Error:', error);
-    if (browser) {
+    if (page) {
       try {
-        await browser.close();
+        await page.close();
       } catch (closeError) {
-        console.error('Error closing browser:', closeError);
-      }
-    }
-    // Clean up temp file if exists
-    if (tempPdfPath) {
-      try {
-        const fsSync = require('fs');
-        if (fsSync.existsSync(tempPdfPath)) {
-          await fs.unlink(tempPdfPath);
-        }
-      } catch (cleanupErr) {
-        console.warn('Could not cleanup temp file:', cleanupErr);
+        console.error('Error closing page:', closeError);
       }
     }
     throw new Error(`PDF generation failed: ${error.message}`);
   }
+}
+
+// Background helper so POST /generate and /generate-offer-letter respond immediately
+function queueBackgroundR2PdfUpload(documentId, finalHtml, pdfFileName, folder) {
+  setImmediate(async () => {
+    try {
+      const r2Result = await generatePDFAndUploadToR2(finalHtml, pdfFileName, folder);
+      await GeneratedDocument.findByIdAndUpdate(documentId, {
+        pdfPath: r2Result.url,
+        pdfUrl: r2Result.url,
+        r2Key: r2Result.key,
+        status: 'generated'
+      });
+      console.log(`✅ Background PDF uploaded to R2: ${r2Result.key}`);
+    } catch (bgErr) {
+      console.error(`❌ Background R2 PDF upload failed for ${documentId}:`, bgErr.message);
+    }
+  });
 }
 
 // Create and generate document
@@ -437,16 +452,6 @@ router.post('/generate', auth, checkPermission(['documents', 'letters'], 'create
       metadata: { ...(metadata || {}), templateName }
     });
 
-    await document.save();
-
-    // Generate PDF and upload to R2
-    const pdfFileName = `${document.documentNumber}.pdf`;
-    const r2Result = await generatePDFAndUploadToR2(finalHtml, pdfFileName, 'generated-documents');
-
-    // Update document with R2 info
-    document.pdfPath = r2Result.url; // Store R2 URL
-    document.pdfUrl = r2Result.url;
-    document.r2Key = r2Result.key; // Store R2 key for deletion
     document.status = 'generated';
     await document.save();
 
@@ -455,7 +460,9 @@ router.post('/generate', auth, checkPermission(['documents', 'letters'], 'create
       .populate('employee', 'firstName lastName email')
       .populate('generatedBy', 'firstName lastName');
 
-    console.log(`✅ Generated document uploaded to R2: ${r2Result.key}`);
+    const pdfFileName = `${document.documentNumber}.pdf`;
+    queueBackgroundR2PdfUpload(document._id, finalHtml, pdfFileName, 'generated-documents');
+
     res.status(201).json(populatedDoc);
   } catch (error) {
     console.error('Document generation error:', error);
@@ -507,7 +514,53 @@ router.post('/upload-generated-docx', auth, checkPermission(['documents', 'lette
   }
 });
 
-// Preview PDF (return PDF from R2 or legacy local storage)
+// Resolve document file buffer from Cloudflare R2 (or generate & upload to R2 from finalHtml)
+async function resolveDocumentFile(document) {
+  const r2Key =
+    document.r2Key ||
+    ((document.pdfUrl?.startsWith('http') || document.pdfPath?.startsWith('http'))
+      ? extractKeyFromUrl(document.pdfUrl || document.pdfPath)
+      : null);
+
+  if (r2Key) {
+    try {
+      const buffer = await getBufferFromR2(r2Key);
+      const isDocx = r2Key.toLowerCase().endsWith('.docx');
+      return {
+        buffer,
+        isDocx,
+        contentType: isDocx
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : 'application/pdf',
+      };
+    } catch (r2Err) {
+      console.warn('Could not fetch document from Cloudflare R2:', r2Err.message);
+    }
+  }
+
+  if (
+    document.finalHtml &&
+    document.finalHtml.length > 50 &&
+    !document.finalHtml.includes('Document generated in DOCX format.')
+  ) {
+    const pdfFileName = `${document.documentNumber || document._id}.pdf`;
+    const r2Result = await generatePDFAndUploadToR2(document.finalHtml, pdfFileName, 'generated-documents');
+    document.pdfPath = r2Result.url;
+    document.pdfUrl = r2Result.url;
+    document.r2Key = r2Result.key;
+    document.status = 'generated';
+    await document.save();
+    return {
+      buffer: r2Result.buffer,
+      isDocx: false,
+      contentType: 'application/pdf',
+    };
+  }
+
+  return null;
+}
+
+// Preview PDF directly from Cloudflare R2 (or generated & uploaded to R2)
 router.get('/:id/preview', auth, async (req, res) => {
   try {
     const document = await GeneratedDocument.findById(req.params.id);
@@ -515,40 +568,22 @@ router.get('/:id/preview', auth, async (req, res) => {
       return res.status(404).json({ message: 'Document not found' });
     }
 
-    // Check if document is in R2
-    if (document.r2Key) {
-      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600);
-      return res.redirect(signedUrl);
+    const resolved = await resolveDocumentFile(document);
+    if (!resolved || resolved.isDocx) {
+      return res.status(404).json({ message: 'PDF preview not available' });
     }
 
-    // Legacy: Check if PDF exists locally
-    const fsSync = require('fs');
-    if (document.pdfPath && fsSync.existsSync(document.pdfPath)) {
-      const pdfBuffer = await fs.readFile(document.pdfPath);
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', 'inline');
-      return res.send(pdfBuffer);
-    }
-
-    // Check alternative path
-    if (document.pdfUrl && !document.pdfUrl.startsWith('http')) {
-      const altPath = path.join(__dirname, '..', document.pdfUrl);
-      if (fsSync.existsSync(altPath)) {
-        const pdfBuffer = await fs.readFile(altPath);
-        res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', 'inline');
-        return res.send(pdfBuffer);
-      }
-    }
-
-    return res.status(404).json({ message: 'PDF file not found' });
+    const safeFileName = `${(document.documentNumber || document.title || 'letter').replace(/[/\\?%*:|"<>]/g, '_')}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
+    return res.send(resolved.buffer);
   } catch (error) {
     console.error('Preview handler error:', error);
     res.status(500).json({ message: error.message });
   }
 });
 
-// Download PDF
+// Download PDF or DOCX directly (avoids cross-origin R2 redirect failures)
 router.get('/:id/download', auth, async (req, res) => {
   try {
     const document = await GeneratedDocument.findById(req.params.id);
@@ -556,48 +591,16 @@ router.get('/:id/download', auth, async (req, res) => {
       return res.status(404).json({ message: 'Document not found' });
     }
 
-    const safeFileName = `${document.documentNumber || document.title || 'letter'}.pdf`;
-
-    // 1. Check if document is in R2
-    if (document.r2Key) {
-      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600);
-      return res.redirect(signedUrl);
+    const resolved = await resolveDocumentFile(document);
+    if (!resolved) {
+      return res.status(404).json({ message: 'PDF file not available for this letter' });
     }
 
-    // 2. Legacy: Check if physical PDF exists at pdfPath
-    const fsSync = require('fs');
-    if (document.pdfPath && !document.pdfPath.startsWith('http') && fsSync.existsSync(document.pdfPath)) {
-      return res.download(document.pdfPath, safeFileName);
-    }
-
-    // 3. Check if pdfUrl maps to an existing file in uploadsDir
-    if (document.pdfUrl && !document.pdfUrl.startsWith('http')) {
-      const altPath = path.join(__dirname, '..', document.pdfUrl);
-      if (fsSync.existsSync(altPath)) {
-        return res.download(altPath, safeFileName);
-      }
-    }
-
-    // 4. If file missing but finalHtml exists, regenerate and upload to R2
-    if (document.finalHtml) {
-      try {
-        const pdfFileName = `${document.documentNumber || document._id}.pdf`;
-        const r2Result = await generatePDFAndUploadToR2(document.finalHtml, pdfFileName, 'generated-documents');
-        
-        document.pdfPath = r2Result.url;
-        document.pdfUrl = r2Result.url;
-        document.r2Key = r2Result.key;
-        document.status = 'generated';
-        await document.save();
-        
-        const signedUrl = await getSignedUrlForR2(r2Result.key, 3600);
-        return res.redirect(signedUrl);
-      } catch (pdfErr) {
-        console.error('On-the-fly PDF generation error:', pdfErr);
-      }
-    }
-
-    return res.status(404).json({ message: 'PDF file not available for this letter' });
+    const ext = resolved.isDocx ? '.docx' : '.pdf';
+    const baseName = (document.documentNumber || document.title || 'letter').replace(/[/\\?%*:|"<>]/g, '_');
+    res.setHeader('Content-Type', resolved.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${baseName}${ext}"`);
+    return res.send(resolved.buffer);
   } catch (error) {
     console.error('Download handler error:', error);
     res.status(500).json({ message: error.message });
@@ -683,20 +686,18 @@ router.delete('/:id', auth, checkPermission(['documents', 'letters'], 'delete'),
       return res.status(404).json({ message: 'Document not found' });
     }
 
-    // Delete file from R2 if exists
-    if (document.r2Key) {
+    // Delete file from Cloudflare R2 if exists
+    const r2Key =
+      document.r2Key ||
+      ((document.pdfUrl?.startsWith('http') || document.pdfPath?.startsWith('http'))
+        ? extractKeyFromUrl(document.pdfUrl || document.pdfPath)
+        : null);
+    if (r2Key) {
       try {
-        await deleteFromR2(document.r2Key);
-        console.log(`✅ Deleted from R2: ${document.r2Key}`);
+        await deleteFromR2(r2Key);
+        console.log(`✅ Deleted from R2: ${r2Key}`);
       } catch (err) {
         console.warn('Could not delete file from R2:', err);
-      }
-    } else if (document.pdfPath) {
-      // Legacy: Delete from local filesystem
-      try {
-        await fs.unlink(document.pdfPath);
-      } catch (err) {
-        console.warn('Could not delete local PDF:', err);
       }
     }
 
@@ -760,12 +761,7 @@ router.post('/generate-offer-letter', auth, checkPermission(['documents', 'lette
       performanceExpectations,
     });
 
-    const pdfFileName = `offer-letter-${Date.now()}.pdf`;
-    const r2Result = await generatePDFAndUploadToR2(finalHtml, pdfFileName, 'offer-letters');
-
-    console.log('PDF generated and uploaded to R2:', r2Result.key);
-
-    // Create document record
+    // Create document record immediately so response returns instantly
     const document = new GeneratedDocument({
       template: null,
       employee: selectedEmployeeId || null,
@@ -779,6 +775,7 @@ router.post('/generate-offer-letter', auth, checkPermission(['documents', 'lette
       })),
       finalHtml: finalHtml,
       generatedBy: req.user.id,
+      status: 'generated',
       metadata: {
         templateName: 'Offer Letter BTPL10',
         candidateName: name,
@@ -789,18 +786,14 @@ router.post('/generate-offer-letter', auth, checkPermission(['documents', 'lette
 
     await document.save();
 
-    document.pdfPath = r2Result.url;
-    document.pdfUrl = r2Result.url;
-    document.r2Key = r2Result.key;
-    document.status = 'generated';
-    await document.save();
-
     const populatedDoc = await GeneratedDocument.findById(document._id)
       .populate('template', 'name type')
       .populate('employee', 'firstName lastName email')
       .populate('generatedBy', 'firstName lastName');
 
-    console.log('=== COMPLETED - Offer Letter in R2 ===');
+    const pdfFileName = `${document.documentNumber || `offer-letter-${Date.now()}`}.pdf`;
+    queueBackgroundR2PdfUpload(document._id, finalHtml, pdfFileName, 'offer-letters');
+
     res.status(201).json(populatedDoc);
   } catch (error) {
     console.error('ERROR:', error);
