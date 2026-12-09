@@ -111,7 +111,7 @@
 
 .navbar.expanded .navbar-user {
   align-items: stretch;
-  padding: 10px;
+  padding: 12px 12px 6px;
 }
 
 .navbar.expanded .navbar-user .nav-item {
@@ -119,11 +119,47 @@
   justify-content: flex-start;
 }
 
+.navbar.expanded .navbar-user .nav-user-avatar {
+  height: auto;
+  min-height: 60px;
+  padding: 10px 12px;
+  gap: 10px;
+  border-radius: 12px;
+}
+
+.navbar.expanded .nav-user-meta,
+.navbar.open .nav-user-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.nav-user-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #065f46;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nav-user-sub {
+  font-size: 11px;
+  font-weight: 600;
+  color: #047857;
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .navbar-container {
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 14px 0;
+  padding: 14px 0 8px;
   overflow: visible;
 }
 
@@ -536,8 +572,8 @@ a.nav-item:active {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 10px 14px;
+  gap: 6px;
+  padding: 12px 14px 6px;
   border-top: 1px solid #e2e8f0;
   margin-top: auto;
   flex-shrink: 0;
@@ -559,6 +595,10 @@ a.nav-item:active {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 44px;
+}
+
+.nav-logout {
+  margin-top: 12px;
 }
 
 .nav-logout:hover {
@@ -692,12 +732,20 @@ a.nav-item:active {
 
   .navbar-user {
     align-items: stretch;
-    padding: 10px;
+    padding: 12px 10px 6px;
   }
 
   .navbar-user .nav-item {
     width: 100%;
     justify-content: flex-start;
+  }
+
+  .navbar-user .nav-user-avatar {
+    height: auto;
+    min-height: 60px;
+    padding: 10px 12px;
+    gap: 10px;
+    border-radius: 12px;
   }
 
   .mobile-overlay {

@@ -280,8 +280,8 @@ router.get('/', auth, async (req, res) => {
       
       let dealsQuery = Deal.find(query)
         .select(selectFields)
-        .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department isActive')
-        .populate('createdBy', 'firstName lastName email')
+        .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department isActive profileImage')
+        .populate('createdBy', 'firstName lastName email profileImage')
         .populate('relatedLead', 'phone contactNumber requirement')
         .populate('relatedMetaLead', 'phone businessCategory')
         .sort({ createdAt: -1 })
@@ -366,8 +366,8 @@ router.get('/:id', auth, async (req, res) => {
     let deal;
     try {
       deal = await Deal.findById(req.params.id)
-        .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department phone alternatePhone isActive role')
-        .populate('createdBy', 'firstName lastName email')
+        .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department phone alternatePhone isActive role profileImage')
+        .populate('createdBy', 'firstName lastName email profileImage')
         .populate('relatedLead', 'phone contactNumber requirement requirements notes history')
         .populate('relatedMetaLead', 'phone notes businessCategory fieldData')
         .lean();

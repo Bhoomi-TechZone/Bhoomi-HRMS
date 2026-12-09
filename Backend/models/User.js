@@ -108,6 +108,15 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  // Profile Picture (Cloudflare R2)
+  profileImage: {
+    type: String,
+    default: ''
+  },
+  profileImageKey: {
+    type: String,
+    default: ''
+  },
   // Payment QR Code
   paymentQRCode: {
     type: String,

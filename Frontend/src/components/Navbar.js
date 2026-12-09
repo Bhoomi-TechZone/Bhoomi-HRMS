@@ -3,6 +3,7 @@ import { Link, useLocation } from "react-router-dom";
 import api from "../api/axios";
 import { useAuth } from "../context/AuthContext";
 import { ROUTES, buildSemanticUrl } from "../utils/routeUtils";
+import UserAvatar from "./UserAvatar";
 import "./Navbar.css";
 import {
   LayoutDashboard, Calendar, Megaphone,
@@ -514,13 +515,24 @@ function Navbar() {
                 to={buildSemanticUrl(ROUTES.SYSTEM.PROFILE)}
                 onClick={handleLinkClick}
                 className="nav-item nav-user-avatar"
-                title={`${user?.firstName || ""} ${user?.lastName || ""}`}
+                title={[
+                  `${user?.firstName || ""} ${user?.lastName || ""}`.trim(),
+                  user?.employeeId,
+                  user?.role?.name,
+                ].filter(Boolean).join(" • ")}
               >
-                <User size={20} />
-                <span className="nav-label">{user?.firstName} {user?.lastName}</span>
+                <UserAvatar user={user} size={34} bg="#166534" fallback={<User size={18} />} />
+                <span className="nav-label nav-user-meta">
+                  <span className="nav-user-name">{user?.firstName} {user?.lastName}</span>
+                  {(user?.employeeId || user?.role?.name) && (
+                    <span className="nav-user-sub">
+                      {[user?.employeeId, user?.role?.name].filter(Boolean).join(" • ")}
+                    </span>
+                  )}
+                </span>
               </Link>
             )}
-            <div className="nav-role-badge">{user?.role?.name}</div>
+            {isAdmin && <div className="nav-role-badge">{user?.role?.name}</div>}
             <button onClick={() => { logout(); setIsOpen(false); }} className="nav-item nav-logout" title="Logout">
               <LogOut size={20} />
               <span className="nav-label">Logout</span>

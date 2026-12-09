@@ -4,6 +4,7 @@ import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
 import { useContextualQueryState } from '../utils/routeUtils';
 import NotificationBell from './NotificationBell';
+import UserAvatar from './UserAvatar';
 
 // Professional SVG Icons
 const CalendarIcon = () => (
@@ -1831,20 +1832,13 @@ function Leaves() {
                       {canViewAllLeaves && (
                         <td data-label="Employee" style={{ padding: "12px 16px", minWidth: "140px" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                            <div style={{
-                              width: "32px",
-                              height: "32px",
-                              borderRadius: "50%",
-                              background: "linear-gradient(135deg, #3b775e 0%, #56a07a 100%)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              color: "white",
-                              fontSize: "11px",
-                              fontWeight: 600
-                            }}>
-                              {leave.employee?.firstName?.charAt(0)}{leave.employee?.lastName?.charAt(0)}
-                            </div>
+                            <UserAvatar
+                              user={leave.employee}
+                              size={32}
+                              bg="linear-gradient(135deg, #3b775e 0%, #56a07a 100%)"
+                              fontSize={11}
+                              fallback={`${leave.employee?.firstName?.charAt(0) || ''}${leave.employee?.lastName?.charAt(0) || ''}`}
+                            />
                             <div>
                               <div style={{ fontSize: "12px", fontWeight: 600, color: "#0f172a" }}>
                                 {leave.employee?.firstName} {leave.employee?.lastName}
@@ -3278,21 +3272,14 @@ function Leaves() {
                 background: '#ffffff',
                 borderBottom: '1px solid #f1f5f9'
               }}>
-                <div style={{
-                  width: '44px',
-                  height: '44px',
-                  borderRadius: '50%',
-                  background: 'linear-gradient(135deg, #3b775e 0%, #56a07a 100%)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: 'white',
-                  fontSize: '14px',
-                  fontWeight: 700,
-                  flexShrink: 0
-                }}>
-                  {selectedLeave.employee?.firstName?.charAt(0)}{selectedLeave.employee?.lastName?.charAt(0)}
-                </div>
+                <UserAvatar
+                  user={selectedLeave.employee}
+                  size={44}
+                  bg="linear-gradient(135deg, #3b775e 0%, #56a07a 100%)"
+                  fontSize={14}
+                  style={{ fontWeight: 700 }}
+                  fallback={`${selectedLeave.employee?.firstName?.charAt(0) || ''}${selectedLeave.employee?.lastName?.charAt(0) || ''}`}
+                />
                 <div>
                   <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', fontFamily: 'Inter, -apple-system, sans-serif' }}>
                     {selectedLeave.employee?.firstName} {selectedLeave.employee?.lastName}

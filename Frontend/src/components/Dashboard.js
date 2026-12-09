@@ -3,6 +3,7 @@ import { getBreakScheduleInfo, getBreakWindowStatus, calculateActiveBreakStatus,
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
 import api from '../api/axios';
+import UserAvatar from './UserAvatar';
 import { getProfessionalErrorMessage } from '../utils/errorMessage';
 import './Dashboard.css';
 import './AdminDasboard.css';
@@ -3293,7 +3294,12 @@ const getTotalBreakDurationString = () => {
                 <>
                   <section className="employee-profile-card">
                     <div className="employee-profile-top">
-                      <div className="employee-avatar">{userInitials}</div>
+                      <UserAvatar
+                        user={user}
+                        className="employee-avatar"
+                        style={{ width: undefined, height: undefined, fontSize: undefined }}
+                        fallback={userInitials}
+                      />
                       <div className="employee-profile-copy">
                         <span className="employee-overline">Dashboard User</span>
                         <h1>{`${user?.firstName || 'Employee'} ${user?.lastName || ''}`.trim()}</h1>

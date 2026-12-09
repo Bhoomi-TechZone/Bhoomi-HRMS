@@ -5,6 +5,13 @@ const User = require('../models/User');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { createR2Multer, uploadToR2, deleteFromR2 } = require('../utils/cloudflareStorage');
+const dashboardCache = require('../utils/dashboardCache');
+
+const profileImageUpload = createR2Multer('profile-images', {
+  allowedMimeTypes: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'],
+  limits: { fileSize: 5 * 1024 * 1024 } // 5MB limit
+});
 
 // Configure multer for QR code uploads
 const qrStorage = multer.diskStorage({
@@ -35,6 +42,12 @@ const qrUpload = multer({
     cb(new Error('Only image files are allowed!'));
   }
 });
+
+const invalidateAvatarCaches = () => {
+  ['broadcasts:*', 'leaves:*', 'projects:*', 'employees:*'].forEach((pattern) => {
+    dashboardCache.invalidatePattern(pattern);
+  });
+};
 
 // Get current user profile
 router.get('/me', auth, async (req, res) => {
@@ -272,6 +285,105 @@ router.get('/bank-details-list', auth, async (req, res) => {
   } catch (error) {
     console.error('Error fetching bank details list:', error);
     res.status(500).json({ message: 'Error fetching bank details' });
+  }
+});
+
+// Upload user profile picture to Cloudflare R2
+router.post('/upload-profile-pic', auth, (req, res, next) => {
+  profileImageUpload.single('profileImage')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ message: err.message || 'Invalid image file' });
+    }
+    next();
+  });
+}, async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'No image file uploaded' });
+    }
+
+    const existingUser = await User.findById(req.user._id);
+    if (!existingUser) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    // Upload new profile image to Cloudflare R2 under 'profile-images'
+    const r2Result = await uploadToR2(
+      req.file.buffer,
+      'profile-images',
+      req.file.originalname,
+      req.file.mimetype
+    );
+
+    // Best-effort cleanup of previous R2 profile picture
+    if (existingUser.profileImageKey) {
+      try {
+        await deleteFromR2(existingUser.profileImageKey);
+      } catch (cleanupErr) {
+        console.warn('Could not delete old R2 profile image:', cleanupErr.message);
+      }
+    }
+
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user._id,
+      {
+        profileImage: r2Result.url,
+        profileImageKey: r2Result.key
+      },
+      { new: true }
+    )
+      .select('-password')
+      .populate('role')
+      .populate('assignedManager', 'firstName lastName employeeId designation role isManager email phone profileImage');
+
+    // Invalidate announcement/dashboard caches so updated avatar appears immediately
+    invalidateAvatarCaches();
+
+    res.json({
+      message: 'Profile picture uploaded successfully',
+      profileImage: r2Result.url,
+      user: updatedUser
+    });
+  } catch (error) {
+    console.error('Error uploading profile picture to Cloudflare R2:', error);
+    res.status(500).json({ message: error.message || 'Error uploading profile picture' });
+  }
+});
+
+// Delete user profile picture from Cloudflare R2
+router.delete('/delete-profile-pic', auth, async (req, res) => {
+  try {
+    const existingUser = await User.findById(req.user._id);
+    if (!existingUser) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    if (existingUser.profileImageKey) {
+      try {
+        await deleteFromR2(existingUser.profileImageKey);
+      } catch (cleanupErr) {
+        console.warn('Could not delete R2 profile image:', cleanupErr.message);
+      }
+    }
+
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user._id,
+      { profileImage: '', profileImageKey: '' },
+      { new: true }
+    )
+      .select('-password')
+      .populate('role')
+      .populate('assignedManager', 'firstName lastName employeeId designation role isManager email phone profileImage');
+
+    invalidateAvatarCaches();
+
+    res.json({
+      message: 'Profile picture removed successfully',
+      user: updatedUser
+    });
+  } catch (error) {
+    console.error('Error deleting profile picture:', error);
+    res.status(500).json({ message: 'Error deleting profile picture' });
   }
 });
 

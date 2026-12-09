@@ -74,13 +74,13 @@ router.get('/', auth, async (req, res) => {
         Broadcast.find({ isActive: true })
           .populate({
             path: 'createdBy',
-            select: 'firstName lastName role',
+            select: 'firstName lastName role profileImage',
             populate: { path: 'role', select: 'name' }
           })
           .sort({ createdAt: -1 })
           .lean(),
         BroadcastComment.find()
-          .populate('commentedBy', 'firstName lastName')
+          .populate('commentedBy', 'firstName lastName profileImage')
           .sort({ createdAt: 1 })
           .lean()
       ]);
@@ -129,7 +129,7 @@ router.get('/', auth, async (req, res) => {
     const broadcasts = await Broadcast.find({ isActive: true })
       .populate({
         path: 'createdBy',
-        select: 'firstName lastName role',
+        select: 'firstName lastName role profileImage',
         populate: { path: 'role', select: 'name' }
       })
       .sort({ createdAt: -1 })
@@ -139,7 +139,7 @@ router.get('/', auth, async (req, res) => {
 
     const broadcastIds = broadcasts.map(b => b._id);
     const pageComments = await BroadcastComment.find({ broadcast: { $in: broadcastIds } })
-      .populate('commentedBy', 'firstName lastName')
+      .populate('commentedBy', 'firstName lastName profileImage')
       .sort({ createdAt: 1 })
       .lean();
     const commentsMap = new Map();
@@ -189,7 +189,7 @@ router.get('/:id/details', auth, async (req, res) => {
     const broadcast = await Broadcast.findById(req.params.id)
       .populate({
         path: 'createdBy',
-        select: 'firstName lastName role',
+        select: 'firstName lastName role profileImage',
         populate: { path: 'role', select: 'name' }
       });
 
@@ -199,7 +199,7 @@ router.get('/:id/details', auth, async (req, res) => {
 
     // Fetch all comments for this broadcast
     const comments = await BroadcastComment.find({ broadcast: broadcast._id })
-      .populate('commentedBy', 'firstName lastName')
+      .populate('commentedBy', 'firstName lastName profileImage')
       .sort({ createdAt: 1 });
 
     const broadcastObj = broadcast.toObject();
@@ -251,7 +251,7 @@ router.post('/', auth, checkPermission('broadcasts', 'create'), async (req, res)
     
     await broadcast.populate({
       path: 'createdBy',
-      select: 'firstName lastName role',
+      select: 'firstName lastName role profileImage',
       populate: { path: 'role', select: 'name' }
     });
 
@@ -310,7 +310,7 @@ router.put('/:id', auth, checkPermission('broadcasts', 'update'), async (req, re
 
     await broadcast.populate({
       path: 'createdBy',
-      select: 'firstName lastName role',
+      select: 'firstName lastName role profileImage',
       populate: { path: 'role', select: 'name' }
     });
 
@@ -405,7 +405,7 @@ router.post('/:id/comments', auth, async (req, res) => {
     await broadcast.save();
     dashboardCache.invalidatePattern('broadcasts:*');
     
-    await newComment.populate('commentedBy', 'firstName lastName');
+    await newComment.populate('commentedBy', 'firstName lastName profileImage');
     res.status(201).json(newComment);
   } catch (error) {
     res.status(500).json({ message: 'Error adding comment' });
@@ -523,12 +523,12 @@ router.get('/:id/likes', auth, async (req, res) => {
     const broadcast = await Broadcast.findById(req.params.id)
       .populate({
         path: 'likes',
-        select: 'firstName lastName role',
+        select: 'firstName lastName role profileImage',
         populate: { path: 'role', select: 'name' }
       })
       .populate({
         path: 'reactions.user',
-        select: 'firstName lastName role',
+        select: 'firstName lastName role profileImage',
         populate: { path: 'role', select: 'name' }
       });
 
@@ -569,7 +569,7 @@ router.get('/:id/likes', auth, async (req, res) => {
 router.get('/:id/comments', auth, async (req, res) => {
   try {
     const comments = await BroadcastComment.find({ broadcast: req.params.id })
-      .populate('commentedBy', 'firstName lastName')
+      .populate('commentedBy', 'firstName lastName profileImage')
       .sort({ createdAt: 1 });
     
     res.json(comments);
@@ -610,7 +610,7 @@ router.get('/admin/all', auth, async (req, res) => {
     const broadcasts = await Broadcast.find({ isActive: true })
       .populate({
         path: 'createdBy',
-        select: 'firstName lastName employeeId role',
+        select: 'firstName lastName employeeId role profileImage',
         populate: { path: 'role', select: 'name' }
       })
       .sort({ createdAt: -1 });
@@ -619,7 +619,7 @@ router.get('/admin/all', auth, async (req, res) => {
     const broadcastsWithComments = await Promise.all(
       broadcasts.map(async (broadcast) => {
         const comments = await BroadcastComment.find({ broadcast: broadcast._id })
-          .populate('commentedBy', 'firstName lastName employeeId department designation')
+          .populate('commentedBy', 'firstName lastName employeeId department designation profileImage')
           .sort({ createdAt: 1 });
         
         const broadcastObj = broadcast.toObject();

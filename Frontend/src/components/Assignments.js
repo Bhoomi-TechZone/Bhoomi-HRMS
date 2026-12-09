@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { useLocation } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import NotificationBell from "./NotificationBell";
+import UserAvatar from "./UserAvatar";
 import api from "../api/axios";
 
 // Load Inter & Poppins fonts for professional card typography
@@ -221,7 +222,7 @@ const ProjectDetailsModal = ({ project, onClose, downloadDocument, calculateProg
                 <img
                   src={memberImage(currentMember)}
                   alt={currentMember ? `${currentMember.firstName} ${currentMember.lastName}` : "Member"}
-                  style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                  style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "center top" }}
                 />
               ) : (
                 <div
@@ -3480,29 +3481,22 @@ function Assignments() {
                           >
                             <div style={{ display: 'flex' }}>
                               {project.assignedEmployees.slice(0, 4).map((emp, idx) => (
-                                <div
+                                <UserAvatar
                                   key={emp._id}
-                                  title={`${emp.firstName} ${emp.lastName}`}
+                                  user={emp}
+                                  size={20}
+                                  bg="#166534"
+                                  fontSize={8}
+                                  title={`${emp.firstName || ''} ${emp.lastName || ''}`.trim()}
                                   style={{
-                                    width: '20px',
-                                    height: '20px',
-                                    borderRadius: '50%',
-                                    background: '#166534',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    color: 'white',
-                                    fontSize: '8px',
-                                    fontWeight: '600',
                                     border: '1.5px solid white',
                                     marginLeft: idx > 0 ? '-5px' : '0',
                                     cursor: 'pointer',
                                     zIndex: 4 - idx,
                                     boxShadow: '0 1px 3px rgba(0,0,0,0.12)'
                                   }}
-                                >
-                                  {emp.firstName.charAt(0)}{emp.lastName.charAt(0)}
-                                </div>
+                                  fallback={`${emp.firstName?.charAt(0) || ''}${emp.lastName?.charAt(0) || ''}`}
+                                />
                               ))}
                               {project.assignedEmployees.length > 4 && (
                                 <div style={{
@@ -3944,21 +3938,24 @@ function Assignments() {
                             const avatarColors = ['#166534', '#1e40af', '#7c3aed', '#b45309', '#0f766e'];
                             const bg = avatarColors[idx % avatarColors.length];
                             return (
-                              <div
+                              <UserAvatar
                                 key={emp._id}
-                                title={`${emp.firstName} ${emp.lastName}`}
+                                user={emp}
+                                size={28}
+                                bg={bg}
+                                title={`${emp.firstName || ''} ${emp.lastName || ''}`.trim()}
                                 style={{
-                                  width: '28px', height: '28px', borderRadius: '50%',
-                                  background: bg, display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                  border: '2px solid white', marginLeft: idx > 0 ? '-8px' : '0',
-                                  boxShadow: '0 1px 3px rgba(0,0,0,0.15)', overflow: 'hidden', flexShrink: 0
+                                  border: '2px solid white',
+                                  marginLeft: idx > 0 ? '-8px' : '0',
+                                  boxShadow: '0 1px 3px rgba(0,0,0,0.15)',
                                 }}
-                              >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
-                                  <circle cx="12" cy="8" r="4" />
-                                  <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
-                                </svg>
-                              </div>
+                                fallback={
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
+                                    <circle cx="12" cy="8" r="4" />
+                                    <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
+                                  </svg>
+                                }
+                              />
                             );
                           })}
                           {project.assignedEmployees.length > 3 && (
@@ -4866,9 +4863,12 @@ function Assignments() {
                             onClick={() => !alreadyAssigned && handleEmployeeToggle(emp._id)}
                             style={alreadyAssigned ? { opacity: 0.45, cursor: 'not-allowed', pointerEvents: 'none' } : { cursor: 'pointer' }}
                           >
-                            <div className="prj-emp-avatar">
-                              {emp.firstName?.[0]}{emp.lastName?.[0]}
-                            </div>
+                            <UserAvatar
+                              user={emp}
+                              className="prj-emp-avatar"
+                              style={{ width: undefined, height: undefined, fontSize: undefined }}
+                              fallback={`${emp.firstName?.[0] || ''}${emp.lastName?.[0] || ''}`}
+                            />
                             <div>
                               <div className="prj-emp-name">{emp.firstName} {emp.lastName}</div>
                               <div className="prj-emp-id">{emp.employeeId}{alreadyAssigned ? ' · already assigned' : ''}</div>

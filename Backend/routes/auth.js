@@ -172,7 +172,8 @@ router.post('/admin/login', async (req, res) => {
         department: user.department,
         designation: user.designation,
         isManager: user.isManager,
-        assignedManager: user.assignedManager
+        assignedManager: user.assignedManager,
+        profileImage: user.profileImage || ''
       }
     });
   } catch (error) {
@@ -257,7 +258,8 @@ router.post('/login', async (req, res) => {
         department: user.department,
         designation: user.designation,
         isManager: user.isManager,
-        assignedManager: user.assignedManager
+        assignedManager: user.assignedManager,
+        profileImage: user.profileImage || ''
       }
     });
   } catch (error) {

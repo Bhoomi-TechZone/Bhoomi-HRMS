@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
 import NotificationBell from './NotificationBell';
+import UserAvatar from './UserAvatar';
 import './Broadcasts.css';
 
 const REACTION_OPTIONS = [
@@ -175,7 +176,13 @@ function CommentTicker({ comments, onOpen }) {
       title="Click to view all comments"
     >
       <div key={current?._id || safeIndex} className={`comment-ticker-slide comment-ticker--${phase}`}>
-        <div className="comment-ticker-avatar">{initials}</div>
+        <UserAvatar
+          user={typeof current?.commentedBy === 'object' ? current.commentedBy : null}
+          name={fullName}
+          className="comment-ticker-avatar"
+          style={{ width: undefined, height: undefined, fontSize: undefined }}
+          fallback={initials}
+        />
         <div className="comment-ticker-body">
           <strong className="comment-ticker-author">{fullName}:</strong>
           <span className="comment-ticker-text">{current?.comment}</span>
@@ -776,11 +783,18 @@ function Broadcasts() {
 
                 return (
                   <div key={comment._id} className="comment-item">
-                    <div className="comment-avatar" title={fullName}>
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
-                      </svg>
-                    </div>
+                    <UserAvatar
+                      user={typeof comment.commentedBy === 'object' ? comment.commentedBy : null}
+                      name={fullName}
+                      title={fullName}
+                      className="comment-avatar"
+                      style={{ width: undefined, height: undefined, fontSize: undefined }}
+                      fallback={
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
+                          <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
+                        </svg>
+                      }
+                    />
                     <div className="comment-content">
                       <strong className="comment-author">{firstName}:</strong>
                       <span className="comment-text">{comment.comment}</span>
@@ -951,11 +965,16 @@ function Broadcasts() {
         {canCreate && (
           <div className="create-announcement-box">
             <div className="user-avatar">
-              <div className="avatar-circle">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
-                  <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
-                </svg>
-              </div>
+              <UserAvatar
+                user={user}
+                className="avatar-circle"
+                style={{ width: undefined, height: undefined, fontSize: undefined }}
+                fallback={
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
+                  </svg>
+                }
+              />
             </div>
             <input
               type="text"
@@ -1020,11 +1039,16 @@ function Broadcasts() {
               {/* Post Header */}
               <div className="post-header">
                 <div className="post-author">
-                  <div className="author-avatar">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
-                      <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
-                    </svg>
-                  </div>
+                  <UserAvatar
+                    user={broadcast.createdBy}
+                    className="author-avatar"
+                    style={{ width: undefined, height: undefined, fontSize: undefined }}
+                    fallback={
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
+                      </svg>
+                    }
+                  />
                   <div className="author-info">
                     <h4 className="author-name">
                       {broadcast.createdBy?.firstName} {broadcast.createdBy?.lastName}
@@ -1189,7 +1213,12 @@ function Broadcasts() {
               <div key={pin._id} className="pinned-item">
                 <div className="pinned-item-top">
                   <div className="pinned-author">
-                    <div className="pinned-avatar">{pin.createdBy?.firstName?.charAt(0) || 'U'}</div>
+                    <UserAvatar
+                      user={pin.createdBy}
+                      className="pinned-avatar"
+                      style={{ width: undefined, height: undefined, fontSize: undefined }}
+                      fallback={pin.createdBy?.firstName?.charAt(0) || 'U'}
+                    />
                     <div className="pinned-info">
                       <p className="pinned-name">{pin.createdBy?.firstName} {pin.createdBy?.lastName}</p>
                       <span className="pinned-badge">
@@ -1261,11 +1290,16 @@ function Broadcasts() {
                 {/* Header */}
                 <div className="vp-card-header">
                   <div className="vp-author">
-                    <div className="author-avatar" style={{ width: 44, height: 44 }}>
-                      <svg width="22" height="22" viewBox="0 0 24 24" fill="white">
-                        <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
-                      </svg>
-                    </div>
+                    <UserAvatar
+                      user={livePost.createdBy}
+                      size={44}
+                      className="author-avatar"
+                      fallback={
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="white">
+                          <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/>
+                        </svg>
+                      }
+                    />
                     <div>
                       <p className="vp-author-name">{livePost.createdBy?.firstName} {livePost.createdBy?.lastName}</p>
                       <p className="vp-author-meta">{livePost.createdBy?.role?.name || 'Employee'} · {new Date(livePost.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}, {new Date(livePost.createdAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</p>
@@ -1636,17 +1670,14 @@ function Broadcasts() {
                       onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
                     >
                       {/* Avatar */}
-                      <div style={{
-                        width: 40, height: 40, borderRadius: '50%',
-                        background: bg,
-                        display: 'flex', alignItems: 'center', justifyContent: 'center',
-                        color: '#fff',
-                        fontSize: '14px', fontWeight: 700,
-                        flexShrink: 0,
-                        fontFamily: 'Inter, sans-serif'
-                      }}>
-                        {initials || '?'}
-                      </div>
+                      <UserAvatar
+                        user={liker}
+                        size={40}
+                        bg={bg}
+                        fontSize={14}
+                        style={{ fontFamily: 'Inter, sans-serif' }}
+                        fallback={initials || '?'}
+                      />
                       {/* Name + role */}
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#0f172a', fontFamily: 'Inter, sans-serif' }}>

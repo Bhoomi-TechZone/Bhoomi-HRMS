@@ -304,8 +304,8 @@ router.get('/', auth, async (req, res) => {
     const fetchStart = Date.now();
     const leaves = await Leave.find(query)
       .select(selectFields)
-      .populate('employee', 'firstName lastName employeeId department designation')
-      .populate('approvedBy', 'firstName lastName')
+      .populate('employee', 'firstName lastName employeeId department designation profileImage')
+      .populate('approvedBy', 'firstName lastName profileImage')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -335,9 +335,9 @@ router.get('/:id/details', auth, async (req, res) => {
     console.log(`[Leaves API] Fetching full details for leave: ${req.params.id}`);
     
     const leave = await Leave.findById(req.params.id)
-      .populate('employee', 'firstName lastName employeeId department designation email phone')
-      .populate('approvedBy', 'firstName lastName email')
-      .populate('timeline.by', 'firstName lastName');
+      .populate('employee', 'firstName lastName employeeId department designation email phone profileImage')
+      .populate('approvedBy', 'firstName lastName email profileImage')
+      .populate('timeline.by', 'firstName lastName profileImage');
 
     if (!leave) {
       return res.status(404).json({ message: 'Leave not found' });
@@ -834,9 +834,9 @@ router.put('/:id', auth, handleUploadAttachment, async (req, res) => {
         updateQuery,
         { new: true, runValidators: true }
       )
-        .populate('employee', 'firstName lastName employeeId department designation')
-        .populate('approvedBy', 'firstName lastName')
-        .populate('timeline.by', 'firstName lastName');
+        .populate('employee', 'firstName lastName employeeId department designation profileImage')
+        .populate('approvedBy', 'firstName lastName profileImage')
+        .populate('timeline.by', 'firstName lastName profileImage');
 
       if (!leave) {
         return res.status(404).json({ message: 'Leave not found' });
@@ -967,7 +967,7 @@ router.post('/:id/reply', auth, async (req, res) => {
     const { message } = req.body;
     if (!message) return res.status(400).json({ message: 'Message is required' });
 
-    const leave = await Leave.findById(req.params.id).populate('employee', 'firstName lastName employeeId role');
+    const leave = await Leave.findById(req.params.id).populate('employee', 'firstName lastName employeeId role profileImage');
     if (!leave) return res.status(404).json({ message: 'Leave not found' });
 
     const currentUserId = String(req.user?._id || req.user?.userId || '');
@@ -990,8 +990,8 @@ router.post('/:id/reply', auth, async (req, res) => {
 
     // Re-fetch the leave to get the updated timeline and populate
     const updatedLeave = await Leave.findById(leave._id)
-      .populate('employee', 'firstName lastName employeeId role')
-      .populate('timeline.by', 'firstName lastName');
+      .populate('employee', 'firstName lastName employeeId role profileImage')
+      .populate('timeline.by', 'firstName lastName profileImage');
 
     // Notifications
     try {

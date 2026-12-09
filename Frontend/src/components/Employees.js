@@ -19,6 +19,7 @@ import {
 import { Download, Eye, EyeOff, UserX, UserCheck, MoreVertical, Edit2, Trash2, Lock, CheckCircle2, AlertCircle } from 'lucide-react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
+import UserAvatar from './UserAvatar';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend);
 
@@ -3462,20 +3463,16 @@ function Employees() {
                   </td>
                   <td style={{ padding: "7px 12px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: "8px", justifyContent: "flex-start" }}>
-                      <div style={{
-                        width: "32px",
-                        height: "32px",
-                        borderRadius: "50%",
-                        background: "#166534",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}>
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
-                          <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z" />
-                        </svg>
-                      </div>
+                      <UserAvatar
+                        user={employee}
+                        size={32}
+                        bg="#166534"
+                        fallback={
+                          <svg width="18" height="18" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
+                            <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z" />
+                          </svg>
+                        }
+                      />
                       <div style={{ textAlign: "left" }}>
                         <div style={{ fontWeight: "600", color: "#0f172a", fontSize: "12px", fontFamily: "'Inter', sans-serif" }}>
                           {employee.firstName} {employee.lastName}
@@ -5051,15 +5048,17 @@ function Employees() {
                   background: "#f0fdf4",
                   display: "flex", alignItems: "center", justifyContent: "center"
                 }}>
-                  <div style={{
-                    width: "88px", height: "88px", borderRadius: "50%",
-                    background: "#166534",
-                    display: "flex", alignItems: "center", justifyContent: "center"
-                  }}>
-                    <svg width="40" height="40" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
-                      <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z" />
-                    </svg>
-                  </div>
+                  <UserAvatar
+                    user={selectedEmployee}
+                    size={96}
+                    bg="#166534"
+                    style={{ border: selectedEmployee?.profileImage ? "3px solid #ffffff" : undefined, boxShadow: "0 4px 14px rgba(22, 101, 52, 0.15)" }}
+                    fallback={
+                      <svg width="40" height="40" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z" />
+                      </svg>
+                    }
+                  />
                 </div>
 
                 {/* Name + verified */}
@@ -6478,20 +6477,16 @@ function Employees() {
                   border: '1px solid #bae6fd'
                 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <div style={{
-                      width: '36px',
-                      height: '36px',
-                      borderRadius: '50%',
-                      background: '#166534',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
-                    }}>
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z" />
-                      </svg>
-                    </div>
+                    <UserAvatar
+                      user={selectedEmployeeForPassword}
+                      size={36}
+                      bg="#166534"
+                      fallback={
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="white" xmlns="http://www.w3.org/2000/svg">
+                          <path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z" />
+                        </svg>
+                      }
+                    />
                     <div>
                       <div style={{ fontSize: '15px', fontWeight: '600', color: '#0f172a', marginBottom: '2px' }}>
                         {selectedEmployeeForPassword?.firstName} {selectedEmployeeForPassword?.lastName}

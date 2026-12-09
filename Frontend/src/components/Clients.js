@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import api from "../api/axios";
 import { useAuth } from "../context/AuthContext";
 import NotificationBell from "./NotificationBell";
+import UserAvatar from "./UserAvatar";
 
 const emptyClientForm = {
   // Basic Details
@@ -3865,9 +3866,14 @@ function Clients() {
                           const assignmentDate = selectedProjectForAssignment.employeeAssignmentDates?.[emp._id];
                           return (
                             <div key={emp._id} style={{ display: "flex", alignItems: "center", gap: "12px", padding: "8px 0", borderBottom: index === assignedEmployeesInfo.length - 1 ? 'none' : '1px solid #f3f4f6' }}>
-                              <div style={{ width: "32px", height: "32px", borderRadius: "50%", background: "#e2e8f0", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "12px", fontWeight: 600, color: "#475569" }}>
-                                {emp.firstName?.charAt(0)}{emp.lastName?.charAt(0)}
-                              </div>
+                              <UserAvatar
+                                user={emp}
+                                size={32}
+                                bg="#e2e8f0"
+                                color="#475569"
+                                fontSize={12}
+                                fallback={`${emp.firstName?.charAt(0) || ''}${emp.lastName?.charAt(0) || ''}`}
+                              />
                               <div>
                                 <div style={{ fontSize: "13px", fontWeight: 600, color: "#111827" }}>{emp.firstName} {emp.lastName}</div>
                                 <div style={{ fontSize: "11px", color: "#6b7280" }}>{emp.designation || emp.role?.name || 'Employee'}</div>

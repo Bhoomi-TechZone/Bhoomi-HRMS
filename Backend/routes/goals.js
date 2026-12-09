@@ -76,7 +76,7 @@ router.get('/', auth, async (req, res) => {
     const goals = await Goal.find(query)
       .populate({
         path: 'employee',
-        select: 'firstName lastName employeeId department designation',
+        select: 'firstName lastName employeeId department designation profileImage',
         options: { lean: true }
       })
       .populate({
@@ -91,12 +91,12 @@ router.get('/', auth, async (req, res) => {
       })
       .populate({
         path: 'createdBy',
-        select: 'firstName lastName',
+        select: 'firstName lastName profileImage',
         options: { lean: true }
       })
       .populate({
         path: 'reviewRequest.teamLeader',
-        select: 'firstName lastName',
+        select: 'firstName lastName profileImage',
         options: { lean: true }
       })
       .sort({ createdAt: -1 })

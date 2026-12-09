@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
+import UserAvatar from './UserAvatar';
 
 function Roles() {
   const { user, refreshUser, hasPermission } = useAuth();
@@ -957,9 +958,15 @@ function Roles() {
                 <div style={{ display: 'flex', flexDirection: 'column' }}>
                   {roleUsers.map(emp => (
                     <div key={emp._id} style={{ display: 'flex', alignItems: 'center', padding: '12px 24px', borderBottom: '1px solid #f8fafc' }}>
-                      <div style={{ width: '32px', height: '32px', borderRadius: '50%', background: '#e0f2fe', color: '#0369a1', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '600', fontSize: '12px', marginRight: '12px' }}>
-                        {emp.firstName?.charAt(0) || ''}{emp.lastName?.charAt(0) || ''}
-                      </div>
+                      <UserAvatar
+                        user={emp}
+                        size={32}
+                        bg="#e0f2fe"
+                        color="#0369a1"
+                        fontSize={12}
+                        style={{ marginRight: '12px' }}
+                        fallback={`${emp.firstName?.charAt(0) || ''}${emp.lastName?.charAt(0) || ''}`}
+                      />
                       <div>
                         <div style={{ fontSize: '13px', fontWeight: '500', color: '#0f172a' }}>{emp.firstName} {emp.lastName}</div>
                         <div style={{ fontSize: '11px', color: '#64748b' }}>{emp.email}</div>

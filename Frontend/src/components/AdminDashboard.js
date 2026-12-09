@@ -4,6 +4,7 @@ import { Pie } from 'react-chartjs-2';
 import { Chart as ChartJS, ArcElement, Tooltip as ChartTooltip, Legend as ChartLegend } from 'chart.js';
 import { useAuth } from '../context/AuthContext';
 import api from '../api/axios';
+import UserAvatar from './UserAvatar';
 import './AdminDasboard.css';
 import {
   Users,
@@ -1381,7 +1382,7 @@ function AdminDashboard() {
                             <td style={{ padding: '10px 12px' }}>
                               <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 7px', border: '1px solid #e2e8f0', borderRadius: '7px', background: '#f8fafc', fontSize: '10px', fontWeight: 600, color: lead.assignedTo ? '#0f172a' : '#94a3b8', whiteSpace: 'nowrap', maxWidth: '140px', overflow: 'hidden' }}>
                                 {lead.assignedTo ? (
-                                  <span style={{ width: '16px', height: '16px', borderRadius: '50%', background: '#3b82f6', color: '#fff', fontSize: '8px', fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{assignedInitials}</span>
+                                  <UserAvatar user={typeof lead.assignedTo === 'object' ? lead.assignedTo : null} name={assignedInitials} size={16} bg="#3b82f6" fontSize={8} fallback={assignedInitials} />
                                 ) : (
                                   <span style={{ width: '16px', height: '16px', borderRadius: '50%', background: '#f1f5f9', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }} />
                                 )}
@@ -1909,9 +1910,15 @@ function AdminDashboard() {
                         
                         return (
                           <div key={memberId} style={{ display: "flex", alignItems: "center", gap: "12px", padding: "8px 12px", border: "1px solid #f1f5f9", borderRadius: "8px" }}>
-                            <div style={{ width: "28px", height: "28px", borderRadius: "50%", background: "#e2e8f0", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "12px", fontWeight: 700, color: "#475569", flexShrink: 0 }}>
-                              {empName !== "Employee" ? empName.charAt(0).toUpperCase() : "?"}
-                            </div>
+                            <UserAvatar
+                              user={typeof emp === "object" ? emp : null}
+                              name={empName}
+                              size={28}
+                              bg="#e2e8f0"
+                              color="#475569"
+                              fontSize={12}
+                              fallback={empName !== "Employee" ? empName.charAt(0).toUpperCase() : "?"}
+                            />
                             <div style={{ flex: 1 }}>
                               <div style={{ fontSize: "13px", fontWeight: 600, color: "#0f172a" }}>{empName}</div>
                               <div style={{ fontSize: "11px", color: "#64748b", marginTop: "4px", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
@@ -2023,7 +2030,7 @@ function AdminDashboard() {
                   <img
                     src={employeeSummaryData.profileImage || employeeSummaryData.avatar || employeeSummaryData.photo}
                     alt={employeeSummaryData ? `${employeeSummaryData.firstName} ${employeeSummaryData.lastName}` : "Member"}
-                    style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                    style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "center top" }}
                   />
                 ) : (
                   <div

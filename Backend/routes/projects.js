@@ -125,14 +125,14 @@ router.get('/', auth, async (req, res) => {
       projects = await Project.find(query)
         .populate({
           path: 'assignedEmployees',
-          select: 'firstName lastName employeeId department designation email officialEmail role',
+          select: 'firstName lastName employeeId department designation email officialEmail role profileImage',
           populate: { path: 'role', select: 'name' }
         })
-        .populate('createdBy', 'firstName lastName email')
+        .populate('createdBy', 'firstName lastName email profileImage')
         .populate('paymentHistory.recordedBy', 'firstName lastName email')
         .populate('documents.uploadedBy', 'firstName lastName')
-        .populate('activities.performedBy', 'firstName lastName')
-        .populate('activities.targetUser', 'firstName lastName')
+        .populate('activities.performedBy', 'firstName lastName profileImage')
+        .populate('activities.targetUser', 'firstName lastName profileImage')
         .sort({ createdAt: -1 })
         .allowDiskUse(true)
         .lean();
@@ -206,10 +206,10 @@ router.post('/', auth, checkPermission(['projects', 'assignments'], 'create'), u
 
     await project.populate({
       path: 'assignedEmployees',
-      select: 'firstName lastName employeeId department designation email officialEmail role',
+      select: 'firstName lastName employeeId department designation email officialEmail role profileImage',
       populate: { path: 'role', select: 'name' }
     });
-    await project.populate('createdBy', 'firstName lastName');
+    await project.populate('createdBy', 'firstName lastName profileImage');
     await project.populate('documents.uploadedBy', 'firstName lastName');
 
     // Notifications
@@ -360,14 +360,14 @@ router.put('/:id', auth, checkPermission(['projects', 'assignments', 'accounts']
     )
       .populate({
         path: 'assignedEmployees',
-        select: 'firstName lastName employeeId department designation email officialEmail role',
+        select: 'firstName lastName employeeId department designation email officialEmail role profileImage',
         populate: { path: 'role', select: 'name' }
       })
-      .populate('createdBy', 'firstName lastName email')
+      .populate('createdBy', 'firstName lastName email profileImage')
       .populate('paymentHistory.recordedBy', 'firstName lastName email')
       .populate('documents.uploadedBy', 'firstName lastName')
-      .populate('activities.performedBy', 'firstName lastName')
-      .populate('activities.targetUser', 'firstName lastName');
+      .populate('activities.performedBy', 'firstName lastName profileImage')
+      .populate('activities.targetUser', 'firstName lastName profileImage');
 
     if (!project) {
       return res.status(404).json({ message: 'Project not found' });
@@ -529,13 +529,13 @@ router.post('/:id/remarks', auth, async (req, res) => {
     )
       .populate({
         path: 'assignedEmployees',
-        select: 'firstName lastName employeeId department designation email officialEmail role',
+        select: 'firstName lastName employeeId department designation email officialEmail role profileImage',
         populate: { path: 'role', select: 'name' }
       })
-      .populate('createdBy', 'firstName lastName')
+      .populate('createdBy', 'firstName lastName profileImage')
       .populate('documents.uploadedBy', 'firstName lastName')
-      .populate('activities.performedBy', 'firstName lastName')
-      .populate('activities.targetUser', 'firstName lastName');
+      .populate('activities.performedBy', 'firstName lastName profileImage')
+      .populate('activities.targetUser', 'firstName lastName profileImage');
 
     if (!project) {
       return res.status(404).json({ message: 'Project not found' });
