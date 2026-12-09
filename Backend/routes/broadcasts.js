@@ -8,6 +8,49 @@ const User = require('../models/User');
 const { sendNotification } = require('../utils/socketNotifier');
 const dashboardCache = require('../utils/dashboardCache');
 
+const VALID_REACTIONS = ['like', 'heart', 'laugh', 'sad', 'angry'];
+
+function normalizeBroadcastReactions(broadcast) {
+  const existingReactions = Array.isArray(broadcast.reactions) ? broadcast.reactions : [];
+  const reactionMap = new Map();
+
+  existingReactions.forEach((r) => {
+    if (r && r.user) {
+      const uid = r.user._id ? r.user._id.toString() : r.user.toString();
+      reactionMap.set(uid, {
+        user: uid,
+        type: VALID_REACTIONS.includes(r.type) ? r.type : 'like'
+      });
+    }
+  });
+
+  // Backfill legacy likes as 'like' if not already in reactions
+  if (Array.isArray(broadcast.likes)) {
+    broadcast.likes.forEach((u) => {
+      if (u) {
+        const uid = u._id ? u._id.toString() : u.toString();
+        if (!reactionMap.has(uid)) {
+          reactionMap.set(uid, { user: uid, type: 'like' });
+        }
+      }
+    });
+  }
+
+  const normalizedReactions = Array.from(reactionMap.values());
+  const reactionCounts = { like: 0, heart: 0, laugh: 0, sad: 0, angry: 0 };
+  normalizedReactions.forEach((r) => {
+    if (reactionCounts[r.type] !== undefined) {
+      reactionCounts[r.type] += 1;
+    }
+  });
+
+  return {
+    reactions: normalizedReactions,
+    reactionCounts,
+    likesCount: normalizedReactions.length
+  };
+}
+
 // Get all broadcasts (Optimized with Caching)
 router.get('/', auth, async (req, res) => {
   try {
@@ -27,24 +70,42 @@ router.get('/', auth, async (req, res) => {
       console.log('[Broadcasts API] Using LEGACY mode (no pagination) - loading ALL records');
       const startTime = Date.now();
       
-      const broadcasts = await Broadcast.find({ isActive: true })
-        .populate({
-          path: 'createdBy',
-          select: 'firstName lastName role',
-          populate: { path: 'role', select: 'name' }
-        })
-        .sort({ createdAt: -1 })
-        .lean();
+      const [broadcasts, allBroadcastComments] = await Promise.all([
+        Broadcast.find({ isActive: true })
+          .populate({
+            path: 'createdBy',
+            select: 'firstName lastName role',
+            populate: { path: 'role', select: 'name' }
+          })
+          .sort({ createdAt: -1 })
+          .lean(),
+        BroadcastComment.find()
+          .populate('commentedBy', 'firstName lastName')
+          .sort({ createdAt: 1 })
+          .lean()
+      ]);
+
+      const commentsMap = new Map();
+      allBroadcastComments.forEach((c) => {
+        const bid = c.broadcast?.toString();
+        if (!bid) return;
+        if (!commentsMap.has(bid)) commentsMap.set(bid, []);
+        commentsMap.get(bid).push(c);
+      });
       
-      // Add lightweight metadata (counts only, no full comment arrays)
-      const broadcastsWithMetadata = broadcasts.map(broadcast => ({
-        ...broadcast,
-        viewCount: broadcast.viewedBy?.length || 0,
-        // Don't fetch comments here - they'll be loaded on-demand
-        commentsCount: broadcast.commentsCount || 0,
-        likesCount: broadcast.likesCount || 0,
-        sharesCount: broadcast.sharesCount || 0
-      }));
+      // Add metadata (accurate comments & reaction counts)
+      const broadcastsWithMetadata = broadcasts.map(broadcast => {
+        const reactionData = normalizeBroadcastReactions(broadcast);
+        const comments = commentsMap.get(broadcast._id.toString()) || [];
+        return {
+          ...broadcast,
+          ...reactionData,
+          comments,
+          viewCount: broadcast.viewedBy?.length || 0,
+          commentsCount: comments.length,
+          sharesCount: broadcast.sharesCount || 0
+        };
+      });
       
       // OPTIMIZED: Cache for 10 seconds
       dashboardCache.set(cacheKey, broadcastsWithMetadata, 10 * 1000);
@@ -75,14 +136,32 @@ router.get('/', auth, async (req, res) => {
       .skip(skip)
       .limit(limit)
       .lean();
+
+    const broadcastIds = broadcasts.map(b => b._id);
+    const pageComments = await BroadcastComment.find({ broadcast: { $in: broadcastIds } })
+      .populate('commentedBy', 'firstName lastName')
+      .sort({ createdAt: 1 })
+      .lean();
+    const commentsMap = new Map();
+    pageComments.forEach((c) => {
+      const bid = c.broadcast?.toString();
+      if (!bid) return;
+      if (!commentsMap.has(bid)) commentsMap.set(bid, []);
+      commentsMap.get(bid).push(c);
+    });
     
-    const broadcastsWithMetadata = broadcasts.map(broadcast => ({
-      ...broadcast,
-      viewCount: broadcast.viewedBy?.length || 0,
-      commentsCount: broadcast.commentsCount || 0,
-      likesCount: broadcast.likesCount || 0,
-      sharesCount: broadcast.sharesCount || 0
-    }));
+    const broadcastsWithMetadata = broadcasts.map(broadcast => {
+      const reactionData = normalizeBroadcastReactions(broadcast);
+      const comments = commentsMap.get(broadcast._id.toString()) || [];
+      return {
+        ...broadcast,
+        ...reactionData,
+        comments,
+        viewCount: broadcast.viewedBy?.length || 0,
+        commentsCount: comments.length,
+        sharesCount: broadcast.sharesCount || 0
+      };
+    });
     
     console.log(`[Broadcasts API] Fetched ${broadcastsWithMetadata.length} broadcasts in ${Date.now() - fetchStart}ms`);
     
@@ -123,9 +202,14 @@ router.get('/:id/details', auth, async (req, res) => {
       .populate('commentedBy', 'firstName lastName')
       .sort({ createdAt: 1 });
 
+    const broadcastObj = broadcast.toObject();
+    const reactionData = normalizeBroadcastReactions(broadcastObj);
+
     const broadcastWithComments = {
-      ...broadcast.toObject(),
+      ...broadcastObj,
+      ...reactionData,
       comments: comments,
+      commentsCount: comments.length,
       viewCount: broadcast.viewedBy?.length || 0
     };
 
@@ -255,6 +339,7 @@ router.delete('/:id', auth, checkPermission('broadcasts', 'delete'), async (req,
     }
 
     await Broadcast.findByIdAndDelete(req.params.id);
+    dashboardCache.invalidatePattern('broadcasts:*');
     res.json({ message: 'Broadcast deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Error deleting broadcast' });
@@ -316,8 +401,9 @@ router.post('/:id/comments', auth, async (req, res) => {
       commentedBy: req.user._id
     });
 
-    broadcast.commentsCount = (broadcast.commentsCount || 0) + 1;
+    broadcast.commentsCount = await BroadcastComment.countDocuments({ broadcast: req.params.id });
     await broadcast.save();
+    dashboardCache.invalidatePattern('broadcasts:*');
     
     await newComment.populate('commentedBy', 'firstName lastName');
     res.status(201).json(newComment);
@@ -326,7 +412,7 @@ router.post('/:id/comments', auth, async (req, res) => {
   }
 });
 
-// React/Like a broadcast (toggle)
+// React to a broadcast with emoji type ('like', 'heart', 'laugh', 'sad', 'angry')
 router.post('/:id/react', auth, async (req, res) => {
   try {
     const broadcast = await Broadcast.findById(req.params.id);
@@ -335,23 +421,70 @@ router.post('/:id/react', auth, async (req, res) => {
       return res.status(404).json({ message: 'Broadcast not found' });
     }
 
-    const alreadyLiked = broadcast.likes.some(userId => userId.toString() === req.user._id.toString());
+    const requestedType = req.body?.type;
+    const isExplicitType = requestedType && VALID_REACTIONS.includes(requestedType);
+    const userIdStr = req.user._id.toString();
 
-    if (alreadyLiked) {
-      broadcast.likes = broadcast.likes.filter(userId => userId.toString() !== req.user._id.toString());
+    // Migrate any legacy likes into reactions array so existing counts are preserved
+    const reactionMap = new Map();
+    (broadcast.reactions || []).forEach((r) => {
+      if (r && r.user) {
+        reactionMap.set(r.user.toString(), VALID_REACTIONS.includes(r.type) ? r.type : 'like');
+      }
+    });
+    (broadcast.likes || []).forEach((uid) => {
+      if (uid && !reactionMap.has(uid.toString())) {
+        reactionMap.set(uid.toString(), 'like');
+      }
+    });
+
+    const existingType = reactionMap.get(userIdStr);
+    let actionMessage = 'Reaction added';
+    let currentReaction = null;
+
+    if (isExplicitType) {
+      if (existingType === requestedType) {
+        // Clicking the same emoji toggles it off
+        reactionMap.delete(userIdStr);
+        actionMessage = 'Reaction removed';
+        currentReaction = null;
+      } else {
+        // Setting or switching to the chosen emoji
+        reactionMap.set(userIdStr, requestedType);
+        actionMessage = existingType ? 'Reaction updated' : 'Reaction added';
+        currentReaction = requestedType;
+      }
     } else {
-      broadcast.likes.push(req.user._id);
+      // Direct click on React button without selecting from tray
+      if (existingType) {
+        reactionMap.delete(userIdStr);
+        actionMessage = 'Reaction removed';
+        currentReaction = null;
+      } else {
+        reactionMap.set(userIdStr, 'heart');
+        actionMessage = 'Reaction added';
+        currentReaction = 'heart';
+      }
     }
 
-    broadcast.likesCount = broadcast.likes.length;
+    broadcast.reactions = Array.from(reactionMap.entries()).map(([user, type]) => ({ user, type }));
+    broadcast.likes = Array.from(reactionMap.keys());
+    broadcast.likesCount = broadcast.reactions.length;
     await broadcast.save();
+    dashboardCache.invalidatePattern('broadcasts:*');
+
+    const summary = normalizeBroadcastReactions(broadcast.toObject());
 
     res.json({
-      message: alreadyLiked ? 'Reaction removed' : 'Reaction added',
-      likesCount: broadcast.likesCount,
-      liked: !alreadyLiked
+      message: actionMessage,
+      likesCount: summary.likesCount,
+      liked: Boolean(currentReaction),
+      userReaction: currentReaction,
+      reactions: summary.reactions,
+      reactionCounts: summary.reactionCounts
     });
   } catch (error) {
+    console.error('Error updating reaction:', error);
     res.status(500).json({ message: 'Error updating reaction' });
   }
 });
@@ -373,6 +506,7 @@ router.post('/:id/share', auth, async (req, res) => {
 
     broadcast.sharesCount = broadcast.shares.length;
     await broadcast.save();
+    dashboardCache.invalidatePattern('broadcasts:*');
 
     res.json({
       message: 'Broadcast shared successfully',
@@ -383,12 +517,17 @@ router.post('/:id/share', auth, async (req, res) => {
   }
 });
 
-// Get list of users who liked a broadcast
+// Get list of users who reacted/liked a broadcast
 router.get('/:id/likes', auth, async (req, res) => {
   try {
     const broadcast = await Broadcast.findById(req.params.id)
       .populate({
         path: 'likes',
+        select: 'firstName lastName role',
+        populate: { path: 'role', select: 'name' }
+      })
+      .populate({
+        path: 'reactions.user',
         select: 'firstName lastName role',
         populate: { path: 'role', select: 'name' }
       });
@@ -397,7 +536,30 @@ router.get('/:id/likes', auth, async (req, res) => {
       return res.status(404).json({ message: 'Broadcast not found' });
     }
 
-    res.json(broadcast.likes || []);
+    const reactorMap = new Map();
+    (broadcast.reactions || []).forEach((r) => {
+      if (r && r.user) {
+        const u = r.user.toObject ? r.user.toObject() : r.user;
+        reactorMap.set(u._id.toString(), {
+          ...u,
+          reactionType: VALID_REACTIONS.includes(r.type) ? r.type : 'like'
+        });
+      }
+    });
+
+    (broadcast.likes || []).forEach((l) => {
+      if (l) {
+        const u = l.toObject ? l.toObject() : l;
+        if (!reactorMap.has(u._id.toString())) {
+          reactorMap.set(u._id.toString(), {
+            ...u,
+            reactionType: 'like'
+          });
+        }
+      }
+    });
+
+    res.json(Array.from(reactorMap.values()));
   } catch (error) {
     res.status(500).json({ message: 'Error fetching likes' });
   }
@@ -426,8 +588,9 @@ router.delete('/:broadcastId/comments/:commentId', auth, checkPermission('broadc
     }
     
     await BroadcastComment.findByIdAndDelete(req.params.commentId);
-        const commentsCount = await BroadcastComment.countDocuments({ broadcast: req.params.broadcastId });
-        await Broadcast.findByIdAndUpdate(req.params.broadcastId, { commentsCount });
+    const commentsCount = await BroadcastComment.countDocuments({ broadcast: req.params.broadcastId });
+    await Broadcast.findByIdAndUpdate(req.params.broadcastId, { commentsCount });
+    dashboardCache.invalidatePattern('broadcasts:*');
     res.json({ message: 'Comment deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Error deleting comment' });
@@ -459,11 +622,15 @@ router.get('/admin/all', auth, async (req, res) => {
           .populate('commentedBy', 'firstName lastName employeeId department designation')
           .sort({ createdAt: 1 });
         
+        const broadcastObj = broadcast.toObject();
+        const reactionData = normalizeBroadcastReactions(broadcastObj);
+
         return {
-          ...broadcast.toObject(),
+          ...broadcastObj,
+          ...reactionData,
           comments: comments,
+          commentsCount: comments.length,
           totalComments: comments.length,
-          likesCount: broadcast.likesCount || 0,
           sharesCount: broadcast.sharesCount || 0,
           viewCount: broadcast.viewedBy.length
         };
@@ -580,6 +747,7 @@ router.delete('/admin/comments/:commentId', auth, async (req, res) => {
       const commentsCount = await BroadcastComment.countDocuments({ broadcast: comment.broadcast._id });
       await Broadcast.findByIdAndUpdate(comment.broadcast._id, { commentsCount });
     }
+    dashboardCache.invalidatePattern('broadcasts:*');
     
     res.json({ 
       message: 'Comment deleted successfully by admin',

@@ -41,6 +41,18 @@ const broadcastSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'
   }],
+  reactions: [{
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true
+    },
+    type: {
+      type: String,
+      enum: ['like', 'heart', 'laugh', 'sad', 'angry'],
+      default: 'like'
+    }
+  }],
   shares: [{
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'
