@@ -1,4 +1,5 @@
 const nodemailer = require('nodemailer');
+const msEmailService = require('../services/emailService');
 
 // Create reusable transporter object using SMTP (GoDaddy - for salary, offer letters, etc.)
 const transporter = nodemailer.createTransport({
@@ -6,8 +7,8 @@ const transporter = nodemailer.createTransport({
   port: Number(process.env.SMTP_PORT) || 587,
   secure: Number(process.env.SMTP_PORT) === 465, // automatically handle
   auth: {
-    user: process.env.SMTP_EMAIL || 'arzumehreen050@gmail.com',
-    pass: process.env.SMTP_PASSWORD || 'cpus ctsa fdtm dmqs'
+    user: process.env.SMTP_EMAIL,
+    pass: process.env.SMTP_PASSWORD
   }
 });
 
@@ -171,6 +172,17 @@ const sendSalaryPaidEmail = async (employee, payroll, monthName, year, pdfBuffer
       ];
     }
 
+    if (msEmailService.isMicrosoftMailConfigured()) {
+      await msEmailService.sendEmail({
+        to: mailOptions.to,
+        subject: mailOptions.subject,
+        html: mailOptions.html,
+        attachments: mailOptions.attachments,
+      });
+      console.log(`✅ Salary paid email sent via Microsoft 365 to ${employee.email}`);
+      return { success: true };
+    }
+
     const info = await transporter.sendMail(mailOptions);
     console.log(`✅ Salary paid email sent to ${employee.email}: ${info.messageId}`);
     return { success: true, messageId: info.messageId };
@@ -322,6 +334,16 @@ const sendOfferLetterEmail = async (letter, company = {}) => {
         </html>
       `
     };
+
+    if (msEmailService.isMicrosoftMailConfigured()) {
+      await msEmailService.sendEmail({
+        to: mailOptions.to,
+        subject: mailOptions.subject,
+        html: mailOptions.html,
+      });
+      console.log(`✅ Offer letter email sent via Microsoft 365 to ${email}`);
+      return { success: true };
+    }
 
     const info = await transporter.sendMail(mailOptions);
     console.log(`✅ Offer letter email sent to ${email}: ${info.messageId}`);

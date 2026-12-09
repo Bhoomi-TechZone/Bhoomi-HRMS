@@ -96,6 +96,10 @@ function Letters() {
   const [isEditingDoc, setIsEditingDoc] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
 
+  // Send Letter via Email Modal
+  const [sendLetterModal, setSendLetterModal] = useState(null); // { doc, to, subject, message }
+  const [sendingLetter, setSendingLetter] = useState(false);
+
   // Sales Joining Letter
   const [showJoiningLetterModal, setShowJoiningLetterModal] = useState(false);
   const [showITOfferLetterModal, setShowITOfferLetterModal] = useState(false);
@@ -2201,6 +2205,73 @@ function Letters() {
     catch (e) { alert('Error deleting letter'); }
   };
 
+  const handleOpenSendLetterModal = (doc) => {
+    if (!doc) return;
+    const recipientName = (
+      doc.metadata?.clientName ||
+      (doc.employee ? `${doc.employee.firstName || ''} ${doc.employee.lastName || ''}`.trim() : '')
+    ).trim();
+
+    let resolvedEmail = (
+      doc.employee?.email ||
+      doc.employee?.officialEmail ||
+      doc.placeholderData?.emailId ||
+      doc.placeholderData?.email ||
+      doc.metadata?.email ||
+      ''
+    ).trim();
+
+    if (!resolvedEmail && recipientName) {
+      const matchedEmp = employees.find(
+        (e) => `${e.firstName || ''} ${e.lastName || ''}`.trim().toLowerCase() === recipientName.toLowerCase()
+      );
+      if (matchedEmp) {
+        resolvedEmail = (matchedEmp.email || matchedEmp.officialEmail || '').trim();
+      }
+    }
+
+    setSendLetterModal({
+      doc,
+      recipientName,
+      to: resolvedEmail,
+      subject: `${doc.title || 'Official Letter'} - Bhoomi Techzone Pvt. Ltd.`,
+      message: `Please find attached your ${doc.title || 'official letter'} (${doc.documentNumber || 'HR Document'}).\n\nIf you have any questions or need further clarification, feel free to reply to this email.`,
+    });
+  };
+
+  const handleConfirmSendLetter = async (e) => {
+    e.preventDefault();
+    if (!sendLetterModal?.doc?._id) return;
+    const to = (sendLetterModal.to || '').trim();
+    if (!to) {
+      alert('Please enter the employee email address.');
+      return;
+    }
+
+    setSendingLetter(true);
+    try {
+      const res = await api.post('/email/send-letter', {
+        documentId: sendLetterModal.doc._id,
+        to,
+        subject: sendLetterModal.subject,
+        message: sendLetterModal.message,
+      });
+      setDocuments((prev) =>
+        prev.map((d) =>
+          d._id === sendLetterModal.doc._id
+            ? { ...d, status: 'sent', sentTo: { email: to, date: new Date().toISOString() } }
+            : d
+        )
+      );
+      setSendLetterModal(null);
+      alert(res.data?.message || `Letter sent successfully to ${to}`);
+    } catch (err) {
+      alert('Failed to send letter: ' + (err.response?.data?.message || err.message));
+    } finally {
+      setSendingLetter(false);
+    }
+  };
+
   const letterEmployeeOptions = useMemo(() => {
     const map = new Map();
     documents.forEach((d) => {
@@ -4274,6 +4345,25 @@ function Letters() {
 
 
 
+          {(canCreate || canUpdate) && (() => {
+            const targetDoc = paginatedDocs.find(d => d._id === openMenuId);
+            return (
+              <button
+                className="letters-kebab-item"
+                onClick={() => {
+                  setOpenMenuId(null);
+                  handleOpenSendLetterModal(targetDoc);
+                }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#166534" strokeWidth="2">
+                  <line x1="22" y1="2" x2="11" y2="13" />
+                  <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                </svg>
+                Send
+              </button>
+            );
+          })()}
+
           {canUpdate && <button
             className="letters-kebab-item"
             onClick={() => {
@@ -4345,6 +4435,146 @@ function Letters() {
       )}
 
       {/* ── Edit Document Modal ── */}
+      {sendLetterModal && (
+        <div className="letters-modal-overlay" onClick={() => !sendingLetter && setSendLetterModal(null)} style={{ zIndex: 9999 }}>
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '480px',
+              background: '#ffffff',
+              borderRadius: '14px',
+              boxShadow: '0 20px 50px rgba(15, 23, 42, 0.22)',
+              overflow: 'hidden'
+            }}
+          >
+            <div style={{
+              padding: '18px 22px',
+              borderBottom: '1px solid #f1f5f9',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}>
+              <div>
+                <div style={{ fontSize: 16, fontWeight: 700, color: '#0f172a' }}>Send Letter via Email</div>
+                <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+                  {sendLetterModal.doc?.documentNumber} • {sendLetterModal.doc?.title}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={sendingLetter}
+                onClick={() => setSendLetterModal(null)}
+                style={{
+                  background: '#f1f5f9',
+                  border: 'none',
+                  width: 30,
+                  height: 30,
+                  borderRadius: '50%',
+                  fontSize: 18,
+                  color: '#475569',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >×</button>
+            </div>
+
+            <form onSubmit={handleConfirmSendLetter}>
+              <div style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{
+                  padding: '9px 12px',
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  borderRadius: 8,
+                  fontSize: 12,
+                  color: '#166534'
+                }}>
+                  Sent from <strong>hr@bhoomitechzone.in</strong> with the generated letter attached automatically.
+                </div>
+
+                <div>
+                  <label className="jl-label" style={{ display: 'block', marginBottom: 5 }}>
+                    Employee Email <span className="jl-req">*</span>
+                  </label>
+                  <input
+                    type="email"
+                    className="jl-input"
+                    placeholder="Enter employee email address"
+                    value={sendLetterModal.to}
+                    onChange={e => setSendLetterModal(prev => prev ? { ...prev, to: e.target.value } : null)}
+                    required
+                  />
+                  {!sendLetterModal.to && (
+                    <div style={{ fontSize: 11.5, color: '#d97706', marginTop: 4 }}>
+                      No email was stored on this record — please enter the recipient&apos;s email above.
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="jl-label" style={{ display: 'block', marginBottom: 5 }}>
+                    Subject <span className="jl-req">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    className="jl-input"
+                    placeholder="Enter email subject"
+                    value={sendLetterModal.subject}
+                    onChange={e => setSendLetterModal(prev => prev ? { ...prev, subject: e.target.value } : null)}
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="jl-label" style={{ display: 'block', marginBottom: 5 }}>
+                    Message
+                  </label>
+                  <textarea
+                    className="jl-input"
+                    rows={4}
+                    placeholder="Enter message to employee..."
+                    value={sendLetterModal.message}
+                    onChange={e => setSendLetterModal(prev => prev ? { ...prev, message: e.target.value } : null)}
+                    style={{ resize: 'vertical' }}
+                  />
+                </div>
+              </div>
+
+              <div style={{
+                padding: '14px 22px',
+                borderTop: '1px solid #f1f5f9',
+                background: '#fafafa',
+                display: 'flex',
+                justifyContent: 'flex-end',
+                gap: 10
+              }}>
+                <button
+                  type="button"
+                  className="jl-btn-cancel"
+                  disabled={sendingLetter}
+                  onClick={() => setSendLetterModal(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="jl-btn-generate"
+                  disabled={sendingLetter}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                    <line x1="22" y1="2" x2="11" y2="13" />
+                    <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                  </svg>
+                  {sendingLetter ? 'Sending…' : 'Send Mail'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {isEditingDoc && (
         <div className="letters-modal-overlay" onClick={() => !savingEdit && setIsEditingDoc(false)} style={{ zIndex: 9999 }}>
           <div className="letters-modal-content" onClick={e => e.stopPropagation()} style={{ width: '90%', maxWidth: '900px', height: '90vh', display: 'flex', flexDirection: 'column', background: '#f8fafc', borderRadius: '12px', overflow: 'hidden' }}>

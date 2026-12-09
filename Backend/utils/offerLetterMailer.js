@@ -1,4 +1,5 @@
 const nodemailer = require('nodemailer');
+const msEmailService = require('../services/emailService');
 
 // ── Gmail transporter – used only for offer letter emails ──
 const mailer = nodemailer.createTransport({
@@ -136,6 +137,16 @@ const sendOfferLetterEmail = async (letter, company = {}) => {
         </html>
       `,
     };
+
+    if (msEmailService.isMicrosoftMailConfigured()) {
+      await msEmailService.sendEmail({
+        to: mail.to,
+        subject: mail.subject,
+        html: mail.html,
+      });
+      console.log(`[MailService] Offer letter sent via Microsoft 365 to ${toEmail}`);
+      return { success: true };
+    }
 
     const info = await mailer.sendMail(mail);
     console.log(`[MailService] Offer letter sent to ${toEmail}: ${info.messageId}`);

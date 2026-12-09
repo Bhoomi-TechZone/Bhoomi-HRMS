@@ -128,7 +128,7 @@ router.get('/', auth, async (req, res) => {
       const documents = await GeneratedDocument.find(filters)
         .select(selectFields)
         .populate('template', 'name type')
-        .populate('employee', 'firstName lastName email employeeId')
+        .populate('employee', 'firstName lastName email officialEmail employeeId')
         .populate('generatedBy', 'firstName lastName')
         .sort({ createdAt: -1 })
         .lean();
@@ -154,7 +154,7 @@ router.get('/', auth, async (req, res) => {
     const documents = await GeneratedDocument.find(filters)
       .select(selectFields)
       .populate('template', 'name type')
-      .populate('employee', 'firstName lastName email employeeId')
+      .populate('employee', 'firstName lastName email officialEmail employeeId')
       .populate('generatedBy', 'firstName lastName')
       .sort({ createdAt: -1 })
       .skip(skip)
@@ -185,7 +185,7 @@ router.get('/:id', auth, async (req, res) => {
   try {
     const document = await GeneratedDocument.findById(req.params.id)
       .populate('template')
-      .populate('employee', 'firstName lastName email employeeId')
+      .populate('employee', 'firstName lastName email officialEmail employeeId')
       .populate('generatedBy', 'firstName lastName');
     if (!document) {
       return res.status(404).json({ message: 'Document not found' });
@@ -800,5 +800,7 @@ router.post('/generate-offer-letter', auth, checkPermission(['documents', 'lette
     res.status(500).json({ message: error.message });
   }
 });
+
+router.resolveDocumentFile = resolveDocumentFile;
 
 module.exports = router;

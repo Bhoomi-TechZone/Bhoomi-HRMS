@@ -327,6 +327,7 @@ app.use("/api/notifications", require("./routes/notifications"));
 app.use("/api/monitoring", require("./routes/monitoring"));
 app.use("/api/access-policies", require("./routes/access-policies"));
 app.use("/api/master-data", require("./routes/master-data"));
+app.use("/api/email", require("./routes/emailRoutes"));
 
 /* ================= GMAIL OAUTH CALLBACK (top-level) ======== */
 const gmailService = require("./services/gmailService");
