@@ -8,6 +8,54 @@ const OfferLetter = require('../models/OfferLetter');
 const CompanySettings = require('../models/CompanySettings');
 const auth = require('../middleware/auth');
 const { sendOfferLetterEmail } = require('../utils/offerLetterMailer');
+const { sendInterviewScheduleEmail, sendInterviewCancellationEmail } = require('../services/emailService');
+
+const ALLOWED_INTERVIEW_STATUSES = ['New', 'Scheduled', 'Completed', 'Cancelled', 'Pending'];
+
+async function dispatchInterviewEmail(interview, mode = 'scheduled') {
+    const recipient = String(interview?.candidateId?.email || '').trim();
+    if (!recipient) {
+        return {
+            emailSent: false,
+            emailType: mode,
+            emailRecipient: null,
+            emailError: 'Candidate email address is missing'
+        };
+    }
+
+    try {
+        if (mode === 'cancelled') {
+            await sendInterviewCancellationEmail({
+                interview,
+                candidate: interview.candidateId,
+                job: interview.jobId,
+                interviewer: interview.interviewerId
+            });
+        } else {
+            await sendInterviewScheduleEmail({
+                interview,
+                candidate: interview.candidateId,
+                job: interview.jobId,
+                interviewer: interview.interviewerId,
+                isReschedule: mode === 'rescheduled'
+            });
+        }
+        return {
+            emailSent: true,
+            emailType: mode,
+            emailRecipient: recipient,
+            emailError: null
+        };
+    } catch (mailErr) {
+        console.error(`Interview ${mode} email failed:`, mailErr.message);
+        return {
+            emailSent: false,
+            emailType: mode,
+            emailRecipient: recipient,
+            emailError: mailErr.message || 'Failed to send interview email'
+        };
+    }
+}
 
 // Helper to generate Application ID
 const generateAppId = () => {
@@ -650,7 +698,7 @@ router.post('/interviews', auth, async (req, res) => {
             interviewerId: interviewerId || req.user?._id || null,
             date: new Date(date),
             type: type || 'Video',
-            status: status || 'Scheduled',
+            status: status || 'New',
             location: location || '',
             meetingLink: meetingLink || location || '',
             round: round || 'Technical & HR',
@@ -671,7 +719,14 @@ router.post('/interviews', auth, async (req, res) => {
             { path: 'interviewerId', select: 'firstName lastName email' }
         ]);
 
-        res.status(201).json(interview);
+        const mailStatus = interview.status === 'Scheduled'
+            ? await dispatchInterviewEmail(interview, 'scheduled')
+            : { emailSent: false, emailType: null, emailRecipient: interview.candidateId?.email || null, emailError: null };
+
+        res.status(201).json({
+            ...interview.toObject(),
+            ...mailStatus
+        });
     } catch (error) {
         console.error('Error scheduling interview:', error);
         res.status(400).json({ message: error.message || 'Failed to schedule interview' });
@@ -735,9 +790,16 @@ router.get('/interviews/:id', auth, async (req, res) => {
 // Update Interview (Date, notes, feedback, status, type, interviewer, etc.)
 router.put('/interviews/:id', auth, async (req, res) => {
     try {
-        const updateData = { ...req.body };
+        const prevInterview = await Interview.findById(req.params.id).lean();
+        if (!prevInterview) return res.status(404).json({ message: 'Interview not found' });
+
+        const { resendEmail, ...rawBody } = req.body || {};
+        const updateData = { ...rawBody };
         if (updateData.date) {
             updateData.date = new Date(updateData.date);
+        }
+        if (updateData.location !== undefined && updateData.meetingLink === undefined) {
+            updateData.meetingLink = updateData.location;
         }
 
         const interview = await Interview.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true })
@@ -746,7 +808,32 @@ router.put('/interviews/:id', auth, async (req, res) => {
             .populate('interviewerId', 'firstName lastName email');
 
         if (!interview) return res.status(404).json({ message: 'Interview not found' });
-        res.json(interview);
+
+        const prevTime = prevInterview.date ? new Date(prevInterview.date).getTime() : null;
+        const nextTime = interview.date ? new Date(interview.date).getTime() : null;
+        const scheduleDetailsChanged =
+            resendEmail === true ||
+            prevTime !== nextTime ||
+            (updateData.type !== undefined && String(prevInterview.type || '') !== String(interview.type || '')) ||
+            (updateData.round !== undefined && String(prevInterview.round || '') !== String(interview.round || '')) ||
+            (updateData.location !== undefined && String(prevInterview.location || '') !== String(interview.location || '')) ||
+            (updateData.meetingLink !== undefined && String(prevInterview.meetingLink || '') !== String(interview.meetingLink || '')) ||
+            (updateData.interviewerId !== undefined && String(prevInterview.interviewerId || '') !== String(interview.interviewerId?._id || interview.interviewerId || '')) ||
+            (updateData.notes !== undefined && String(prevInterview.notes || '') !== String(interview.notes || ''));
+
+        let mailStatus = { emailSent: false, emailType: null, emailRecipient: interview.candidateId?.email || null, emailError: null };
+        if (prevInterview.status !== 'Scheduled' && interview.status === 'Scheduled') {
+            mailStatus = await dispatchInterviewEmail(interview, 'scheduled');
+        } else if (prevInterview.status !== 'Cancelled' && interview.status === 'Cancelled') {
+            mailStatus = await dispatchInterviewEmail(interview, 'cancelled');
+        } else if (scheduleDetailsChanged && interview.status === 'Scheduled') {
+            mailStatus = await dispatchInterviewEmail(interview, 'rescheduled');
+        }
+
+        res.json({
+            ...interview.toObject(),
+            ...mailStatus
+        });
     } catch (error) {
         res.status(400).json({ message: error.message });
     }
@@ -756,17 +843,35 @@ router.put('/interviews/:id', auth, async (req, res) => {
 router.patch('/interviews/:id/status', auth, async (req, res) => {
     try {
         const { status } = req.body;
+        if (!ALLOWED_INTERVIEW_STATUSES.includes(status)) {
+            return res.status(400).json({ message: `Invalid interview status: ${status}` });
+        }
+
+        const prevInterview = await Interview.findById(req.params.id).lean();
+        if (!prevInterview) return res.status(404).json({ message: 'Interview not found' });
+
         const interview = await Interview.findByIdAndUpdate(
             req.params.id,
             { status },
-            { new: true }
+            { new: true, runValidators: true }
         )
             .populate('candidateId', 'firstName lastName email phone applicationId resumeUrl photo status')
             .populate('jobId', 'title department location type')
             .populate('interviewerId', 'firstName lastName email');
 
         if (!interview) return res.status(404).json({ message: 'Interview not found' });
-        res.json(interview);
+
+        let mailStatus = { emailSent: false, emailType: null, emailRecipient: interview.candidateId?.email || null, emailError: null };
+        if (prevInterview.status !== 'Scheduled' && status === 'Scheduled') {
+            mailStatus = await dispatchInterviewEmail(interview, 'scheduled');
+        } else if (prevInterview.status !== 'Cancelled' && status === 'Cancelled') {
+            mailStatus = await dispatchInterviewEmail(interview, 'cancelled');
+        }
+
+        res.json({
+            ...interview.toObject(),
+            ...mailStatus
+        });
     } catch (error) {
         res.status(400).json({ message: error.message });
     }

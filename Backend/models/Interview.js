@@ -25,8 +25,8 @@ const interviewSchema = new mongoose.Schema({
     },
     status: {
         type: String,
-        enum: ['Scheduled', 'Completed', 'Cancelled', 'Pending'],
-        default: 'Scheduled'
+        enum: ['New', 'Scheduled', 'Completed', 'Cancelled', 'Pending'],
+        default: 'New'
     },
     location: {
         type: String,

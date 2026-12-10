@@ -16,7 +16,7 @@ import {
   Tooltip,
   Legend
 } from 'chart.js';
-import { Download, Eye, EyeOff, UserX, UserCheck, MoreVertical, Edit2, Trash2, Lock, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Download, Eye, EyeOff, UserX, UserCheck, MoreVertical, Edit2, Trash2, Lock, CheckCircle2, AlertCircle, Mail, RefreshCw, ChevronDown, Info } from 'lucide-react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
 import UserAvatar from './UserAvatar';
@@ -248,6 +248,17 @@ function Employees() {
   const [formStep, setFormStep] = useState(1);
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitMode, setSubmitMode] = useState('add');
+  const [sendCredModal, setSendCredModal] = useState(false);
+  const [credEmpId, setCredEmpId] = useState('');
+  const [credEmail, setCredEmail] = useState('');
+  const [credPassword, setCredPassword] = useState('');
+  const [showCredPassword, setShowCredPassword] = useState(true);
+  const [isOriginalPassword, setIsOriginalPassword] = useState(false); // Track if showing original password
+  const [showCredEmpDd, setShowCredEmpDd] = useState(false);
+  const [credSearch, setCredSearch] = useState('');
+  const [sendingCredentials, setSendingCredentials] = useState(false);
+  const [mailToast, setMailToast] = useState(null);
   const [loading, setLoading] = useState(true);
   const [docFiles, setDocFiles] = useState({
     aadharCard: null,
@@ -729,8 +740,68 @@ function Employees() {
     setFormStep(prev => prev - 1);
   };
 
-  const handleSubmit = async (e) => {
+  const generateReadablePassword = () => `Bhoomi@${Math.floor(1000 + Math.random() * 9000)}`;
+
+  const showMailToast = (type, text) => {
+    setMailToast({ type, text });
+    setTimeout(() => setMailToast(null), 6000);
+  };
+
+  const openSendCredentialsModal = (emp = null) => {
+    const targetEmp = emp || employees[0] || null;
+    setCredEmpId(targetEmp?._id || '');
+    setCredEmail(targetEmp?.email || targetEmp?.officialEmail || '');
+    
+    // If the employee has a stored initial password, use that (read-only)
+    // Otherwise generate a new one
+    const initialPassword = targetEmp?.initialPassword || '';
+    setCredPassword(initialPassword || generateReadablePassword());
+    setShowCredPassword(true);
+    setShowCredEmpDd(false);
+    setCredSearch('');
+    setSendCredModal(true);
+    
+    // Mark if this is the original password (read-only) or a new one
+    setIsOriginalPassword(!!initialPassword);
+  };
+
+  const handleSendCredentialsSubmit = async (e) => {
     e.preventDefault();
+    if (!credEmpId) {
+      alert('Please select an employee.');
+      return;
+    }
+    if (!credEmail || !credEmail.trim()) {
+      alert('Employee email address is required.');
+      return;
+    }
+    if (!credPassword || credPassword.trim().length < 6) {
+      alert('Password must be at least 6 characters long.');
+      return;
+    }
+
+    setSendingCredentials(true);
+    try {
+      const res = await api.post(`/employees/${credEmpId}/send-credentials`, {
+        password: credPassword.trim(),
+        recipientEmail: credEmail.trim(),
+        loginUrl: `${window.location.origin}/login`
+      });
+      setSendCredModal(false);
+      
+      // Refetch employees to get updated initialPassword
+      fetchEmployees();
+      
+      showMailToast('success', res.data?.message || `Login credentials sent to ${credEmail.trim()}`);
+    } catch (error) {
+      alert(error.response?.data?.message || 'Failed to send login credentials email');
+    } finally {
+      setSendingCredentials(false);
+    }
+  };
+
+  const handleSubmit = async (e, sendCredentialsFlag = false) => {
+    if (e && e.preventDefault) e.preventDefault();
     if (isSubmitting) return;
     if (existingEmpForAddId) {
       alert(`Employee ID ${formData.employeeId} is already assigned to another employee. Please enter a unique Employee ID.`);
@@ -740,6 +811,7 @@ function Employees() {
       alert("Please select a Shift Type.");
       return;
     }
+    setSubmitMode(sendCredentialsFlag ? 'add_and_send' : 'add');
     setIsSubmitting(true);
     try {
       const data = new FormData();
@@ -767,9 +839,13 @@ function Employees() {
           data.append(key, docFiles[key]);
         }
       });
+      if (sendCredentialsFlag) {
+        data.append('sendCredentials', 'true');
+        data.append('loginUrl', `${window.location.origin}/login`);
+      }
 
       if (!canCreateEmployee) return;
-      await api.post("/employees", data, {
+      const createRes = await api.post("/employees", data, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
 
@@ -824,7 +900,17 @@ function Employees() {
         otherDocs: null
       });
       fetchEmployees();
-      alert("Employee added successfully!");
+      if (sendCredentialsFlag) {
+        if (createRes?.data?.emailSent) {
+          showMailToast('success', `Employee added & login credentials sent to ${createRes.data.emailRecipient}`);
+        } else if (createRes?.data?.emailError) {
+          showMailToast('warning', `Employee added, but credentials email failed: ${createRes.data.emailError}`);
+        } else {
+          alert("Employee added successfully!");
+        }
+      } else {
+        alert("Employee added successfully!");
+      }
     } catch (error) {
       alert(error.response?.data?.message || "Error creating employee");
     } finally {
@@ -1051,6 +1137,10 @@ function Employees() {
         newPassword: '',
         confirmPassword: ''
       });
+      
+      // Refetch employees to get updated initialPassword
+      fetchEmployees();
+      
       alert("Password changed successfully!");
     } catch (error) {
       alert(error.response?.data?.message || "Error changing password");
@@ -3316,7 +3406,7 @@ function Employees() {
         </div>
 
         {/* Action Buttons Row */}
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
           {canUpdateEmployee && (
             <>
               <button
@@ -3339,82 +3429,108 @@ function Employees() {
               </button>
             </>
           )}
-          {canCreateEmployee && <button
-            onClick={() => {
-              const nextId = getNextEmpId(employees);
-              setFormData({
-                email: "",
-                password: "",
-                firstName: "",
-                lastName: "",
-                employeeId: nextId,
-                role: "",
-                department: "",
-                designation: "",
-                phone: "",
-                gender: "",
-                // Shift Timing
-                shiftStartTime: "",
-                shiftEndTime: "",
-                shiftType: "",
-                // Banking Details
-                accountNumber: "",
-                ifscCode: "",
-                accountHolderName: "",
-                panNumber: "",
-                upiId: "",
-                aadharCard: "",
-                panCard: "",
-                markSheet10: "",
-                markSheet12: "",
-                graduation: "",
-                otherDocs: "",
-              });
-              setDocFiles({
-                aadharCard: null,
-                panCard: null,
-                markSheet10: null,
-                markSheet12: null,
-                graduation: null,
-                otherDocs: null,
-              });
-              setFormStep(1);
-              setShowPassword(false);
-              setIsSubmitting(false);
-              setShowModal(true);
-            }}
-            style={{
-              padding: '8px 18px',
-              border: 'none',
-              borderRadius: '8px',
-              background: 'linear-gradient(135deg, #3b775e 0%, #56a07a 100%)',
-              color: '#fff',
-              fontSize: '13px',
-              fontWeight: 700,
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              transition: 'all 0.2s',
-              fontFamily: "'Inter', sans-serif",
-              marginLeft: 'auto'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.opacity = '0.92';
-              e.currentTarget.style.transform = 'translateY(-1px)';
-              e.currentTarget.style.boxShadow = '0 4px 12px rgba(59,119,94,0.3)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.opacity = '1';
-              e.currentTarget.style.transform = 'translateY(0)';
-              e.currentTarget.style.boxShadow = 'none';
-            }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            Add Employee
-          </button>}
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginLeft: 'auto', flexWrap: 'wrap' }}>
+            {canUpdateEmployee && (
+              <button
+                type="button"
+                onClick={() => openSendCredentialsModal()}
+                title="Send Login Credentials Email"
+                style={{
+                  padding: '8px 14px',
+                  border: '1px solid #86efac',
+                  borderRadius: '8px',
+                  background: '#f0fdf4',
+                  color: '#15803d',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  transition: 'all 0.2s',
+                  fontFamily: "'Inter', sans-serif"
+                }}
+              >
+                <Mail size={15} />
+                <span>Send Credentials</span>
+              </button>
+            )}
+            {canCreateEmployee && <button
+              onClick={() => {
+                const nextId = getNextEmpId(employees);
+                setFormData({
+                  email: "",
+                  password: "",
+                  firstName: "",
+                  lastName: "",
+                  employeeId: nextId,
+                  role: "",
+                  department: "",
+                  designation: "",
+                  phone: "",
+                  gender: "",
+                  // Shift Timing
+                  shiftStartTime: "",
+                  shiftEndTime: "",
+                  shiftType: "",
+                  // Banking Details
+                  accountNumber: "",
+                  ifscCode: "",
+                  accountHolderName: "",
+                  panNumber: "",
+                  upiId: "",
+                  aadharCard: "",
+                  panCard: "",
+                  markSheet10: "",
+                  markSheet12: "",
+                  graduation: "",
+                  otherDocs: "",
+                });
+                setDocFiles({
+                  aadharCard: null,
+                  panCard: null,
+                  markSheet10: null,
+                  markSheet12: null,
+                  graduation: null,
+                  otherDocs: null,
+                });
+                setFormStep(1);
+                setShowPassword(false);
+                setIsSubmitting(false);
+                setShowModal(true);
+              }}
+              style={{
+                padding: '8px 18px',
+                border: 'none',
+                borderRadius: '8px',
+                background: 'linear-gradient(135deg, #3b775e 0%, #56a07a 100%)',
+                color: '#fff',
+                fontSize: '13px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                transition: 'all 0.2s',
+                fontFamily: "'Inter', sans-serif"
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.opacity = '0.92';
+                e.currentTarget.style.transform = 'translateY(-1px)';
+                e.currentTarget.style.boxShadow = '0 4px 12px rgba(59,119,94,0.3)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.opacity = '1';
+                e.currentTarget.style.transform = 'translateY(0)';
+                e.currentTarget.style.boxShadow = 'none';
+              }}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
+              </svg>
+              Add Employee
+            </button>}
+          </div>
         </div>
       </div>
 
@@ -3563,30 +3679,64 @@ function Employees() {
                     </span>
                   </td>
                   <td style={{ padding: "7px 12px" }}>
-                    <div className="templates-actions" style={{ justifyContent: "center", position: "relative" }}>
-                      {canReadEmployee && <button
-                        className="templates-action-btn" onClick={() => handleViewEmployee(employee)} title="View">
-                        <Eye size={14} />
-                      </button>}
-                      {canUpdateEmployee && <button
-                        className={`templates-action-btn${employee.isActive ? ' templates-action-delete' : ''}`}
-                        onClick={() => handleToggleStatus(employee._id, employee.isActive)}
-                        title={employee.isActive ? "Deactivate" : "Activate"}
-                      >
-                        {employee.isActive ? <UserX size={14} /> : <UserCheck size={14} />}
-                      </button>}
-                      {canUpdateEmployee && <button
-                        className="templates-action-btn" onClick={() => handleEditEmployee(employee)} title="Edit">
-                        <Edit2 size={14} />
-                      </button>}
-                      {canUpdateEmployee && <button
-                        className="templates-action-btn" onClick={() => handleChangePassword(employee)} title="Change Password">
-                        <Lock size={14} />
-                      </button>}
-                      {canDeleteEmployee && <button
-                        className="templates-action-btn templates-action-delete" onClick={() => handleDeleteEmployee(employee._id)} title="Delete">
-                        <Trash2 size={14} />
-                      </button>}
+                    <div className="templates-actions" style={{ justifyContent: "center", alignItems: "center", gap: "6px", position: "relative" }}>
+                      {canReadEmployee && (
+                        <button
+                          type="button"
+                          className="templates-action-btn"
+                          onClick={() => handleViewEmployee(employee)}
+                          title="View Details"
+                          style={{ width: '30px', height: '30px', borderRadius: '8px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Eye size={15} strokeWidth={1.85} />
+                        </button>
+                      )}
+                      {canUpdateEmployee && (
+                        <button
+                          type="button"
+                          className="templates-action-btn"
+                          onClick={() => handleEditEmployee(employee)}
+                          title="Edit Employee"
+                          style={{ width: '30px', height: '30px', borderRadius: '8px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Edit2 size={15} strokeWidth={1.85} />
+                        </button>
+                      )}
+                      {(canUpdateEmployee || canDeleteEmployee) && (
+                        <button
+                          type="button"
+                          className="templates-action-btn"
+                          title="More Options"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (openMenuId === employee._id) {
+                              setOpenMenuId(null);
+                              return;
+                            }
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const menuHeight = 185;
+                            const openUp = window.innerHeight - rect.bottom < menuHeight + 12;
+                            setMenuPosition({
+                              top: openUp ? Math.max(12, rect.top - menuHeight - 6) : rect.bottom + 6,
+                              right: Math.max(12, window.innerWidth - rect.right)
+                            });
+                            setOpenMenuId(employee._id);
+                          }}
+                          style={{
+                            width: '30px',
+                            height: '30px',
+                            borderRadius: '8px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            background: openMenuId === employee._id ? '#f0fdf4' : undefined,
+                            color: openMenuId === employee._id ? '#15803d' : undefined,
+                            borderColor: openMenuId === employee._id ? '#86efac' : undefined
+                          }}
+                        >
+                          <MoreVertical size={15} strokeWidth={1.9} />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -4926,7 +5076,30 @@ function Employees() {
                     </div>
                     <div className="emp-footer">
                       <button type="button" className="emp-btn-ghost" onClick={prevStep}><span>Back</span></button>
-                      <button type="submit" className="emp-btn-primary" disabled={isSubmitting} style={{ opacity: isSubmitting ? 0.6 : 1, cursor: isSubmitting ? 'not-allowed' : 'pointer' }}><span>{isSubmitting ? 'Adding...' : 'Finish & Add Employee'}</span></button>
+                      <button type="submit" className="emp-btn-primary" disabled={isSubmitting} style={{ opacity: isSubmitting ? 0.6 : 1, cursor: isSubmitting ? 'not-allowed' : 'pointer' }}><span>{isSubmitting && submitMode === 'add' ? 'Adding...' : 'Finish & Add Employee'}</span></button>
+                      <button
+                        type="button"
+                        onClick={(e) => handleSubmit(e, true)}
+                        disabled={isSubmitting}
+                        style={{
+                          padding: '9px 18px',
+                          border: '1.5px solid #3b775e',
+                          background: '#f0fdf4',
+                          borderRadius: '9px',
+                          fontSize: '12.5px',
+                          fontWeight: 700,
+                          color: '#15803d',
+                          cursor: isSubmitting ? 'not-allowed' : 'pointer',
+                          opacity: isSubmitting ? 0.6 : 1,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          fontFamily: "'Inter', sans-serif"
+                        }}
+                      >
+                        <Mail size={14} />
+                        <span>{isSubmitting && submitMode === 'add_and_send' ? 'Sending...' : 'Add & Send Credentials'}</span>
+                      </button>
                     </div>
                   </>
                 )}
@@ -7157,6 +7330,309 @@ function Employees() {
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {/* Send Login Credentials Modal */}
+      {sendCredModal && (
+        <div
+          className="modal-overlay"
+          onClick={(e) => handleOverlayClick(e, () => setSendCredModal(false))}
+          style={{
+            position: "fixed", top: 0, left: 0, right: 0, bottom: 0,
+            background: "rgba(15, 23, 42, 0.35)",
+            backdropFilter: "blur(4px)",
+            display: "flex", alignItems: "center", justifyContent: "center",
+            zIndex: 1300, padding: "16px"
+          }}
+        >
+          <div
+            className="emp-modal"
+            style={{ maxWidth: '500px', width: '100%' }}
+            onClick={(e) => { e.stopPropagation(); setShowCredEmpDd(false); }}
+          >
+            <div className="emp-modal-sticky-head">
+              <div className="emp-modal-hd">
+                <div className="emp-modal-hd-icon">
+                  <Mail size={19} color="#3b775e" />
+                </div>
+                <div>
+                  <div className="emp-modal-title">Send HRMS Login Credentials</div>
+                  <div className="emp-modal-sub">Set login password &amp; email portal credentials to employee</div>
+                </div>
+                <button type="button" className="emp-close-btn" onClick={() => setSendCredModal(false)}>&times;</button>
+              </div>
+            </div>
+
+            <form onSubmit={handleSendCredentialsSubmit} className="emp-modal-body">
+              <div className="emp-form">
+                <div className="emp-field" style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+                  <label className="emp-lbl">Select Employee<span className="emp-req">*</span></label>
+                  <button
+                    type="button"
+                    onClick={() => setShowCredEmpDd(v => !v)}
+                    className="emp-input"
+                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', textAlign: 'left', cursor: 'pointer' }}
+                  >
+                    <span style={{ color: credEmpId ? '#111827' : '#9ca3af', fontWeight: credEmpId ? 500 : 400 }}>
+                      {(() => {
+                        const sel = employees.find(em => em._id === credEmpId);
+                        return sel ? `${sel.firstName} ${sel.lastName || ''} (${sel.employeeId || 'No ID'})` : 'Select employee...';
+                      })()}
+                    </span>
+                    <ChevronDown size={15} color="#64748b" />
+                  </button>
+                  {showCredEmpDd && (
+                    <div style={{
+                      position: 'absolute', top: 'calc(100% + 4px)', left: 0, right: 0,
+                      background: '#fff', border: '1px solid #e2e8f0', borderRadius: '10px',
+                      boxShadow: '0 12px 30px rgba(0,0,0,0.12)', zIndex: 50, padding: '8px'
+                    }}>
+                      <input
+                        type="text"
+                        className="emp-input"
+                        placeholder="Search by name, EMP ID or email..."
+                        value={credSearch}
+                        onChange={(e) => setCredSearch(e.target.value)}
+                        autoFocus
+                        style={{ marginBottom: '6px' }}
+                      />
+                      <div style={{ maxHeight: '190px', overflowY: 'auto' }}>
+                        {employees
+                          .filter(em => `${em.firstName} ${em.lastName || ''} ${em.employeeId || ''} ${em.email || ''}`.toLowerCase().includes(credSearch.toLowerCase()))
+                          .map(em => (
+                            <div
+                              key={em._id}
+                              onClick={() => {
+                                setCredEmpId(em._id);
+                                setCredEmail(em.email || em.officialEmail || '');
+                                setShowCredEmpDd(false);
+                              }}
+                              style={{
+                                padding: '8px 10px',
+                                borderRadius: '7px',
+                                cursor: 'pointer',
+                                background: credEmpId === em._id ? '#f0fdf4' : 'transparent',
+                                color: credEmpId === em._id ? '#15803d' : '#1e293b',
+                                fontSize: '12.5px'
+                              }}
+                            >
+                              <div style={{ fontWeight: 600 }}>{em.firstName} {em.lastName || ''} <span style={{ color: '#64748b', fontWeight: 500 }}>({em.employeeId || 'N/A'})</span></div>
+                              <div style={{ fontSize: '11.5px', color: '#64748b' }}>{em.email}</div>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="emp-field">
+                  <label className="emp-lbl">Recipient Email<span className="emp-req">*</span></label>
+                  <input
+                    type="email"
+                    className="emp-input"
+                    value={credEmail}
+                    onChange={(e) => setCredEmail(e.target.value)}
+                    placeholder="employee@company.com"
+                    required
+                  />
+                </div>
+
+                <div className="emp-field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label className="emp-lbl">Login Password<span className="emp-req">*</span></label>
+                    {!isOriginalPassword && (
+                      <button
+                        type="button"
+                        onClick={() => setCredPassword(generateReadablePassword())}
+                        style={{
+                          background: 'none', border: 'none', color: '#15803d',
+                          fontSize: '12px', fontWeight: 600, cursor: 'pointer',
+                          display: 'inline-flex', alignItems: 'center', gap: '4px', padding: 0
+                        }}
+                      >
+                        <RefreshCw size={12} /> Generate Password
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <input
+                      type={showCredPassword ? 'text' : 'password'}
+                      className="emp-input"
+                      style={{ 
+                        paddingRight: '38px', 
+                        width: '100%',
+                        background: isOriginalPassword ? '#f8fafc' : '#fff',
+                        cursor: isOriginalPassword ? 'not-allowed' : 'text',
+                        color: isOriginalPassword ? '#475569' : '#111827'
+                      }}
+                      value={credPassword}
+                      onChange={(e) => !isOriginalPassword && setCredPassword(e.target.value)}
+                      minLength={6}
+                      placeholder="Min 6 characters"
+                      required
+                      readOnly={isOriginalPassword}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCredPassword(v => !v)}
+                      style={{ position: 'absolute', right: '10px', background: 'none', border: 'none', cursor: 'pointer', color: '#64748b', display: 'flex', alignItems: 'center', padding: 0 }}
+                      tabIndex={-1}
+                    >
+                      {showCredPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                  <div style={{ fontSize: '11.5px', color: isOriginalPassword ? '#16a34a' : '#64748b', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    {isOriginalPassword ? (
+                      <>
+                        <Info size={12} />
+                        <span style={{ fontWeight: 500 }}>This is the original password set during account creation</span>
+                      </>
+                    ) : (
+                      'Updates this account\'s password and emails login credentials with the HRMS portal link.'
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="emp-footer">
+                <button type="button" className="emp-btn-ghost" onClick={() => setSendCredModal(false)}>
+                  <span>Cancel</span>
+                </button>
+                <button
+                  type="submit"
+                  className="emp-btn-primary"
+                  disabled={sendingCredentials}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', opacity: sendingCredentials ? 0.65 : 1 }}
+                >
+                  <Mail size={14} />
+                  <span>{sendingCredentials ? 'Sending...' : 'Send Credentials'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {openMenuId && (() => {
+        const menuEmp = employees.find(em => em._id === openMenuId);
+        if (!menuEmp) return null;
+        return ReactDOM.createPortal(
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              top: `${menuPosition.top}px`,
+              right: `${menuPosition.right}px`,
+              width: '196px',
+              background: '#ffffff',
+              border: '1px solid #e2e8f0',
+              borderRadius: '11px',
+              boxShadow: '0 14px 34px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.06)',
+              padding: '6px',
+              zIndex: 4000,
+              fontFamily: "'Inter', sans-serif"
+            }}
+          >
+            {canUpdateEmployee && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => { setOpenMenuId(null); openSendCredentialsModal(menuEmp); }}
+                  style={{
+                    width: '100%', padding: '8px 10px', border: 'none', background: 'transparent',
+                    borderRadius: '7px', cursor: 'pointer', display: 'flex', alignItems: 'center',
+                    gap: '9px', fontSize: '12.5px', fontWeight: 500, color: '#15803d', textAlign: 'left'
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = '#f0fdf4'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
+                >
+                  <Mail size={14} strokeWidth={1.9} />
+                  <span>Send Credentials</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setOpenMenuId(null); handleToggleStatus(menuEmp._id, menuEmp.isActive); }}
+                  style={{
+                    width: '100%', padding: '8px 10px', border: 'none', background: 'transparent',
+                    borderRadius: '7px', cursor: 'pointer', display: 'flex', alignItems: 'center',
+                    gap: '9px', fontSize: '12.5px', fontWeight: 500,
+                    color: menuEmp.isActive ? '#d97706' : '#16a34a', textAlign: 'left'
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = menuEmp.isActive ? '#fffbeb' : '#f0fdf4'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
+                >
+                  {menuEmp.isActive ? <UserX size={14} strokeWidth={1.9} /> : <UserCheck size={14} strokeWidth={1.9} />}
+                  <span>{menuEmp.isActive ? 'Deactivate' : 'Activate'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setOpenMenuId(null); handleChangePassword(menuEmp); }}
+                  style={{
+                    width: '100%', padding: '8px 10px', border: 'none', background: 'transparent',
+                    borderRadius: '7px', cursor: 'pointer', display: 'flex', alignItems: 'center',
+                    gap: '9px', fontSize: '12.5px', fontWeight: 500, color: '#334155', textAlign: 'left'
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = '#f8fafc'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
+                >
+                  <Lock size={14} strokeWidth={1.9} />
+                  <span>Change Password</span>
+                </button>
+              </>
+            )}
+            {canDeleteEmployee && (
+              <>
+                {canUpdateEmployee && <div style={{ height: '1px', background: '#f1f5f9', margin: '4px 2px' }} />}
+                <button
+                  type="button"
+                  onClick={() => { setOpenMenuId(null); handleDeleteEmployee(menuEmp._id); }}
+                  style={{
+                    width: '100%', padding: '8px 10px', border: 'none', background: 'transparent',
+                    borderRadius: '7px', cursor: 'pointer', display: 'flex', alignItems: 'center',
+                    gap: '9px', fontSize: '12.5px', fontWeight: 500, color: '#dc2626', textAlign: 'left'
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = '#fef2f2'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
+                >
+                  <Trash2 size={14} strokeWidth={1.9} />
+                  <span>Delete Employee</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body
+        );
+      })()}
+
+      {mailToast && (
+        <div style={{
+          position: 'fixed',
+          bottom: '24px',
+          right: '24px',
+          zIndex: 3000,
+          maxWidth: '430px',
+          padding: '12px 16px',
+          borderRadius: '10px',
+          background: mailToast.type === 'success' ? '#f0fdf4' : '#fffbeb',
+          border: `1px solid ${mailToast.type === 'success' ? '#86efac' : '#fde68a'}`,
+          color: mailToast.type === 'success' ? '#166534' : '#92400e',
+          boxShadow: '0 10px 30px rgba(0,0,0,0.12)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '10px',
+          fontSize: '13px',
+          fontWeight: 500
+        }}>
+          {mailToast.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+          <span style={{ flex: 1 }}>{mailToast.text}</span>
+          <button
+            type="button"
+            onClick={() => setMailToast(null)}
+            style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', fontSize: '16px', lineHeight: 1 }}
+          >
+            &times;
+          </button>
         </div>
       )}
     </div>

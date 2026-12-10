@@ -1,5 +1,33 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+
+const CRED_ENC_SECRET = process.env.CREDENTIAL_ENCRYPTION_KEY || process.env.JWT_SECRET || 'bhoomi-hrms-credential-secret';
+
+function encryptCredentialSecret(plainText) {
+  if (!plainText) return '';
+  const key = crypto.createHash('sha256').update(String(CRED_ENC_SECRET)).digest();
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+  let encrypted = cipher.update(String(plainText), 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  return `${iv.toString('hex')}:${encrypted}`;
+}
+
+function decryptCredentialSecret(cipherText) {
+  if (!cipherText || !String(cipherText).includes(':')) return '';
+  try {
+    const key = crypto.createHash('sha256').update(String(CRED_ENC_SECRET)).digest();
+    const [ivHex, encryptedHex] = String(cipherText).split(':');
+    const iv = Buffer.from(ivHex, 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
+    let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
+  } catch (_) {
+    return '';
+  }
+}
 
 const userSchema = new mongoose.Schema({
   email: {
@@ -12,6 +40,16 @@ const userSchema = new mongoose.Schema({
   password: {
     type: String,
     required: true
+  },
+  credentialPasswordEncrypted: {
+    type: String,
+    default: '',
+    select: false
+  },
+  initialPassword: {
+    type: String,
+    default: '',
+    select: false // Don't return by default for security, but can be explicitly selected
   },
   firstName: {
     type: String,
@@ -251,10 +289,18 @@ userSchema.pre('save', async function(next) {
   if (!this.isModified('password')) {
     return next();
   }
+  if (this.password && !/^\$2[aby]\$\d{2}\$/.test(this.password)) {
+    this.credentialPasswordEncrypted = encryptCredentialSecret(this.password);
+  }
   const salt = await bcrypt.genSalt(10);
   this.password = await bcrypt.hash(this.password, salt);
   next();
 });
+
+// Decrypt stored credential password for admin credential dispatch (requires +credentialPasswordEncrypted)
+userSchema.methods.getCredentialPassword = function() {
+  return decryptCredentialSecret(this.credentialPasswordEncrypted);
+};
 
 // Compare password method
 userSchema.methods.comparePassword = async function(candidatePassword) {

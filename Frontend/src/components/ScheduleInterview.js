@@ -8,11 +8,14 @@ import {
 } from 'lucide-react';
 import './RecruitmentDashboard.css';
 
+const INTERVIEW_STATUSES = ['New', 'Scheduled', 'Completed', 'Cancelled', 'Pending'];
+
 const statusColors = {
+    New: { bg: '#f3e8ff', color: '#7e22ce' },
     Scheduled: { bg: '#dbeafe', color: '#1d4ed8' },
     Completed: { bg: '#dcfce7', color: '#166534' },
     Cancelled: { bg: '#fee2e2', color: '#991b1b' },
-    Pending: { bg: '#fef9c3', color: '#854d0e' },
+    Pending: { bg: '#fef9c3', color: '#854e0e3c' },
 };
 
 const typeColors = {
@@ -94,6 +97,35 @@ const ScheduleInterview = () => {
     const [viewInterview, setViewInterview] = useState(null);
     const [loading, setLoading] = useState(true);
     const [submitting, setSubmitting] = useState(false);
+    const [mailNotice, setMailNotice] = useState(null);
+
+    const showMailNotice = (data, isReschedule = false) => {
+        if (!data) return;
+        const recipient = data.emailRecipient || data.candidateId?.email;
+        const mailType = data.emailType;
+        const actionLabel = mailType === 'cancelled'
+            ? 'Interview cancelled'
+            : mailType === 'rescheduled' || (isReschedule && !mailType)
+                ? 'Interview updated'
+                : mailType === 'scheduled'
+                    ? 'Interview scheduled'
+                    : (isReschedule ? 'Interview updated' : 'Interview saved');
+
+        if (data.emailSent && recipient) {
+            setMailNotice({
+                type: 'success',
+                text: `${actionLabel} & ${mailType === 'cancelled' ? 'cancellation ' : ''}email sent to ${recipient}`
+            });
+        } else if (data.emailError) {
+            setMailNotice({
+                type: 'warning',
+                text: `${actionLabel}, but email could not be sent: ${data.emailError}`
+            });
+        } else {
+            return;
+        }
+        setTimeout(() => setMailNotice(null), 5500);
+    };
 
     // Dynamic Rounds with local storage persistence
     const [rounds, setRounds] = useState(() => {
@@ -145,7 +177,7 @@ const ScheduleInterview = () => {
         interviewerId: '',
         date: '',
         type: 'Video',
-        status: 'Scheduled',
+        status: 'New',
         round: rounds[0] || 'HR Round',
         notes: '',
         location: ''
@@ -275,14 +307,17 @@ const ScheduleInterview = () => {
         setSubmitting(true);
         try {
             const user = JSON.parse(localStorage.getItem('user') || '{}');
+            const parsedDate = new Date(formData.date);
             const payload = {
                 ...formData,
+                date: Number.isNaN(parsedDate.getTime()) ? formData.date : parsedDate.toISOString(),
                 interviewerId: formData.interviewerId || user._id
             };
-            await api.post('/recruitment/interviews', payload);
+            const res = await api.post('/recruitment/interviews', payload);
             setShowModal(false);
             setFormData(initialForm);
             fetchInterviews();
+            showMailNotice(res.data, false);
         } catch (err) {
             console.error(err);
             alert(err.response?.data?.message || 'Failed to schedule interview');
@@ -315,7 +350,7 @@ const ScheduleInterview = () => {
             interviewerId: interview.interviewerId?._id || interview.interviewerId || '',
             date: formattedDate,
             type: interview.type || 'Video',
-            status: interview.status || 'Scheduled',
+            status: interview.status || 'New',
             round: currentRound,
             location: interview.location || interview.meetingLink || '',
             notes: interview.notes || '',
@@ -333,12 +368,19 @@ const ScheduleInterview = () => {
         }
         setSubmitting(true);
         try {
-            const res = await api.put(`/recruitment/interviews/${editFormData._id}`, editFormData);
+            const parsedDate = new Date(editFormData.date);
+            const payload = {
+                ...editFormData,
+                date: Number.isNaN(parsedDate.getTime()) ? editFormData.date : parsedDate.toISOString(),
+                meetingLink: editFormData.location || ''
+            };
+            const res = await api.put(`/recruitment/interviews/${editFormData._id}`, payload);
             setShowEditModal(false);
             if (viewInterview?._id === editFormData._id) {
                 setViewInterview(res.data);
             }
             fetchInterviews();
+            showMailNotice(res.data, true);
         } catch (err) {
             console.error('Failed to update interview:', err);
             alert(err.response?.data?.message || 'Failed to update interview');
@@ -353,7 +395,12 @@ const ScheduleInterview = () => {
         if (viewInterview?._id === id) setViewInterview(v => ({ ...v, status }));
         setActiveStatusDdId(null);
         try {
-            await api.patch(`/recruitment/interviews/${id}/status`, { status });
+            const res = await api.patch(`/recruitment/interviews/${id}/status`, { status });
+            if (res?.data) {
+                setInterviews(list => list.map(i => i._id === id ? res.data : i));
+                if (viewInterview?._id === id) setViewInterview(res.data);
+                showMailNotice(res.data, false);
+            }
         } catch (err) {
             console.error('Status update failed:', err);
             if (prev) {
@@ -597,6 +644,37 @@ const ScheduleInterview = () => {
 
                 @keyframes jobModalIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
             `}</style>
+
+            {mailNotice && (
+                <div style={{
+                    position: 'fixed',
+                    bottom: '24px',
+                    right: '24px',
+                    zIndex: 3000,
+                    maxWidth: '420px',
+                    padding: '12px 16px',
+                    borderRadius: '10px',
+                    background: mailNotice.type === 'success' ? '#f0fdf4' : '#fffbeb',
+                    border: `1px solid ${mailNotice.type === 'success' ? '#86efac' : '#fde68a'}`,
+                    color: mailNotice.type === 'success' ? '#166534' : '#92400e',
+                    boxShadow: '0 10px 30px rgba(0,0,0,0.12)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    fontSize: '13px',
+                    fontWeight: 500
+                }}>
+                    {mailNotice.type === 'success' ? <Check size={16} /> : <AlertCircle size={16} />}
+                    <span style={{ flex: 1 }}>{mailNotice.text}</span>
+                    <button
+                        type="button"
+                        onClick={() => setMailNotice(null)}
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', fontSize: '16px', lineHeight: 1 }}
+                    >
+                        &times;
+                    </button>
+                </div>
+            )}
 
             {/* Page Header */}
             <div
@@ -843,7 +921,7 @@ const ScheduleInterview = () => {
                             }}
                             onClick={e => e.stopPropagation()}
                         >
-                            {['All', 'Scheduled', 'Completed', 'Cancelled', 'Pending'].map(st => {
+                            {['All', ...INTERVIEW_STATUSES].map(st => {
                                 const isSelected = statusFilter === st;
                                 const sc = statusColors[st] || { color: '#64748b', bg: '#f1f5f9' };
                                 return (
@@ -1039,7 +1117,7 @@ const ScheduleInterview = () => {
                                                                 }}
                                                                 onClick={e => e.stopPropagation()}
                                                             >
-                                                                {['Scheduled', 'Completed', 'Cancelled', 'Pending'].map(st => {
+                                                                {INTERVIEW_STATUSES.map(st => {
                                                                     const optSc = statusColors[st] || { bg: '#f1f5f9', color: '#475569' };
                                                                     const isSelected = item.status === st;
                                                                     return (
@@ -1757,7 +1835,7 @@ const ScheduleInterview = () => {
                                             </button>
                                             {showEditStatusDd && (
                                                 <div className="job-dd-menu" onClick={e => e.stopPropagation()}>
-                                                    {['Scheduled', 'Completed', 'Cancelled', 'Pending'].map(st => {
+                                                    {INTERVIEW_STATUSES.map(st => {
                                                         const sc = statusColors[st] || { color: '#64748b', bg: '#f1f5f9' };
                                                         const isSel = editFormData.status === st;
                                                         return (
@@ -2009,7 +2087,7 @@ const ScheduleInterview = () => {
                             <div style={{ borderTop: '1px solid #f1f5f9', paddingTop: '16px' }}>
                                 <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700, textTransform: 'uppercase', marginBottom: '8px' }}>UPDATE STATUS</div>
                                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                                    {['Scheduled', 'Completed', 'Cancelled', 'Pending'].map(s => {
+                                    {INTERVIEW_STATUSES.map(s => {
                                         const sc = statusColors[s] || {};
                                         const isActive = viewInterview.status === s;
                                         return (

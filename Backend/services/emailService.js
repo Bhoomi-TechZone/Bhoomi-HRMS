@@ -486,10 +486,379 @@ async function sendTestEmail(to) {
   });
 }
 
+const INTERVIEW_TYPE_LABELS = {
+  Video: 'Video Call (Google Meet / Zoom)',
+  Phone: 'Phone Call',
+  'In-Person': 'In-Person (Office Visit)',
+};
+
+function formatInterviewDateTime(dateInput) {
+  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(dt.getTime())) {
+    return { dateText: 'To be confirmed', timeText: 'To be confirmed' };
+  }
+  const dateText = dt.toLocaleDateString('en-IN', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  });
+  const timeText = `${dt.toLocaleTimeString('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  }).toUpperCase()} IST`;
+  return { dateText, timeText };
+}
+
+function normalizeJoinUrl(rawValue) {
+  const trimmed = String(rawValue || '').trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^(meet\.google\.com|[\w.-]*zoom\.us|teams\.microsoft\.com|www\.)/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return null;
+}
+
+/**
+ * Build normalized candidate & interview display context shared by schedule and cancellation emails.
+ */
+function buildInterviewEmailContext({ interview, candidate, job, interviewer }) {
+  const candidateEmail = String(candidate?.email || '').trim();
+  if (!candidateEmail) {
+    throw new Error('Candidate email address is missing');
+  }
+
+  const candidateName = [candidate?.firstName, candidate?.lastName]
+    .filter(Boolean)
+    .join(' ')
+    .trim() || 'Candidate';
+
+  const jobTitle = String(job?.title || '').trim();
+  const jobDept = String(job?.department || '').trim();
+  const positionLabel = jobTitle
+    ? `${jobTitle}${jobDept ? ` (${jobDept})` : ''}`
+    : 'Applied Position';
+
+  const roundName = String(interview?.round || 'Interview Round').trim();
+  const interviewType = String(interview?.type || 'Video').trim();
+  const modeLabel = INTERVIEW_TYPE_LABELS[interviewType] || interviewType;
+  const { dateText, timeText } = formatInterviewDateTime(interview?.date);
+
+  const interviewerName = [interviewer?.firstName, interviewer?.lastName]
+    .filter(Boolean)
+    .join(' ')
+    .trim() || 'Bhoomi Techzone Hiring Team';
+
+  const rawLocation = String(interview?.meetingLink || interview?.location || '').trim();
+  const meetingUrl = normalizeJoinUrl(rawLocation);
+  const notesText = String(interview?.notes || '').trim();
+
+  const { senderEmail } = getMicrosoftConfig();
+  const replyToAddress = interviewer?.email || senderEmail || 'hr@bhoomitechzone.in';
+
+  return {
+    candidateEmail,
+    candidateName,
+    jobTitle,
+    positionLabel,
+    roundName,
+    interviewType,
+    modeLabel,
+    dateText,
+    timeText,
+    interviewerName,
+    rawLocation,
+    meetingUrl,
+    notesText,
+    replyToAddress,
+    subjectRole: jobTitle ? `${jobTitle} (${roundName})` : roundName,
+  };
+}
+
+/**
+ * Send a professional MNC white-theme interview invitation / reschedule email to a candidate.
+ */
+async function sendInterviewScheduleEmail({
+  interview,
+  candidate,
+  job,
+  interviewer,
+  isReschedule = false,
+}) {
+  const ctx = buildInterviewEmailContext({ interview, candidate, job, interviewer });
+
+  const details = [
+    {
+      label: 'Candidate Name',
+      value: candidate?.applicationId
+        ? `${ctx.candidateName} (${candidate.applicationId})`
+        : ctx.candidateName,
+    },
+    { label: 'Candidate Email', value: ctx.candidateEmail },
+    { label: 'Position', value: ctx.positionLabel },
+    { label: 'Interview Round', value: ctx.roundName },
+    { label: 'Date', value: ctx.dateText },
+    { label: 'Time', value: ctx.timeText },
+    { label: 'Interview Format', value: ctx.modeLabel },
+    { label: 'Interviewer', value: ctx.interviewerName },
+  ];
+
+  if (ctx.rawLocation && !ctx.meetingUrl) {
+    details.push({ label: 'Venue / Location', value: ctx.rawLocation });
+  } else if (!ctx.rawLocation && ctx.interviewType === 'In-Person') {
+    details.push({
+      label: 'Venue / Location',
+      value: 'Bhoomi Techzone Pvt. Ltd., 2nd Floor, A-43, Sector 63, Noida - 201301',
+    });
+  }
+
+  const bodyBlocks = [];
+
+  if (ctx.meetingUrl) {
+    const safeUrl = escapeHtml(ctx.meetingUrl);
+    bodyBlocks.push(`
+      <p style="margin:0 0 12px;font-size:14.5px;line-height:1.65;color:#111827;">
+        <strong>Joining Link:</strong>
+        <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:#15803d;text-decoration:underline;word-break:break-all;">${safeUrl}</a>
+      </p>
+      <table role="presentation" cellspacing="0" cellpadding="0" style="margin:6px 0 20px;">
+        <tr>
+          <td bgcolor="#15803d" style="background-color:#15803d;border-radius:6px;">
+            <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:11px 22px;font-size:14px;font-weight:600;color:#ffffff;text-decoration:none;">
+              Join Interview Meeting
+            </a>
+          </td>
+        </tr>
+      </table>
+    `);
+  }
+
+  if (ctx.notesText) {
+    bodyBlocks.push(`
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#f8fafc" style="margin:6px 0 18px;background-color:#f8fafc;border-left:3px solid #15803d;border-radius:0 6px 6px 0;">
+        <tr>
+          <td style="padding:14px 16px;font-size:14px;line-height:1.65;color:#1f2937;">
+            <div style="font-weight:700;color:#111827;margin-bottom:4px;">Notes &amp; Instructions</div>
+            <div>${escapeHtml(ctx.notesText).replace(/\r?\n/g, '<br />')}</div>
+          </td>
+        </tr>
+      </table>
+    `);
+  }
+
+  const prepGuidance = ctx.interviewType === 'In-Person'
+    ? 'Kindly arrive at the reception at least <strong>10–15 minutes prior</strong> to your scheduled slot and carry an updated copy of your resume along with a valid government photo ID.'
+    : ctx.interviewType === 'Phone'
+      ? 'Please ensure you are available in a quiet location with good network reception at the scheduled time, and keep your updated resume handy for reference.'
+      : 'Please test your camera, microphone, and internet connection beforehand, and join the meeting <strong>5–10 minutes prior</strong> to the scheduled time with a copy of your resume handy.';
+
+  bodyBlocks.push(`
+    <p style="margin:6px 0 14px;font-size:14.5px;line-height:1.7;color:#1f2937;">
+      ${prepGuidance}
+    </p>
+  `);
+
+  const subjectPrefix = isReschedule ? 'Interview Rescheduled' : 'Interview Invitation';
+
+  return sendTemplatedEmail({
+    to: ctx.candidateEmail,
+    replyTo: ctx.replyToAddress,
+    subject: `${subjectPrefix}: ${ctx.subjectRole} - Bhoomi Techzone Private Limited`,
+    bannerLead: isReschedule ? 'Schedule Update from' : 'Career Opportunity at',
+    bannerAccent: 'Bhoomi Techzone',
+    heading: isReschedule
+      ? `Interview Rescheduled - ${ctx.roundName}`
+      : `Interview Invitation - ${ctx.roundName}`,
+    recipientName: ctx.candidateName,
+    intro: isReschedule
+      ? `Please note that your upcoming interview with <strong>Bhoomi Techzone Private Limited</strong>${ctx.jobTitle ? ` for the role of <strong>${escapeHtml(ctx.jobTitle)}</strong>` : ''} has been updated. Kindly review the revised schedule and interview details below.`
+      : `Thank you for your interest in building your career with <strong>Bhoomi Techzone Private Limited</strong>. Following our review of your application${ctx.jobTitle ? ` for the position of <strong>${escapeHtml(ctx.jobTitle)}</strong>` : ''}, we are pleased to invite you for the upcoming interview round.`,
+    details,
+    bodyHtml: bodyBlocks.join(''),
+    closingNote: 'If you require any assistance or need to request a schedule adjustment, simply reply to this email. We look forward to speaking with you and wish you all the best!',
+  });
+}
+
+/**
+ * Send a professional MNC white-theme interview cancellation notice to a candidate.
+ */
+async function sendInterviewCancellationEmail({
+  interview,
+  candidate,
+  job,
+  interviewer,
+}) {
+  const ctx = buildInterviewEmailContext({ interview, candidate, job, interviewer });
+
+  const details = [
+    {
+      label: 'Candidate Name',
+      value: candidate?.applicationId
+        ? `${ctx.candidateName} (${candidate.applicationId})`
+        : ctx.candidateName,
+    },
+    { label: 'Candidate Email', value: ctx.candidateEmail },
+    { label: 'Position', value: ctx.positionLabel },
+    { label: 'Interview Round', value: ctx.roundName },
+    { label: 'Scheduled Date', value: ctx.dateText },
+    { label: 'Scheduled Time', value: ctx.timeText },
+    { label: 'Interview Format', value: ctx.modeLabel },
+    { label: 'Interviewer', value: ctx.interviewerName },
+  ];
+
+  const bodyHtml = `
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#fef2f2" style="margin:6px 0 18px;background-color:#fef2f2;border-left:3px solid #dc2626;border-radius:0 6px 6px 0;">
+      <tr>
+        <td style="padding:14px 16px;font-size:14px;line-height:1.65;color:#1f2937;">
+          <div style="font-weight:700;color:#991b1b;margin-bottom:4px;">Status Update: Cancelled</div>
+          <div>This interview slot has been cancelled and you do not need to attend at the previously scheduled time. Our Recruitment Team will reach out to you if a new slot is arranged.</div>
+        </td>
+      </tr>
+    </table>
+    ${
+      ctx.notesText
+        ? `<p style="margin:0 0 14px;font-size:14.5px;line-height:1.7;color:#1f2937;"><strong>Additional Note:</strong> ${escapeHtml(ctx.notesText).replace(/\r?\n/g, '<br />')}</p>`
+        : ''
+    }
+  `;
+
+  return sendTemplatedEmail({
+    to: ctx.candidateEmail,
+    replyTo: ctx.replyToAddress,
+    subject: `Interview Cancelled: ${ctx.subjectRole} - Bhoomi Techzone Private Limited`,
+    bannerLead: 'Schedule Update from',
+    bannerAccent: 'Bhoomi Techzone',
+    heading: `Interview Cancelled - ${ctx.roundName}`,
+    recipientName: ctx.candidateName,
+    intro: `We are writing to inform you that your upcoming interview with <strong>Bhoomi Techzone Private Limited</strong>${ctx.jobTitle ? ` for the position of <strong>${escapeHtml(ctx.jobTitle)}</strong>` : ''} has been <strong>cancelled</strong>.`,
+    details,
+    bodyHtml,
+    closingNote: 'We sincerely apologize for any inconvenience caused and truly appreciate your time and interest in Bhoomi Techzone Private Limited. Please reply to this email if you have any questions.',
+  });
+}
+
+/**
+ * Send a professional MNC white-theme onboarding / HRMS login credentials email to an employee.
+ */
+async function sendEmployeeCredentialsEmail({
+  employee,
+  password,
+  loginUrl = 'https://hrms.bhoomitechzone.in/login',
+  recipientEmail,
+  ccEmail,
+}) {
+  const targetEmail = String(recipientEmail || employee?.email || employee?.officialEmail || '').trim();
+  if (!targetEmail) {
+    throw new Error('Employee email address is missing');
+  }
+
+  const loginUsername = String(employee?.email || targetEmail).trim();
+  const plainPassword = String(password || '').trim();
+  if (!plainPassword) {
+    throw new Error('Login password is required to send credentials');
+  }
+
+  const employeeName = [employee?.firstName, employee?.lastName]
+    .filter(Boolean)
+    .join(' ')
+    .trim() || 'Team Member';
+
+  const roleName = typeof employee?.role === 'object' ? employee?.role?.name : '';
+  const designation = String(employee?.designation || roleName || '').trim();
+  const department = String(employee?.department || '').trim();
+  const employeeId = String(employee?.employeeId || '').trim();
+
+  let joiningDateText = '';
+  if (employee?.joiningDate) {
+    const jd = new Date(employee.joiningDate);
+    if (!Number.isNaN(jd.getTime())) {
+      joiningDateText = jd.toLocaleDateString('en-IN', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+        timeZone: 'Asia/Kolkata',
+      });
+    }
+  }
+
+  const normalizedLoginUrl = /^https?:\/\//i.test(String(loginUrl || '').trim())
+    ? String(loginUrl).trim()
+    : 'https://hrms.bhoomitechzone.in/login';
+
+  const details = [
+    { label: 'Employee Name', value: employeeName },
+    employeeId ? { label: 'Employee ID', value: employeeId } : null,
+    designation ? { label: 'Designation', value: designation } : null,
+    department ? { label: 'Department', value: department } : null,
+    joiningDateText ? { label: 'Date of Joining', value: joiningDateText } : null,
+  ].filter(Boolean);
+
+  const safeUrl = escapeHtml(normalizedLoginUrl);
+  const safeUsername = escapeHtml(loginUsername);
+  const safePassword = escapeHtml(plainPassword);
+
+  const bodyHtml = `
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#f8fafc" style="margin:6px 0 18px;background-color:#f8fafc;border-left:3px solid #15803d;border-radius:0 6px 6px 0;">
+      <tr>
+        <td style="padding:16px 18px;font-size:14px;line-height:1.7;color:#1f2937;">
+          <div style="font-weight:700;color:#111827;margin-bottom:8px;font-size:14.5px;">HRMS Account Credentials</div>
+          <div style="margin-bottom:4px;"><strong>Portal Link:</strong> <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:#15803d;text-decoration:underline;word-break:break-all;">${safeUrl}</a></div>
+          <div style="margin-bottom:4px;"><strong>Login Email:</strong> <span style="color:#111827;">${safeUsername}</span></div>
+          <div><strong>Password:</strong> <code style="background-color:#ffffff;border:1px solid #e5e7eb;padding:2px 8px;border-radius:4px;font-family:'Consolas','Courier New',monospace;font-size:13.5px;color:#111827;">${safePassword}</code></div>
+        </td>
+      </tr>
+    </table>
+
+    <table role="presentation" cellspacing="0" cellpadding="0" style="margin:4px 0 20px;">
+      <tr>
+        <td bgcolor="#15803d" style="background-color:#15803d;border-radius:6px;">
+          <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:11px 24px;font-size:14px;font-weight:600;color:#ffffff;text-decoration:none;">
+            Login to Bhoomi HRMS
+          </a>
+        </td>
+      </tr>
+    </table>
+
+    <p style="margin:0 0 14px;font-size:14px;line-height:1.68;color:#374151;">
+      For account security, please sign in using the link above and update your password from your <strong>Profile / Change Password</strong> settings after your first login. Please keep these credentials confidential and do not share them with anyone.
+    </p>
+  `;
+
+  const ccList = [];
+  const trimmedCc = String(ccEmail || '').trim();
+  if (trimmedCc && trimmedCc.toLowerCase() !== targetEmail.toLowerCase()) {
+    ccList.push(trimmedCc);
+  }
+
+  const { senderEmail } = getMicrosoftConfig();
+
+  return sendTemplatedEmail({
+    to: targetEmail,
+    cc: ccList.length > 0 ? ccList : undefined,
+    replyTo: senderEmail || 'hr@bhoomitechzone.in',
+    subject: `Your Bhoomi HRMS Login Credentials${employeeId ? ` (${employeeId})` : ''} - Bhoomi Techzone Private Limited`,
+    bannerLead: 'Welcome to',
+    bannerAccent: 'Bhoomi Techzone',
+    heading: 'Welcome Aboard - Your HRMS Login Credentials',
+    recipientName: employeeName,
+    intro: `Welcome to <strong>Bhoomi Techzone Private Limited</strong>. Your HRMS employee portal account has been activated so you can access attendance, leave management, payslips, documents, and team updates.`,
+    details,
+    bodyHtml,
+    closingNote: 'If you need any assistance logging in or updating your profile, simply reply to this email or contact the HR team.',
+  });
+}
+
 module.exports = {
   isMicrosoftMailConfigured,
   sendEmail,
   sendTemplatedEmail,
+  sendInterviewScheduleEmail,
+  sendInterviewCancellationEmail,
+  sendEmployeeCredentialsEmail,
   sendBulkEmails,
   verifyMicrosoftMailConnection,
   sendTestEmail,

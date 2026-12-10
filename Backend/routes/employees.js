@@ -13,6 +13,19 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { uploadToR2, deleteFromR2 } = require('../utils/cloudflareStorage');
+const { sendEmployeeCredentialsEmail } = require('../services/emailService');
+
+function resolvePortalLoginUrl(candidateUrl) {
+  const trimmed = String(candidateUrl || '').trim();
+  if (/^https?:\/\//i.test(trimmed) && !/\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(trimmed)) {
+    return trimmed;
+  }
+  const envUrl = String(process.env.FRONTEND_URL || process.env.CLIENT_URL || '').trim();
+  if (/^https?:\/\//i.test(envUrl) && !/\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(envUrl)) {
+    return `${envUrl.replace(/\/+$/, '')}/login`;
+  }
+  return 'https://hrms.bhoomitechzone.in/login';
+}
 
 // Legacy upload directory (for backward compatibility)
 const uploadDir = 'uploads/employees';
@@ -176,7 +189,7 @@ router.get('/', auth, async (req, res) => {
 
     if (isFullAccess) {
       const employees = await User.find(statusQuery)
-        .select('-password')
+        .select('-password +initialPassword') // Include initialPassword for credential management
         .populate('role', 'name permissions')
         .populate('assignedManager', 'firstName lastName employeeId designation')
         .sort({ createdAt: -1 })
@@ -280,7 +293,7 @@ const getExportEmployees = async (req) => {
   }
 
   const employees = await User.find(queryObj)
-    .select('-password')
+    .select('-password +initialPassword') // Include initialPassword for credential management
     .populate('role')
     .populate('assignedManager', 'firstName lastName employeeId designation')
     .sort({ employeeId: 1, createdAt: -1 });
@@ -1070,7 +1083,7 @@ router.get('/:id/logs', auth, checkPermission('employees', 'read'), async (req, 
 router.get('/:id', auth, checkPermission('employees', 'read'), async (req, res) => {
   try {
     const employee = await User.findById(req.params.id)
-      .select('-password')
+      .select('-password +initialPassword') // Include initialPassword for credential management
       .populate('role');
 
     if (!employee) {
@@ -1092,6 +1105,15 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
 
     try {
       const data = { ...req.body };
+      const rawPassword = data.password;
+      const shouldSendCredentials = data.sendCredentials === true || data.sendCredentials === 'true';
+      const providedLoginUrl = data.loginUrl;
+      delete data.sendCredentials;
+      delete data.loginUrl;
+      
+      // Store initial password for later retrieval (will NOT be hashed)
+      data.initialPassword = rawPassword;
+      
       if (data.isManager !== undefined) {
         data.isManager = data.isManager === true || data.isManager === 'true';
       }
@@ -1154,7 +1176,7 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
       }
 
       const employeeData = await User.findById(employee._id)
-        .select('-password')
+        .select('-password +initialPassword') // Exclude hashed password but include initialPassword
         .populate('role');
 
       logEmployeeAudit({
@@ -1167,7 +1189,32 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
         ipAddress: req.ip || ''
       });
 
-      res.status(201).json(employeeData);
+      let mailStatus = { emailSent: false, emailRecipient: null, emailError: null };
+      if (shouldSendCredentials) {
+        const targetEmail = String(employeeData.email || employeeData.officialEmail || '').trim();
+        try {
+          await sendEmployeeCredentialsEmail({
+            employee: employeeData,
+            password: rawPassword,
+            loginUrl: resolvePortalLoginUrl(providedLoginUrl),
+            recipientEmail: targetEmail,
+            ccEmail: employeeData.officialEmail
+          });
+          mailStatus = { emailSent: true, emailRecipient: targetEmail, emailError: null };
+        } catch (mailErr) {
+          console.error('Failed to send onboarding credentials email:', mailErr.message);
+          mailStatus = {
+            emailSent: false,
+            emailRecipient: targetEmail || null,
+            emailError: mailErr.message || 'Failed to send credentials email'
+          };
+        }
+      }
+
+      res.status(201).json({
+        ...employeeData.toObject(),
+        ...mailStatus
+      });
     } catch (error) {
       if (error.code === 11000) {
         return res.status(400).json({ message: 'Email or Employee ID already exists' });
@@ -1304,7 +1351,7 @@ router.put('/bulk/gender', auth, checkPermission('employees', 'update'), async (
         req.params.id,
         updateData,
         { new: true, runValidators: true }
-      ).select('-password').populate('role');
+      ).select('-password +initialPassword').populate('role'); // Include initialPassword
 
       // Async write audit logs
       if (isDeactivating) {
@@ -1394,6 +1441,10 @@ router.put('/:id/change-password', auth, checkPermission('employees', 'update'),
 
     // Update password (will be hashed by the pre-save middleware)
     employee.password = newPassword;
+    
+    // Also update initialPassword so "Send Credentials" shows the current password
+    employee.initialPassword = newPassword;
+    
     await employee.save();
 
     logEmployeeAudit({
@@ -1410,6 +1461,68 @@ router.put('/:id/change-password', auth, checkPermission('employees', 'update'),
   } catch (error) {
     console.error('Error changing password:', error);
     res.status(500).json({ message: 'Error changing password' });
+  }
+});
+
+// Send / resend HRMS login credentials to employee email
+router.post('/:id/send-credentials', auth, checkPermission('employees', 'update'), async (req, res) => {
+  try {
+    const { password, recipientEmail, ccEmail, loginUrl } = req.body || {};
+    const employee = await User.findById(req.params.id).populate('role');
+    if (!employee) {
+      return res.status(404).json({ message: 'Employee not found' });
+    }
+
+    const plainPassword = password && String(password).trim()
+      ? String(password).trim()
+      : `Bhoomi@${Math.floor(1000 + Math.random() * 9000)}`;
+
+    if (plainPassword.length < 6) {
+      return res.status(400).json({ message: 'Password must be at least 6 characters long' });
+    }
+
+    const targetEmail = String(recipientEmail || employee.email || employee.officialEmail || '').trim();
+    if (!targetEmail) {
+      return res.status(400).json({ message: 'Employee email address is missing' });
+    }
+
+    // Update both password (hashed) and initialPassword (plain text)
+    employee.password = plainPassword;
+    employee.initialPassword = plainPassword;
+    
+    await employee.save();
+
+    await sendEmployeeCredentialsEmail({
+      employee,
+      password: plainPassword,
+      loginUrl: resolvePortalLoginUrl(loginUrl),
+      recipientEmail: targetEmail,
+      ccEmail: ccEmail !== undefined ? ccEmail : employee.officialEmail
+    });
+
+    logEmployeeAudit({
+      employee,
+      action: 'CREDENTIALS_SENT',
+      actionTitle: 'Login Credentials Emailed',
+      performedBy: req.user,
+      summary: `Login credentials emailed to ${targetEmail} for ${employee.firstName} ${employee.lastName || ''} (${employee.employeeId}) by ${req.user.name || req.user.firstName || 'Admin'}`,
+      timezone: req.headers['x-timezone'] || 'Asia/Kolkata (IST)',
+      ipAddress: req.ip || ''
+    });
+
+    res.json({
+      success: true,
+      emailSent: true,
+      emailRecipient: targetEmail,
+      message: `Login credentials sent successfully to ${targetEmail}`
+    });
+  } catch (error) {
+    console.error('Error sending employee credentials:', error);
+    res.status(500).json({
+      success: false,
+      emailSent: false,
+      message: error.message || 'Failed to send login credentials email'
+    });
   }
 });
 
