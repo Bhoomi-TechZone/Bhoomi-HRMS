@@ -10,6 +10,8 @@
 /* Always-visible, freely moveable iridescent orb launcher */
 .bhoomi-orb-launcher {
   position: fixed;
+  right: 24px;
+  bottom: 24px;
   z-index: 9990;
   width: 68px;
   height: 68px;
@@ -560,6 +562,8 @@
   .bhoomi-orb-launcher {
     width: 58px;
     height: 58px;
+    right: 20px;
+    bottom: 20px;
   }
   .bhoomi-orb-card {
     width: calc(100vw - 24px);
