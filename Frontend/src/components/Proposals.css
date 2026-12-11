@@ -137,7 +137,7 @@
 .table-responsive {
     overflow-x: auto;
 }
-            border-bottom: 2px solid #2e7d32 !important;
+
 .proposals-table {
     width: 100%;
     border-collapse: collapse;
@@ -152,7 +152,7 @@
     text-align: left;
     font-size: 13px;
     font-weight: 700;
-            border: 1px solid #2e7d32 !important;
+    color: #4a5568;
     text-transform: uppercase;
     letter-spacing: 0.5px;
     border-bottom: 2px solid #e2e8f0;
