@@ -43,33 +43,63 @@ const FONT_SIZE_PRESETS = [
     { label: 'Large Title (26px)', size: 26 },
 ];
 
+// Protect every <table>...</table> block as a single atomic unit before line-splitting
+function compactTableHtml(tableHtml) {
+    if (!tableHtml) return '';
+    return tableHtml
+        .replace(/\r\n/g, '\n')
+        .replace(/>\s*\n\s*</g, '><')
+        .replace(/\n+/g, '<br/>')
+        .trim();
+}
+
 // Convert input string (\n-delimited, may have inline HTML) to proper <div>-per-line
-// contentEditable HTML. Always wraps each line in <div> so the editor's block structure
-// is preserved correctly on every load — avoids phantom blank lines from browser re-structuring.
+// contentEditable HTML. Always tokenizes <table> blocks first so splitting on \n never
+// fractures a table or leaks raw </table> text.
 function formatInitialHtml(rawText) {
     if (!rawText) return '';
 
-    // Split by newline — each \n is a "line" in the serialized format
-    const lines = rawText.split('\n');
+    const tables = [];
+    let normalized = String(rawText).replace(/\r\n/g, '\n');
+    normalized = normalized.replace(/<table[\s\S]*?<\/table>/gi, (match) => {
+        tables.push(compactTableHtml(match));
+        return `\n___EDITOR_TABLE_${tables.length - 1}___\n`;
+    });
+
+    // Unwrap accidental block wrappers around table tokens
+    normalized = normalized.replace(/<(div|p)\b[^>]*>\s*(___EDITOR_TABLE_\d+___)\s*<\/\1>/gi, '\n$2\n');
+
+    // Strip stray orphaned closing/opening table fragment tags if any existed in previously saved text
+    normalized = normalized.replace(/^\s*<\/?(?:table|tbody|thead|tfoot|tr)\b[^>]*>\s*$/gim, '');
+
+    const lines = normalized.split('\n');
     const htmlLines = lines.map(line => {
         const t = line.trim();
 
-        // Empty line → standard contentEditable empty-line representation
         if (!t || t === '<br>' || t === '<div><br></div>') {
             return '<div><br></div>';
         }
 
-        // Already wrapped in a block element → don't double-wrap
+        const tableMatch = t.match(/^___EDITOR_TABLE_(\d+)___$/);
+        if (tableMatch) {
+            return tables[parseInt(tableMatch[1], 10)] || '';
+        }
+
+        if (t.includes('___EDITOR_TABLE_')) {
+            return `<div>${t.replace(/___EDITOR_TABLE_(\d+)___/g, (_, idx) => tables[parseInt(idx, 10)] || '')}</div>`;
+        }
+
+        // Already wrapped in a block element -> don't double-wrap
         if (/^<(div|p|ul|ol|li|h[1-6]|table|blockquote|pre)\b/i.test(t)) {
             return line;
         }
 
-        // Rich HTML content (inline tags from editor) → wrap in <div> as-is
+        // Rich HTML content (inline tags from editor) -> wrap in <div> as-is
         if (/<[a-z][\s\S]*>/i.test(line)) {
             return `<div>${line}</div>`;
         }
 
-        // Plain text → escape entities, convert **bold** / *italic* markdown
+        // Plain text -> escape entities, convert **bold** / *italic* markdown
         let formatted = line
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
@@ -82,46 +112,78 @@ function formatInitialHtml(rawText) {
     return htmlLines.join('');
 }
 
+// Extract clean serialized lines from a block node without fracturing nested <table> elements
+function pushNodeLines(node, lines) {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+        const text = node.textContent;
+        if (text && text.trim()) lines.push(text);
+        return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+    const tagName = node.tagName.toLowerCase();
+    if (tagName === 'table') {
+        lines.push(compactTableHtml(node.outerHTML));
+        return;
+    }
+
+    if (tagName === 'div' || tagName === 'p' || tagName === 'li') {
+        if (node.querySelector('table')) {
+            // Walk children separately so text around a table does not get merged inside it
+            let inlineBuf = '';
+            const flushInline = () => {
+                if (inlineBuf.trim()) {
+                    lines.push(inlineBuf);
+                }
+                inlineBuf = '';
+            };
+            Array.from(node.childNodes).forEach((grandChild) => {
+                if (grandChild.nodeType === Node.ELEMENT_NODE && grandChild.tagName.toLowerCase() === 'table') {
+                    flushInline();
+                    lines.push(compactTableHtml(grandChild.outerHTML));
+                } else if (grandChild.nodeType === Node.ELEMENT_NODE && grandChild.querySelector?.('table')) {
+                    flushInline();
+                    pushNodeLines(grandChild, lines);
+                } else if (grandChild.nodeType === Node.TEXT_NODE) {
+                    inlineBuf += grandChild.textContent || '';
+                } else if (grandChild.nodeType === Node.ELEMENT_NODE) {
+                    if (grandChild.tagName.toLowerCase() !== 'br') {
+                        inlineBuf += grandChild.outerHTML;
+                    }
+                }
+            });
+            flushInline();
+        } else if (node.innerHTML === '<br>' || node.textContent === '') {
+            lines.push('');
+        } else {
+            lines.push(node.innerHTML);
+        }
+        return;
+    }
+
+    if (tagName === 'br') {
+        lines.push('');
+        return;
+    }
+
+    lines.push(node.outerHTML);
+}
+
 // Convert HTML content from contentEditable back to formatted string for state
 function serializeEditorHtml(editorEl) {
     if (!editorEl) return '';
-    
-    // Clean up empty containers
+
     const clone = editorEl.cloneNode(true);
-    
-    // Extract lines & tables cleanly
     const lines = [];
     const children = Array.from(clone.childNodes);
-    
+
     if (children.length === 0) {
         return clone.innerHTML || '';
     }
 
-    children.forEach((child) => {
-        if (child.nodeType === Node.TEXT_NODE) {
-            const text = child.textContent;
-            if (text) lines.push(text);
-        } else if (child.nodeType === Node.ELEMENT_NODE) {
-            const tagName = child.tagName.toLowerCase();
-            if (tagName === 'table') {
-                lines.push(child.outerHTML);
-            } else if (tagName === 'div' || tagName === 'p' || tagName === 'li') {
-                if (child.querySelector('table')) {
-                    lines.push(child.innerHTML);
-                } else if (child.innerHTML === '<br>' || child.textContent === '') {
-                    lines.push('');
-                } else {
-                    lines.push(child.innerHTML);
-                }
-            } else if (tagName === 'br') {
-                lines.push('');
-            } else {
-                lines.push(child.outerHTML);
-            }
-        }
-    });
+    children.forEach((child) => pushNodeLines(child, lines));
 
-    // Strip trailing empty lines (browsers always add a trailing <div><br></div>)
     while (lines.length > 0) {
         const last = lines[lines.length - 1];
         if (last === '' || last === '<br>' || last === '<div><br></div>') {
@@ -147,11 +209,10 @@ export function CanvaTextEditor({
     onAddPage = null
 }) {
     const editorRef = useRef(null);
-    const isTypingRef = useRef(false);
     const savedSelectionRef = useRef(null);
+    const lastEmittedValueRef = useRef(null);
+    const lastSyncedPageRef = useRef(null);
 
-    // Page capacity alert state
-    const [showCapacityAlert, setShowCapacityAlert] = useState(false);
     const percent = pageCapacity?.percent !== undefined ? pageCapacity.percent : 0;
 
     // Active format states
@@ -170,14 +231,20 @@ export function CanvaTextEditor({
     const [showSymbolMenu, setShowSymbolMenu] = useState(false);
     const [customHex, setCustomHex] = useState('#2e7d32');
 
-    // Sync external value changes into contentEditable (e.g. page change or import)
+    // Sync only genuinely external value changes (e.g. page switch, DOCX import, loaded proposal)
+    // Never overwrite the live contentEditable DOM in response to our own serialized onChange echo.
     useEffect(() => {
-        if (editorRef.current && !isTypingRef.current) {
-            const expectedHtml = formatInitialHtml(value);
-            if (editorRef.current.innerHTML !== expectedHtml) {
-                editorRef.current.innerHTML = expectedHtml;
-            }
+        if (!editorRef.current) return;
+        const pageChanged = lastSyncedPageRef.current !== pageNumber;
+        if (!pageChanged && value === lastEmittedValueRef.current) {
+            return;
         }
+        const expectedHtml = formatInitialHtml(value);
+        if (pageChanged || editorRef.current.innerHTML !== expectedHtml) {
+            editorRef.current.innerHTML = expectedHtml;
+        }
+        lastEmittedValueRef.current = value;
+        lastSyncedPageRef.current = pageNumber;
     }, [value, pageNumber]);
 
     // Save selection so toolbar clicks don't lose the user's cursor / highlighted range
@@ -230,12 +297,9 @@ export function CanvaTextEditor({
     // Trigger state change up to parent
     const triggerChange = useCallback(() => {
         if (!editorRef.current || !onChange) return;
-        isTypingRef.current = true;
         const serialized = serializeEditorHtml(editorRef.current);
+        lastEmittedValueRef.current = serialized;
         onChange(serialized);
-        setTimeout(() => {
-            isTypingRef.current = false;
-        }, 50);
     }, [onChange]);
 
     // Format Commands
@@ -337,30 +401,7 @@ export function CanvaTextEditor({
     const handleInsertTable = () => {
         restoreSelection();
         editorRef.current?.focus();
-        const tableHtml = `
-            <table class="pg-custom-table" style="width: 100%; border-collapse: collapse; margin: 8px 0; border: 1.5px solid #cbd5e1;">
-                <thead>
-                    <tr style="background: #f1f5f9;">
-                        <th style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: bold; text-align: left;">Item / Feature</th>
-                        <th style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: bold; text-align: left;">Specification & Scope</th>
-                        <th style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: bold; text-align: left;">Timeline</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr>
-                        <td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Module 1</td>
-                        <td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Specification details...</td>
-                        <td style="padding: 6px 10px; border: 1px solid #e2e8f0;">1-2 Weeks</td>
-                    </tr>
-                    <tr>
-                        <td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Module 2</td>
-                        <td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Specification details...</td>
-                        <td style="padding: 6px 10px; border: 1px solid #e2e8f0;">2-3 Weeks</td>
-                    </tr>
-                </tbody>
-            </table>
-            <div><br></div>
-        `;
+        const tableHtml = '<table class="pg-custom-table" style="width: 100%; border-collapse: collapse; margin: 8px 0; border: 1.5px solid #cbd5e1;"><thead><tr style="background: #f1f5f9;"><th style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: bold; text-align: left;">Item / Feature</th><th style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: bold; text-align: left;">Specification &amp; Scope</th><th style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: bold; text-align: left;">Timeline</th></tr></thead><tbody><tr><td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Module 1</td><td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Specification details...</td><td style="padding: 6px 10px; border: 1px solid #e2e8f0;">1-2 Weeks</td></tr><tr><td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Module 2</td><td style="padding: 6px 10px; border: 1px solid #e2e8f0;">Specification details...</td><td style="padding: 6px 10px; border: 1px solid #e2e8f0;">2-3 Weeks</td></tr></tbody></table><div><br></div>';
         document.execCommand('insertHTML', false, tableHtml);
         triggerChange();
     };
@@ -387,18 +428,95 @@ export function CanvaTextEditor({
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
-    // Handle keypresses, shortcuts, and block further typing when page is full
+    // Handle keypresses, shortcuts, and protect tables from accidental partial deletion in contentEditable
     const handleKeyDown = (e) => {
-        // Standard shortcuts
         if (e.key === 'b' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
             handleBold();
+            return;
         } else if (e.key === 'i' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
             handleItalic();
+            return;
         } else if (e.key === 'u' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
             handleUnderline();
+            return;
+        }
+
+        if (e.key !== 'Backspace' && e.key !== 'Delete') return;
+
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !editorRef.current) return;
+        const range = sel.getRangeAt(0);
+
+        const getClosest = (node, selector) => {
+            if (!node) return null;
+            const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+            return el && editorRef.current.contains(el) ? el.closest(selector) : null;
+        };
+
+        const startCell = getClosest(range.startContainer, 'td, th');
+        const endCell = getClosest(range.endContainer, 'td, th');
+        const startTable = getClosest(range.startContainer, 'table');
+        const endTable = getClosest(range.endContainer, 'table');
+
+        // 1. Prevent partial cross-cell or cross-table range deletions from corrupting table DOM structure
+        if (!range.collapsed && (startTable || endTable) && startCell !== endCell) {
+            e.preventDefault();
+            if (startTable && startTable === endTable) {
+                const cells = Array.from(startTable.querySelectorAll('td, th')).filter((cell) =>
+                    sel.containsNode(cell, true)
+                );
+                cells.forEach((cell) => {
+                    cell.innerHTML = '<br>';
+                });
+                if (startCell) {
+                    const cellRange = document.createRange();
+                    cellRange.setStart(startCell, 0);
+                    cellRange.collapse(true);
+                    sel.removeAllRanges();
+                    sel.addRange(cellRange);
+                }
+                triggerChange();
+            }
+            return;
+        }
+
+        // 2. Inside a table cell with collapsed cursor: keep Backspace/Delete strictly inside the cell
+        if (startCell) {
+            if (e.key === 'Backspace') {
+                const probe = range.cloneRange();
+                probe.selectNodeContents(startCell);
+                probe.setEnd(range.startContainer, range.startOffset);
+                if (probe.toString().length === 0) {
+                    e.preventDefault();
+                }
+            } else if (e.key === 'Delete') {
+                const probe = range.cloneRange();
+                probe.selectNodeContents(startCell);
+                probe.setStart(range.endContainer, range.endOffset);
+                if (probe.toString().length === 0) {
+                    e.preventDefault();
+                }
+            }
+            return;
+        }
+
+        // 3. Collapsed Backspace immediately after a <table>: prevent Chrome from wiping the entire table above
+        if (e.key === 'Backspace') {
+            let block = getClosest(range.startContainer, 'div, p');
+            if (block && block !== editorRef.current) {
+                while (block.parentElement && block.parentElement !== editorRef.current) {
+                    block = block.parentElement;
+                }
+                const probe = range.cloneRange();
+                probe.selectNodeContents(block);
+                probe.setEnd(range.startContainer, range.startOffset);
+                if (probe.toString().length === 0 && block.previousElementSibling?.tagName?.toLowerCase() === 'table') {
+                    e.preventDefault();
+                }
+            }
         }
     };
 

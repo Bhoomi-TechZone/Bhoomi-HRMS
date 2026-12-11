@@ -1158,9 +1158,14 @@ router.post('/:id/signatures', auth, checkPermission('proposals', 'update'), sig
             updateData.clientSignatureR2Key = r2Result.key;
         }
 
+        const preservePdf = req.query.preservePdf === 'true' || req.body?.preservePdf === 'true';
+        const updateQuery = preservePdf
+            ? { $set: updateData }
+            : { $set: updateData, $unset: { 'pdfEditorState.base64Pdf': 1 } };
+
         const updated = await Proposal.findByIdAndUpdate(
             req.params.id,
-            { $set: updateData, $unset: { 'pdfEditorState.base64Pdf': 1 } },
+            updateQuery,
             { new: true }
         ).select('-pdfEditorState.base64Pdf');
         res.json(updated);

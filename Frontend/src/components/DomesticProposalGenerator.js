@@ -122,16 +122,30 @@ function htmlToProposalMarkdown(html) {
             const rows = Array.from(node.querySelectorAll('tr'));
             if (!rows.length) return '';
             const renderedRows = rows.map((tr, rIdx) => {
-                const cells = Array.from(tr.querySelectorAll('th, td'));
-                const isHeaderRow = rIdx === 0 && (tr.querySelector('th') || tr.closest('thead'));
+                const cells = Array.from(tr.children).filter(el => /^(th|td)$/i.test(el.tagName));
+                if (!cells.length) return '';
+                const isHeaderRow = Boolean(tr.querySelector('th') || tr.closest('thead') || (rIdx === 0 && rows.length > 1));
                 const cellTags = cells.map(cell => {
-                    const cellInner = Array.from(cell.childNodes).map(n => parseNode(n)).join('').trim();
+                    const rawInner = Array.from(cell.childNodes).map(n => parseNode(n)).join('');
+                    const cellInner = rawInner
+                        .replace(/\r\n/g, '\n')
+                        .replace(/\n{2,}/g, '<br/>')
+                        .replace(/\n/g, '<br/>')
+                        .replace(/^(?:<br\s*\/?>|\s)+|(?:<br\s*\/?>|\s)+$/gi, '')
+                        .trim();
                     const tag = isHeaderRow ? 'th' : 'td';
-                    return `<${tag}>${cellInner || '&nbsp;'}</${tag}>`;
+                    const colSpan = cell.getAttribute('colspan');
+                    const rowSpan = cell.getAttribute('rowspan');
+                    const spanAttrs =
+                        (colSpan && Number(colSpan) > 1 ? ` colspan="${Number(colSpan)}"` : '') +
+                        (rowSpan && Number(rowSpan) > 1 ? ` rowspan="${Number(rowSpan)}"` : '');
+                    return `<${tag}${spanAttrs}>${cellInner || '&nbsp;'}</${tag}>`;
                 }).join('');
                 return `<tr>${cellTags}</tr>`;
-            }).join('');
-            return `\n<table class="pg-custom-table">\n${renderedRows}\n</table>\n\n`;
+            }).filter(Boolean).join('');
+            return renderedRows
+                ? `\n<table class="pg-custom-table"><tbody>${renderedRows}</tbody></table>\n\n`
+                : '';
         }
         if (tagName === 'br') {
             return '\n';
@@ -151,12 +165,15 @@ function htmlToProposalMarkdown(html) {
 function distributeTextIntoPages(fullText) {
     if (!fullText || !fullText.trim()) return [''];
 
-    // Separate tables as distinct tokens
+    // Separate tables as distinct single-line tokens so line splitting never fractures a <table>
     const tables = [];
     let processed = fullText.replace(/<table[\s\S]*?<\/table>/gi, (match) => {
-        tables.push(match);
-        return `___TABLE_TOKEN_${tables.length - 1}___`;
+        tables.push(match.replace(/\r?\n+/g, ' ').trim());
+        return `\n___TABLE_TOKEN_${tables.length - 1}___\n`;
     });
+
+    // Unwrap accidental block wrappers around table tokens
+    processed = processed.replace(/<(div|p)\b[^>]*>\s*(___TABLE_TOKEN_\d+___)\s*<\/\1>/gi, '\n$2\n');
 
     // Normalize block boundaries so every div/p/li/br becomes a distinct visual line
     processed = processed
@@ -261,10 +278,16 @@ Our approach combines creative design, modern technology, functionality, and res
 
 With a focus on quality and innovation, we aim to deliver effective digital solutions that turn ideas into impactful online experiences and help businesses grow with confidence.`;
 
-export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposalId, initialTab = 'form', readOnly = false }) {
+export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposalId, initialTab = 'form', readOnly = false, backgroundDownloadRequest = null }) {
     const { user, hasPermission } = useAuth();
     const hasAccess = hasPermission('proposals', 'create') || hasPermission('proposals', 'read');
     const previewRef = useRef(null);
+    const previewPanelRef = useRef(null);
+    const activeBgDownloadRef = useRef(null);
+
+    const isBackgroundDownload = !isOpen && Boolean(backgroundDownloadRequest?.proposalId);
+    const effectiveProposalId = isOpen ? proposalId : backgroundDownloadRequest?.proposalId;
+    const effectiveReadOnly = isBackgroundDownload ? true : readOnly;
 
     const [clients, setClients] = useState([]);
     const [saving, setSaving] = useState(false);
@@ -273,10 +296,17 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     const [previewZoom, setPreviewZoom] = useState(1);
     const [showFullPreview, setShowFullPreview] = useState(false);
     const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+    const [selectedViewPage, setSelectedViewPage] = useState(0);
+    const [viewPagesMeta, setViewPagesMeta] = useState([]);
 
     useEffect(() => {
-        if (isOpen) setActiveTab(initialTab);
-    }, [isOpen, initialTab]);
+        if (isOpen) {
+            setActiveTab(readOnly ? 'preview' : initialTab);
+            setSelectedViewPage(0);
+        } else if (isBackgroundDownload) {
+            setActiveTab('preview');
+        }
+    }, [isOpen, initialTab, readOnly, proposalId, isBackgroundDownload]);
 
     // Signature states
     const [authorizedSigFile, setAuthorizedSigFile] = useState(null);
@@ -358,11 +388,11 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         }
     }, []);
 
-    const fetchProposal = useCallback(async () => {
-        if (!proposalId) return;
+    const fetchProposal = useCallback(async (targetId = effectiveProposalId) => {
+        if (!targetId) return false;
         try {
             // Exclude heavy pdfEditorState and unnecessary populates for instant open
-            const res = await api.get(`/proposals/${proposalId}?excludePdfState=true&lightweight=true`);
+            const res = await api.get(`/proposals/${targetId}?excludePdfState=true&lightweight=true`);
             const p = res.data;
             setForm({
                 title: p.title || '',
@@ -400,12 +430,16 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                 setClientSigPreview(null);
             }
             setClientMode(p.client ? 'select' : 'manual');
+            return true;
         } catch (err) {
             console.error('Error fetching proposal:', err);
-            alert(getProfessionalErrorMessage(err, 'Unable to load proposal details right now. Please try again.'));
+            if (!isBackgroundDownload) {
+                alert(getProfessionalErrorMessage(err, 'Unable to load proposal details right now. Please try again.'));
+            }
             setIsLoadingProposal(false);
+            return false;
         }
-    }, [proposalId]);
+    }, [effectiveProposalId, isBackgroundDownload]);
 
     useEffect(() => {
         if (hasAccess && isOpen) {
@@ -414,7 +448,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             }
             if (proposalId) {
                 setIsLoadingProposal(true);
-                fetchProposal().finally(() => {
+                fetchProposal(proposalId).finally(() => {
                     setIsLoadingProposal(false);
                 });
             } else {
@@ -450,10 +484,10 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                 setClientSigPreview(null);
                 setIsLoadingProposal(false);
             }
-        } else if (!isOpen) {
+        } else if (!isOpen && !isBackgroundDownload) {
             setIsLoadingProposal(false);
         }
-    }, [fetchData, fetchProposal, hasAccess, isOpen, proposalId, readOnly]);
+    }, [fetchData, fetchProposal, hasAccess, isOpen, proposalId, readOnly, isBackgroundDownload]);
 
     // Auto calculate
     useEffect(() => {
@@ -1174,6 +1208,48 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             font-size: 7.2px !important;
             color: #666666 !important;
         }
+
+        .pg-prev-table-block {
+            width: 100% !important;
+            margin: 4px 0 6px !important;
+            display: block !important;
+        }
+
+        .pg-prev-custom-table,
+        table.pg-custom-table {
+            width: 100% !important;
+            border-collapse: collapse !important;
+            margin: 3px 0 5px !important;
+            font-size: 7.2px !important;
+            border: 1px solid #94a3b8 !important;
+            background: #ffffff !important;
+        }
+
+        .pg-prev-custom-table th,
+        table.pg-custom-table th {
+            background: #f1f5f9 !important;
+            color: #0f172a !important;
+            font-weight: 700 !important;
+            padding: 3px 6px !important;
+            border: 1px solid #94a3b8 !important;
+            text-align: left !important;
+            font-size: 7.2px !important;
+        }
+
+        .pg-prev-custom-table td,
+        table.pg-custom-table td {
+            padding: 2.5px 6px !important;
+            border: 1px solid #cbd5e1 !important;
+            color: #334155 !important;
+            vertical-align: top !important;
+            font-size: 7px !important;
+            line-height: 1.45 !important;
+        }
+
+        .pg-prev-custom-table tr:nth-child(even) td,
+        table.pg-custom-table tr:nth-child(even) td {
+            background: #f8fafc !important;
+        }
     `;
 
     const buildPdfInstance = async () => {
@@ -1184,6 +1260,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         let originalZoomAreaTransformOrigin = '';
         let previewPanel = null;
         let prevScrollTop = 0;
+        let viewerModeWrap = null;
         const convertedImages = [];
 
         const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
@@ -1266,7 +1343,9 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                             tbl.style.setProperty('width', '100%', 'important');
                             tbl.style.setProperty('min-width', '100%', 'important');
                             tbl.style.setProperty('max-width', '100%', 'important');
-                            tbl.style.setProperty('table-layout', 'fixed', 'important');
+                            if (!tbl.classList.contains('pg-custom-table')) {
+                                tbl.style.setProperty('table-layout', 'fixed', 'important');
+                            }
                             tbl.style.setProperty('border-collapse', 'collapse', 'important');
                             tbl.style.setProperty('box-sizing', 'border-box', 'important');
                             tbl.style.setProperty('display', 'table', 'important');
@@ -1361,6 +1440,12 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             const previewRoot = previewRef.current;
             if (!previewRoot) throw new Error('Preview root not found');
 
+            viewerModeWrap = previewRoot.querySelector('.pg-preview-wrap.pg-viewer-mode');
+            if (viewerModeWrap) {
+                viewerModeWrap.classList.remove('pg-viewer-mode');
+                await nextFrame();
+            }
+
             previewPanel = previewRoot.closest('.pg-preview-panel') || previewRoot.parentElement;
             if (previewPanel) {
                 prevScrollTop = previewPanel.scrollTop;
@@ -1423,8 +1508,8 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             const pdfW = 210;
             const pdfH = 297;
 
-            // Render pages in parallel batches of 3 for faster PDF export without blocking the UI thread excessively
-            const BATCH_SIZE = 3;
+            // Render pages in parallel batches of 4 for faster PDF export without blocking the UI thread
+            const BATCH_SIZE = 4;
             const pageImages = new Array(pages.length);
             for (let start = 0; start < pages.length; start += BATCH_SIZE) {
                 const batch = pages.slice(start, start + BATCH_SIZE);
@@ -1468,6 +1553,10 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                         page.setAttribute('data-pdf-page-key', oldVal);
                     }
                 });
+            }
+
+            if (viewerModeWrap) {
+                viewerModeWrap.classList.add('pg-viewer-mode');
             }
 
             setActiveTab(prevTab);
@@ -1533,7 +1622,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         }
     };
 
-    const saveProposalWithSignatures = async () => {
+    const saveProposalWithSignatures = async (capturedBase64Pdf = null) => {
         const cleanForm = { ...form };
         cleanForm.proposalType = 'domestic';
         if (!cleanForm.clientName) {
@@ -1541,8 +1630,16 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         }
         if (!cleanForm.deal || cleanForm.deal === '') delete cleanForm.deal;
         if (!cleanForm.template || cleanForm.template === '') delete cleanForm.template;
-        // Do not block save/update on html2canvas PDF rendering; backend invalidates any stale cached PDF automatically
-        delete cleanForm.pdfEditorState;
+
+        if (capturedBase64Pdf) {
+            cleanForm.pdfEditorState = {
+                ...(form.pdfEditorState || {}),
+                base64Pdf: capturedBase64Pdf,
+                savedAt: new Date().toISOString()
+            };
+        } else {
+            delete cleanForm.pdfEditorState;
+        }
 
         let res;
         if (proposalId) {
@@ -1555,7 +1652,10 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             const fd = new FormData();
             if (authorizedSigFile) fd.append('authorizedSignature', authorizedSigFile);
             if (clientSigFile) fd.append('clientSignature', clientSigFile);
-            const sigRes = await api.post(`/proposals/${res.data._id}/signatures`, fd, {
+            const sigUrl = capturedBase64Pdf
+                ? `/proposals/${res.data._id}/signatures?preservePdf=true`
+                : `/proposals/${res.data._id}/signatures`;
+            const sigRes = await api.post(sigUrl, fd, {
                 headers: { 'Content-Type': 'multipart/form-data' }
             });
             if (sigRes?.data?._id) {
@@ -1578,7 +1678,17 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         e.preventDefault();
         setSaving(true);
         try {
-            const savedProposal = await saveProposalWithSignatures();
+            let capturedBase64Pdf = null;
+            try {
+                const previewPdf = await buildPdfInstance();
+                if (previewPdf) {
+                    capturedBase64Pdf = previewPdf.output('datauristring');
+                }
+            } catch (captureErr) {
+                console.warn('Preview PDF capture fallback warning:', captureErr?.message);
+            }
+
+            const savedProposal = await saveProposalWithSignatures(capturedBase64Pdf);
 
             alert(`Proposal ${proposalId ? 'updated' : 'created'} successfully!`);
             if (onSuccess) onSuccess(savedProposal);
@@ -1654,6 +1764,100 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         </div>
     );
 
+    useEffect(() => {
+        if (!hasAccess || !isOpen || !effectiveReadOnly || isBackgroundDownload) {
+            return undefined;
+        }
+        const root = previewRef.current;
+        if (!root) return undefined;
+
+        const pages = Array.from(root.querySelectorAll('.pg-page'));
+        const safeIdx = pages.length > 0 ? Math.min(selectedViewPage, pages.length - 1) : 0;
+        if (safeIdx !== selectedViewPage) {
+            setSelectedViewPage(safeIdx);
+        }
+
+        pages.forEach((page, idx) => {
+            page.setAttribute('data-view-active', idx === safeIdx ? 'true' : 'false');
+        });
+        return undefined;
+    }, [hasAccess, isOpen, effectiveReadOnly, isBackgroundDownload, selectedViewPage, form, isLoadingProposal]);
+
+    useEffect(() => {
+        if (!hasAccess || !isOpen || !effectiveReadOnly || isBackgroundDownload) {
+            return undefined;
+        }
+        const timer = setTimeout(() => {
+            const root = previewRef.current;
+            if (!root) return;
+            const pages = Array.from(root.querySelectorAll('.pg-page'));
+            const nextMeta = pages.map((page, idx) => ({
+                index: idx,
+                html: page.innerHTML
+            }));
+            setViewPagesMeta(nextMeta);
+        }, 60);
+        return () => clearTimeout(timer);
+    }, [hasAccess, isOpen, effectiveReadOnly, isBackgroundDownload, form, isLoadingProposal]);
+
+    useEffect(() => {
+        if (!isOpen || !effectiveReadOnly || isBackgroundDownload || showFullPreview) return undefined;
+        const onKeyDown = (e) => {
+            if (e.key === 'ArrowRight') {
+                setSelectedViewPage((prev) => Math.min(Math.max(0, viewPagesMeta.length - 1), prev + 1));
+            } else if (e.key === 'ArrowLeft') {
+                setSelectedViewPage((prev) => Math.max(0, prev - 1));
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [isOpen, effectiveReadOnly, isBackgroundDownload, showFullPreview, viewPagesMeta.length]);
+
+    useEffect(() => {
+        if (!hasAccess || !isBackgroundDownload || !backgroundDownloadRequest?.proposalId) return undefined;
+        const reqKey = `${backgroundDownloadRequest.proposalId}:${backgroundDownloadRequest.nonce || 0}`;
+        if (activeBgDownloadRef.current === reqKey) return undefined;
+        activeBgDownloadRef.current = reqKey;
+
+        let cancelled = false;
+        const runOffscreenDownload = async () => {
+            try {
+                const loaded = await fetchProposal(backgroundDownloadRequest.proposalId);
+                if (!loaded || cancelled) {
+                    throw new Error('Could not load proposal for preview PDF export.');
+                }
+                await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 140))));
+                if (cancelled) return;
+
+                const pdf = await buildPdfInstance();
+                if (!pdf) throw new Error('Unable to build preview PDF.');
+
+                const targetName = backgroundDownloadRequest.fileName || `proposal-${backgroundDownloadRequest.proposalId}.pdf`;
+                pdf.save(targetName);
+
+                // Cache captured preview PDF on server in the background for subsequent table downloads
+                try {
+                    const base64Pdf = pdf.output('datauristring');
+                    api.put(`/proposals/${backgroundDownloadRequest.proposalId}`, {
+                        pdfEditorState: { base64Pdf, savedAt: new Date().toISOString() }
+                    }).catch(() => {});
+                } catch {}
+            } catch (err) {
+                console.error('Exact preview PDF download error:', err);
+                alert(getProfessionalErrorMessage(err, 'Unable to download the proposal PDF right now. Please try again.'));
+            } finally {
+                activeBgDownloadRef.current = null;
+                backgroundDownloadRequest.onDone?.();
+            }
+        };
+
+        runOffscreenDownload();
+        return () => {
+            cancelled = true;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [hasAccess, isBackgroundDownload, backgroundDownloadRequest]);
+
     if (!hasAccess) {
         return (
             <div className="pg-container">
@@ -1670,7 +1874,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     // Always keep previewRef attached to a hidden root in the DOM
     const renderPreview = () => (
 
-        <div className="pg-preview-wrap">
+        <div className={`pg-preview-wrap${effectiveReadOnly && !isBackgroundDownload ? ' pg-viewer-mode' : ''}`}>
             {/* ========== PAGE 1: Company Profile ========== */}
             <div className="pg-page">
                 <div className="pg-page-border">
@@ -2010,12 +2214,25 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         </div>
     );
 
-    if (!isOpen) return null;
+    if (!isOpen && !isBackgroundDownload) return null;
 
     return (
-        <div className="pg-modal-overlay">
+        <div
+            className="pg-modal-overlay"
+            style={isBackgroundDownload ? {
+                position: 'fixed',
+                left: '-99999px',
+                top: 0,
+                width: '1200px',
+                height: '920px',
+                background: 'transparent',
+                pointerEvents: 'none',
+                zIndex: -1,
+                backdropFilter: 'none'
+            } : undefined}
+        >
             {/* Loading & Saving Spinner Overlay */}
-            {(isLoadingProposal || saving) && (
+            {!isBackgroundDownload && (isLoadingProposal || saving) && (
                 <div style={{
                     position: 'fixed',
                     top: 0,
@@ -2203,30 +2420,57 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                             <h1 className="pg-page-title">{proposalId ? (readOnly ? 'View Proposal' : 'Edit Proposal') : 'Proposal Generator'}</h1>
                             <p className="pg-page-subtitle">{readOnly ? 'Detailed preview of the client proposal' : 'Create professional proposals with live preview'}</p>
                         </div>
-                        <div className="pg-topbar-actions" style={{ padding: '0 24px', display: 'flex', gap: '8px', alignItems: 'center' }}>
-                            <button
-                                type="button"
-                                className="pg-btn pg-btn-primary"
-                                onClick={() => generatePDF(`proposal-${form.proposalNumber || 'bhoomi'}.pdf`)}
-                                disabled={isGeneratingPdf}
-                                title="Download PDF exactly matching the Live Preview"
-                                style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    padding: '8px 16px',
-                                    fontSize: '13px',
-                                    fontWeight: '600',
-                                    backgroundColor: '#2e7d32',
-                                    color: '#ffffff',
-                                    border: 'none',
-                                    borderRadius: '8px',
-                                    cursor: 'pointer'
-                                }}
-                            >
-                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
-                                {isGeneratingPdf ? 'Generating...' : 'Download PDF'}
-                            </button>
+                        <div className="pg-topbar-actions" style={{ padding: '0 64px 0 24px', display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            {!readOnly ? (
+                                <button
+                                    type="submit"
+                                    form="pg-domestic-proposal-form"
+                                    className="pg-btn pg-btn-primary"
+                                    disabled={saving}
+                                    style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        padding: '7px 16px',
+                                        fontSize: '13px',
+                                        fontWeight: '600',
+                                        backgroundColor: '#2e7d32',
+                                        color: '#ffffff',
+                                        border: '1px solid #256a29',
+                                        borderRadius: '8px',
+                                        boxShadow: 'none',
+                                        cursor: saving ? 'not-allowed' : 'pointer'
+                                    }}
+                                >
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /></svg>
+                                    {saving ? 'Saving...' : (proposalId ? 'Update Proposal' : 'Create Proposal')}
+                                </button>
+                            ) : (
+                                <button
+                                    type="button"
+                                    className="pg-btn pg-btn-primary"
+                                    onClick={() => generatePDF(`proposal-${form.proposalNumber || 'bhoomi'}.pdf`)}
+                                    disabled={isGeneratingPdf}
+                                    title="Download PDF exactly matching the Live Preview"
+                                    style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        padding: '7px 15px',
+                                        fontSize: '13px',
+                                        fontWeight: '600',
+                                        backgroundColor: '#2e7d32',
+                                        color: '#ffffff',
+                                        border: '1px solid #256a29',
+                                        borderRadius: '8px',
+                                        boxShadow: 'none',
+                                        cursor: isGeneratingPdf ? 'not-allowed' : 'pointer'
+                                    }}
+                                >
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                                    {isGeneratingPdf ? 'Generating...' : 'Download PDF'}
+                                </button>
+                            )}
                         </div>
                     </div>
 
@@ -2244,13 +2488,49 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                         </div>
                     )}
 
-                    <div className="pg-layout" style={{
-                        height: 'calc(100% - 100px)',
-                        overflow: 'hidden',
-                        gridTemplateColumns: readOnly ? '1fr' : undefined
+                    <div className={`pg-layout${effectiveReadOnly && !isBackgroundDownload ? ' pg-layout-viewer' : ''}`} style={{
+                        height: 'calc(100% - 70px)',
+                        overflow: 'hidden'
                     }}>
-                        {/* LEFT: Form */}
-                        {!readOnly && (
+                        {/* LEFT: Miniature PDF Pages Rail in View Mode */}
+                        {effectiveReadOnly && !isBackgroundDownload && (
+                            <aside className="pg-viewer-sidebar" aria-label="Proposal Pages">
+                                <div className="pg-viewer-sidebar-head">
+                                    <span className="pg-viewer-sidebar-title">Pages</span>
+                                    <span className="pg-viewer-sidebar-count">{viewPagesMeta.length || 1}</span>
+                                </div>
+                                <div className="pg-viewer-page-list">
+                                    {viewPagesMeta.map((pageMeta) => {
+                                        const isCurrent = pageMeta.index === selectedViewPage;
+                                        return (
+                                            <button
+                                                key={pageMeta.index}
+                                                type="button"
+                                                className={`pg-viewer-thumb-btn${isCurrent ? ' active' : ''}`}
+                                                onClick={() => {
+                                                    setSelectedViewPage(pageMeta.index);
+                                                    if (previewPanelRef.current) {
+                                                        previewPanelRef.current.scrollTop = 0;
+                                                    }
+                                                }}
+                                                title={`View Page ${pageMeta.index + 1}`}
+                                            >
+                                                <div className="pg-viewer-thumb-frame">
+                                                    <div
+                                                        className="pg-page pg-viewer-thumb-page"
+                                                        dangerouslySetInnerHTML={{ __html: pageMeta.html }}
+                                                    />
+                                                </div>
+                                                <span className="pg-viewer-thumb-label">Page {pageMeta.index + 1}</span>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </aside>
+                        )}
+
+                        {/* LEFT: Form (Create / Edit Mode) */}
+                        {!effectiveReadOnly && (
                             <div className={`pg-form-panel ${activeTab === 'form' ? 'pg-panel-visible' : ''}`} style={{ height: '100%', overflowY: 'auto', padding: '0 24px 40px' }}>
                                 <div className="pg-form-header" style={{ marginBottom: '20px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                                     <div>
@@ -2258,7 +2538,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                                         <p className="pg-form-subtitle" style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>Fill in the details below to {proposalId ? 'update' : 'create'} a professional proposal</p>
                                     </div>
                                 </div>
-                                <form onSubmit={handleSave}>
+                                <form id="pg-domestic-proposal-form" onSubmit={handleSave}>
                                     <fieldset disabled={readOnly} style={{ border: 'none', padding: 0, margin: 0 }}>
                                         {/* Basic */}
                                         <div className="pg-form-section">
@@ -2566,13 +2846,6 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                                             </div>
                                         </div>
                                     </fieldset>
-
-                                    <div className="pg-form-footer" style={{ marginTop: '20px' }}>
-                                        <button type="submit" className="pg-btn pg-btn-primary" disabled={saving}>
-                                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /></svg>
-                                            {saving ? 'Saving...' : (proposalId ? 'Update Proposal' : 'Create Proposal')}
-                                        </button>
-                                    </div>
                                 </form>
                             </div>
                         )}
@@ -2581,46 +2854,56 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
 
                         {/* RIGHT: Preview (always rendered, hidden if not active) */}
                         <div
+                            ref={previewPanelRef}
                             className={`pg-preview-panel${activeTab === 'preview' ? ' pg-panel-visible' : ''}`}
                             style={{
                                 height: '100%',
                                 overflowY: 'auto',
                                 padding: '0 24px 40px',
-                                background: '#f8fafc',
-                                display: readOnly || activeTab === 'preview' || window.innerWidth > 768 ? 'block' : 'none',
-                                flex: readOnly ? 1 : undefined
+                                background: effectiveReadOnly ? '#f1f5f9' : '#f8fafc',
+                                display: effectiveReadOnly || activeTab === 'preview' || window.innerWidth > 768 ? 'block' : 'none',
+                                flex: effectiveReadOnly ? 1 : undefined
                             }}
                         >
                             <div ref={previewRef} style={{ display: 'contents' }}>
-                                <div className="pg-preview-toolbar" style={{ position: 'sticky', top: 0, zIndex: 10, background: '#f8fafc', padding: '12px 0' }}>
-                                    <div className="pg-preview-label">
-                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
-                                        Live Preview
-                                    </div>
+                                <div className="pg-preview-toolbar" style={{ position: 'sticky', top: 0, zIndex: 10, background: effectiveReadOnly ? '#f1f5f9' : '#f8fafc', padding: '12px 0' }}>
+                                    {effectiveReadOnly && !isBackgroundDownload ? (
+                                        <div className="pg-viewer-pager">
+                                            <button
+                                                type="button"
+                                                className="pg-viewer-pager-btn"
+                                                title="Previous Page"
+                                                disabled={selectedViewPage <= 0}
+                                                onClick={() => {
+                                                    setSelectedViewPage((p) => Math.max(0, p - 1));
+                                                    if (previewPanelRef.current) previewPanelRef.current.scrollTop = 0;
+                                                }}
+                                            >
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><polyline points="15 18 9 12 15 6" /></svg>
+                                            </button>
+                                            <span className="pg-viewer-pager-label">
+                                                Page {selectedViewPage + 1} of {viewPagesMeta.length || 1}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                className="pg-viewer-pager-btn"
+                                                title="Next Page"
+                                                disabled={selectedViewPage >= Math.max(0, viewPagesMeta.length - 1)}
+                                                onClick={() => {
+                                                    setSelectedViewPage((p) => Math.min(Math.max(0, viewPagesMeta.length - 1), p + 1));
+                                                    if (previewPanelRef.current) previewPanelRef.current.scrollTop = 0;
+                                                }}
+                                            >
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><polyline points="9 18 15 12 9 6" /></svg>
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <div className="pg-preview-label">
+                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
+                                            Live Preview
+                                        </div>
+                                    )}
                                     <div className="pg-zoom-controls" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                        <button
-                                            type="button"
-                                            onClick={() => generatePDF(`proposal-${form.proposalNumber || 'bhoomi'}.pdf`)}
-                                            disabled={isGeneratingPdf}
-                                            title="Download PDF exactly matching the preview"
-                                            style={{
-                                                display: 'inline-flex',
-                                                alignItems: 'center',
-                                                gap: '5px',
-                                                padding: '4px 10px',
-                                                fontSize: '12px',
-                                                fontWeight: '600',
-                                                background: '#2e7d32',
-                                                color: '#fff',
-                                                border: 'none',
-                                                borderRadius: '6px',
-                                                cursor: 'pointer',
-                                                marginRight: '4px'
-                                            }}
-                                        >
-                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
-                                            {isGeneratingPdf ? 'Generating...' : 'Download PDF'}
-                                        </button>
                                         <button type="button" className="pg-zoom-btn" onClick={zoomOut} title="Zoom Out">
                                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /><line x1="8" y1="11" x2="14" y2="11" /></svg>
                                         </button>

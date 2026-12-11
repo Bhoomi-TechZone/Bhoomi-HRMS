@@ -44,12 +44,23 @@ function isEmptyToken(line) {
 function parsePageLines(rawContent, pageNum) {
     if (!rawContent || !rawContent.trim()) return [];
 
-    // Separate tables as distinct tokens
+    // Separate tables as distinct single-line tokens and keep them unwrapped on their own line
     const tables = [];
-    let processed = rawContent.replace(/<table[\s\S]*?<\/table>/gi, (match) => {
-        tables.push(match);
-        return `___TABLE_TOKEN_${tables.length - 1}___`;
-    });
+    let processed = String(rawContent)
+        .replace(/\r\n/g, '\n')
+        .replace(/<table[\s\S]*?<\/table>/gi, (match) => {
+            const compact = match
+                .replace(/>\s*\n\s*</g, '><')
+                .replace(/\n+/g, '<br/>')
+                .trim();
+            tables.push(compact);
+            return `\n___TABLE_TOKEN_${tables.length - 1}___\n`;
+        });
+
+    // Unwrap accidental <div>/<p> wrappers around table tokens and strip orphaned fragment tags
+    processed = processed
+        .replace(/<(div|p)\b[^>]*>\s*(___TABLE_TOKEN_\d+___)\s*<\/\1>/gi, '\n$2\n')
+        .replace(/^\s*(?:&lt;|<)\/?(?:table|tbody|thead|tfoot|tr)(?:\b[^>&]*)?(?:&gt;|>)\s*$/gim, '');
 
     // Normalize all block breaks so every paragraph/div/li/br becomes a distinct line
     processed = processed
@@ -72,7 +83,7 @@ function parsePageLines(rawContent, pageNum) {
 
         // Restore table tokens
         if (s.includes('___TABLE_TOKEN_')) {
-            s = s.replace(/___TABLE_TOKEN_(\d+)___/g, (_, idx) => tables[parseInt(idx, 10)] || '');
+            s = s.replace(/___TABLE_TOKEN_(\d+)___/g, (_, idx) => tables[parseInt(idx, 10)] || '').trim();
         }
 
         if (s === '<div></div>' || s === '<p></p>' || s === '<div><br></div>' || s === '<div><br/></div>') {
@@ -91,7 +102,7 @@ function parsePageLines(rawContent, pageNum) {
 
     return trimmed.map((line, idx) => ({
         id: `p${pageNum}-l${idx}`,
-        isTable: typeof line === 'string' && line.trim().startsWith('<table'),
+        isTable: typeof line === 'string' && line.trim().toLowerCase().startsWith('<table'),
         isEmpty: isEmptyToken(line),
         content: line
     }));

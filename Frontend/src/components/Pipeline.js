@@ -12345,7 +12345,7 @@ function Pipeline() {
                             onClick={() => setIsSidebarCollapsed(prev => !prev)}
                             title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
                         >
-                            {isSidebarCollapsed ? <ChevronsRight size={15} /> : <ChevronsLeft size={15} />}
+                            {isSidebarCollapsed ? <ChevronsRight size={16} /> : <ChevronsLeft size={16} />}
                         </button>
                     </div>
 

@@ -158,6 +158,7 @@ function Proposals() {
     const [debouncedSearch, setDebouncedSearch] = useState('');
     const [loadingEdit, setLoadingEdit] = useState(false);
     const [downloadingProposalId, setDownloadingProposalId] = useState(null);
+    const [bgDownloadRequest, setBgDownloadRequest] = useState(null);
     const [activeDropdown, setActiveDropdown] = useState(null);
     const [isReadOnly, setIsReadOnly] = useState(false);
     const [initialTab, setInitialTab] = useState('form');
@@ -334,14 +335,44 @@ function Proposals() {
         if (downloadingProposalId === id) return;
         setDownloadingProposalId(id);
         try {
-            // Skip proposal fetch, go directly to PDF endpoint
-            // If custom PDF exists, backend will handle it
             const titleMatch = proposals.find(p => p._id === id);
             const titleName = titleMatch?.title?.trim() || titleMatch?.proposalNumber || `proposal-${id}`;
             const safeFileName = `${titleName.replace(/[/\\?%*:|"<>]/g, '_').trim()}.pdf`;
-            const versionParam = titleMatch?.updatedAt ? `?v=${encodeURIComponent(titleMatch.updatedAt)}` : '';
+            const versionParam = titleMatch?.updatedAt ? `&v=${encodeURIComponent(titleMatch.updatedAt)}` : '';
 
-            const response = await api.get(`/proposals/${id}/pdf${versionParam}`, {
+            // For domestic proposals, prefer cached high-res Live Preview PDF; if uncached (legacy row),
+            // capture directly from the exact Live Preview renderer instead of downloading fallback PDFKit output.
+            if (!isInternationalProposal(titleMatch)) {
+                const cachedRes = await api.get(`/proposals/${id}/pdf?onlySaved=true${versionParam}`, {
+                    responseType: 'blob'
+                });
+                if (cachedRes.status === 200 && cachedRes.data && cachedRes.data.size > 0) {
+                    const url = window.URL.createObjectURL(new Blob([cachedRes.data], { type: 'application/pdf' }));
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.setAttribute('download', safeFileName);
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                    window.URL.revokeObjectURL(url);
+                    setDownloadingProposalId(null);
+                    return;
+                }
+
+                setBgDownloadRequest({
+                    proposalId: id,
+                    fileName: safeFileName,
+                    nonce: Date.now(),
+                    onDone: () => {
+                        setBgDownloadRequest(null);
+                        setDownloadingProposalId(null);
+                    }
+                });
+                return;
+            }
+
+            const intlVersion = titleMatch?.updatedAt ? `?v=${encodeURIComponent(titleMatch.updatedAt)}` : '';
+            const response = await api.get(`/proposals/${id}/pdf${intlVersion}`, {
                 responseType: 'blob'
             });
             const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }));
@@ -352,10 +383,10 @@ function Proposals() {
             link.click();
             link.remove();
             window.URL.revokeObjectURL(url);
+            setDownloadingProposalId(null);
         } catch (error) {
             console.error('Error downloading PDF:', error);
             alert(getProfessionalErrorMessage(error, 'Unable to download the proposal PDF right now. Please try again.'));
-        } finally {
             setDownloadingProposalId(null);
         }
     };
@@ -856,6 +887,7 @@ function Proposals() {
                 proposalId={editingProposalId}
                 initialTab={initialTab}
                 readOnly={isReadOnly}
+                backgroundDownloadRequest={bgDownloadRequest}
                 onClose={() => {
                     setIsDomesticGeneratorOpen(false);
                     setEditingProposalId(null);

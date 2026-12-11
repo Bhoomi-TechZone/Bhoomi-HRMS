@@ -764,13 +764,22 @@ a.nav-item:active {
   animation: none;
 }
 
-/* Collapsed Mode - Center Icons */
-.navbar:not(.expanded) .nav-section-header {
-  justify-content: center;
-  padding: 0;
+/* Collapsed Mode - Center Subtab Icons Only */
+.navbar:not(.expanded):not(.open) .nav-section {
+  margin-bottom: 0;
+  gap: 3px;
 }
 
-.navbar:not(.expanded) .nav-section-items .nav-item {
+.navbar:not(.expanded):not(.open) .nav-section-header {
+  display: none;
+}
+
+.navbar:not(.expanded):not(.open) .nav-section-items {
+  gap: 3px;
+  animation: none;
+}
+
+.navbar:not(.expanded):not(.open) .nav-section-items .nav-item {
   width: 44px;
   margin: 0 auto;
 }
