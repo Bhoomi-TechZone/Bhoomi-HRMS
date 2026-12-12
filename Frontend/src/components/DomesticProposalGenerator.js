@@ -392,7 +392,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         if (!targetId) return false;
         try {
             // Exclude heavy pdfEditorState and unnecessary populates for instant open
-            const res = await api.get(`/proposals/${targetId}?excludePdfState=true&lightweight=true`);
+            const res = await api.get(`/proposals/${targetId}?excludePdfState=true&lightweight=true&t=${Date.now()}`);
             const p = res.data;
             setForm({
                 title: p.title || '',
@@ -1575,7 +1575,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
             // Fast path in read-only View mode: download the saved server PDF directly without re-running html2canvas
             if (readOnly && proposalId) {
                 try {
-                    const savedRes = await api.get(`/proposals/${proposalId}/pdf?onlySaved=true`, {
+                    const savedRes = await api.get(`/proposals/${proposalId}/pdf?onlySaved=true&t=${Date.now()}`, {
                         responseType: 'blob'
                     });
                     if (savedRes.status === 200 && savedRes.data && savedRes.data.size > 0) {
@@ -1633,7 +1633,6 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
 
         if (capturedBase64Pdf) {
             cleanForm.pdfEditorState = {
-                ...(form.pdfEditorState || {}),
                 base64Pdf: capturedBase64Pdf,
                 savedAt: new Date().toISOString()
             };
@@ -1678,6 +1677,12 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         e.preventDefault();
         setSaving(true);
         try {
+            // Flush any focused input/rich-text editor changes into React state before capturing Live Preview
+            if (document.activeElement && typeof document.activeElement.blur === 'function' && document.activeElement !== document.body) {
+                document.activeElement.blur();
+            }
+            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
             let capturedBase64Pdf = null;
             try {
                 const previewPdf = await buildPdfInstance();

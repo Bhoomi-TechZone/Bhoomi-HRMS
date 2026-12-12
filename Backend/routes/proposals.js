@@ -322,7 +322,11 @@ router.put('/:id', auth, checkPermission('proposals', 'update'), async (req, res
             'authorizedSignature', 'clientSignature'
         ];
         const modifiesContent = contentFields.some(f => Object.prototype.hasOwnProperty.call(updateData, f));
-        const updatePayload = (modifiesContent && updateData.pdfEditorState === undefined)
+        const hasFreshPdf = Boolean(updateData.pdfEditorState && updateData.pdfEditorState.base64Pdf);
+        if (updateData.pdfEditorState && !hasFreshPdf) {
+            delete updateData.pdfEditorState;
+        }
+        const updatePayload = (modifiesContent && !hasFreshPdf)
             ? { $set: updateData, $unset: { 'pdfEditorState.base64Pdf': 1 } }
             : updateData;
 
@@ -452,7 +456,9 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
             res.setHeader('Content-Type', 'application/pdf');
             res.setHeader('Content-Length', pdfBuffer.length);
             res.setHeader('Content-Disposition', `attachment; filename=proposal-${proposal.proposalNumber || proposal._id}.pdf`);
-            res.setHeader('Cache-Control', 'private, max-age=3600');
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
             return res.send(pdfBuffer);
         }
 
@@ -477,7 +483,9 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
 
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename=proposal-${proposal.proposalNumber}.pdf`);
-        res.setHeader('Cache-Control', 'private, max-age=1800'); // Cache for 30 minutes
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
         doc.pipe(res);
 
         // Try backend assets first, then fallback to frontend path

@@ -1398,17 +1398,25 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
         // Cache base64Pdf in background so closing/returning is immediate
         const base64Pdf = pdf.output('datauristring');
         setSavedBase64Pdf(base64Pdf);
+        let finalSavedData = saveRes.data;
         if (savedId) {
-          axios.put(`/proposals/${savedId}`, {
-            title: proposalTitle || 'Custom Generated Proposal',
-            proposalType: 'international',
-            pdfEditorState: {
-              ...lightweightEditorState,
-              base64Pdf
+          try {
+            const pdfUpdateRes = await axios.put(`/proposals/${savedId}`, {
+              title: proposalTitle || 'Custom Generated Proposal',
+              proposalType: 'international',
+              pdfEditorState: {
+                ...lightweightEditorState,
+                base64Pdf
+              }
+            });
+            if (pdfUpdateRes?.data?._id) {
+              finalSavedData = pdfUpdateRes.data;
             }
-          }).catch(err => console.warn('Background PDF cache warning:', err));
+          } catch (err) {
+            console.warn('Background PDF cache warning:', err);
+          }
         }
-        if (onSuccess) onSuccess(saveRes.data);
+        if (onSuccess) onSuccess(finalSavedData);
       }
     } catch (err) {
       console.error(err);
@@ -1430,7 +1438,7 @@ export function ProposalGenerator({ isOpen, onClose, onSuccess, proposalId, read
     setIsDownloading(true);
     if (readOnly && proposalId) {
       try {
-        const savedRes = await axios.get(`/proposals/${proposalId}/pdf?onlySaved=true`, {
+        const savedRes = await axios.get(`/proposals/${proposalId}/pdf?onlySaved=true&t=${Date.now()}`, {
           responseType: 'blob'
         });
         if (savedRes.status === 200 && savedRes.data && savedRes.data.size > 0) {

@@ -343,7 +343,7 @@ function Proposals() {
             // For domestic proposals, prefer cached high-res Live Preview PDF; if uncached (legacy row),
             // capture directly from the exact Live Preview renderer instead of downloading fallback PDFKit output.
             if (!isInternationalProposal(titleMatch)) {
-                const cachedRes = await api.get(`/proposals/${id}/pdf?onlySaved=true${versionParam}`, {
+                const cachedRes = await api.get(`/proposals/${id}/pdf?onlySaved=true${versionParam}&t=${Date.now()}`, {
                     responseType: 'blob'
                 });
                 if (cachedRes.status === 200 && cachedRes.data && cachedRes.data.size > 0) {
@@ -371,7 +371,7 @@ function Proposals() {
                 return;
             }
 
-            const intlVersion = titleMatch?.updatedAt ? `?v=${encodeURIComponent(titleMatch.updatedAt)}` : '';
+            const intlVersion = titleMatch?.updatedAt ? `?v=${encodeURIComponent(titleMatch.updatedAt)}&t=${Date.now()}` : `?t=${Date.now()}`;
             const response = await api.get(`/proposals/${id}/pdf${intlVersion}`, {
                 responseType: 'blob'
             });
@@ -869,7 +869,8 @@ function Proposals() {
                             <button onClick={() => setIsEditModalOpen(false)} style={{ padding: '8px 16px', borderRadius: '6px', border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer', fontWeight: 500, color: '#374151' }}>Cancel</button>
                             <button onClick={async () => {
                                 try {
-                                    const res = await api.put(`/proposals/${currentEditData._id}`, currentEditData);
+                                    const { pdfEditorState, ...editPayload } = currentEditData || {};
+                                    const res = await api.put(`/proposals/${currentEditData._id}`, editPayload);
                                     setProposals(prev => prev.map(p => p._id === res.data._id ? res.data : p));
                                     setIsEditModalOpen(false);
                                 } catch (e) {
