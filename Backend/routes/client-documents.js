@@ -6,7 +6,7 @@ const fs = require('fs');
 const auth = require('../middleware/auth');
 const ClientDocument = require('../models/ClientDocument');
 const Client = require('../models/Client');
-const { createR2Multer, uploadMultipleR2Middleware, deleteFromR2, getSignedUrlForR2 } = require('../utils/cloudflareStorage');
+const { createR2Multer, uploadMultipleR2Middleware, deleteFromR2, streamStoredDocument } = require('../utils/cloudflareStorage');
 
 // Configure multer for R2 upload
 const upload = createR2Multer('client-documents', {
@@ -206,21 +206,10 @@ router.get('/:id/preview', auth, async (req, res) => {
       return res.status(404).json({ message: 'Client document not found' });
     }
 
-    const absFilePath = resolveClientDocPath(document.filepath);
-    if (!absFilePath) {
-      return res.status(404).json({ message: 'File not found on server' });
-    }
-
-    const stat = fs.statSync(absFilePath);
-    const mimeType = document.mimetype || 'application/octet-stream';
-    const downloadFilename = document.filename || path.basename(absFilePath);
-
-    res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadFilename)}"`);
-    res.setHeader('Content-Length', stat.size);
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-
-    fs.createReadStream(absFilePath).pipe(res);
+    return await streamStoredDocument(res, document, {
+      disposition: 'inline',
+      resolveLocalPath: resolveClientDocPath
+    });
   } catch (error) {
     console.error('Preview client document error:', error);
     res.status(500).json({ message: 'Error previewing client document' });
@@ -236,13 +225,10 @@ router.get('/:id/download', auth, async (req, res) => {
       return res.status(404).json({ message: 'Client document not found' });
     }
 
-    const absFilePath = resolveClientDocPath(document.filepath);
-    if (!absFilePath) {
-      return res.status(404).json({ message: 'File not found on server' });
-    }
-
-    const downloadFilename = document.filename || path.basename(absFilePath);
-    res.download(absFilePath, downloadFilename);
+    return await streamStoredDocument(res, document, {
+      disposition: 'attachment',
+      resolveLocalPath: resolveClientDocPath
+    });
   } catch (error) {
     console.error('Download client document error:', error);
     res.status(500).json({ message: 'Error downloading client document' });

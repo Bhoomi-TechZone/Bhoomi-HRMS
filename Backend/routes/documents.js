@@ -7,7 +7,7 @@ const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const Document = require('../models/Document');
 const User = require('../models/User');
-const { createR2Multer, uploadR2Middleware, deleteFromR2, extractKeyFromUrl, getSignedUrlForR2 } = require('../utils/cloudflareStorage');
+const { createR2Multer, uploadR2Middleware, deleteFromR2, extractKeyFromUrl, streamStoredDocument } = require('../utils/cloudflareStorage');
 
 // Configure multer for R2 upload
 const upload = createR2Multer('documents', {
@@ -468,29 +468,10 @@ router.get('/:id/preview', auth, async (req, res) => {
       return res.status(403).json({ message: 'You do not have permission to view this document' });
     }
 
-    // Check if document is stored in R2
-    if (document.r2Key) {
-      // Generate signed URL for preview
-      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600); // 1 hour expiry
-      return res.redirect(signedUrl);
-    }
-
-    // Legacy: Check local filesystem
-    const absFilePath = resolveDocumentPath(document.filepath);
-    if (!absFilePath) {
-      return res.status(404).json({ message: 'File not found' });
-    }
-
-    const stat = fs.statSync(absFilePath);
-    const mimeType = document.mimetype || 'application/octet-stream';
-    const downloadFilename = document.filename || path.basename(absFilePath);
-
-    res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadFilename)}"`);
-    res.setHeader('Content-Length', stat.size);
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-
-    fs.createReadStream(absFilePath).pipe(res);
+    return await streamStoredDocument(res, document, {
+      disposition: 'inline',
+      resolveLocalPath: resolveDocumentPath
+    });
   } catch (error) {
     console.error('Preview error:', error);
     res.status(500).json({ message: 'Error previewing document' });
@@ -517,22 +498,11 @@ router.get('/:id/download', auth, async (req, res) => {
     if (!isAdmin && !isOwner && !hasDocumentsPermission) {
       return res.status(403).json({ message: 'You do not have permission to download this document' });
     }
-    
-    // Check if document is stored in R2
-    if (document.r2Key) {
-      // Generate signed URL for download
-      const signedUrl = await getSignedUrlForR2(document.r2Key, 3600); // 1 hour expiry
-      return res.redirect(signedUrl);
-    }
 
-    // Legacy: Check local filesystem
-    const absFilePath = resolveDocumentPath(document.filepath);
-    if (!absFilePath) {
-      return res.status(404).json({ message: 'File not found on server' });
-    }
-
-    const downloadFilename = document.filename || path.basename(absFilePath);
-    res.download(absFilePath, downloadFilename);
+    return await streamStoredDocument(res, document, {
+      disposition: 'attachment',
+      resolveLocalPath: resolveDocumentPath
+    });
   } catch (error) {
     console.error('Download error:', error);
     res.status(500).json({ message: 'Error downloading document' });

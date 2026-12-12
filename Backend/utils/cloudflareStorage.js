@@ -3,6 +3,7 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { r2Client, R2_BUCKET, R2_PUBLIC_URL } = require('../config/cloudflare');
 const multer = require('multer');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 
 /**
@@ -293,6 +294,80 @@ function extractKeyFromUrl(url) {
     }
 }
 
+const MIME_BY_EXT = {
+    '.pdf': 'application/pdf',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.svg': 'image/svg+xml',
+    '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.txt': 'text/plain; charset=utf-8',
+    '.zip': 'application/zip',
+};
+
+function resolveDocumentMimeType(storedMime, filename) {
+    const ext = path.extname(String(filename || '')).toLowerCase();
+    const mapped = MIME_BY_EXT[ext];
+    if (storedMime && storedMime !== 'application/octet-stream') {
+        return storedMime;
+    }
+    return mapped || storedMime || 'application/octet-stream';
+}
+
+function buildContentDisposition(disposition, filename) {
+    const safeName = String(filename || 'document').replace(/[\r\n"]/g, '_');
+    return `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`;
+}
+
+/**
+ * Stream a stored document (Cloudflare R2 first, optional local filesystem fallback)
+ * directly through the Express response to avoid cross-origin XHR redirect/CORS failures.
+ */
+async function streamStoredDocument(res, document, { disposition = 'inline', resolveLocalPath } = {}) {
+    const fallbackName = document.filepath ? path.basename(String(document.filepath).split('?')[0]) : 'document';
+    const filename = document.filename || fallbackName || 'document';
+    const mimeType = resolveDocumentMimeType(document.mimetype, filename);
+
+    let r2Key = document.r2Key || null;
+    if (!r2Key && /^https?:\/\//i.test(String(document.filepath || ''))) {
+        r2Key = extractKeyFromUrl(document.filepath);
+    }
+    if (r2Key && R2_BUCKET && r2Key.startsWith(`${R2_BUCKET}/`)) {
+        r2Key = r2Key.slice(R2_BUCKET.length + 1);
+    }
+
+    if (r2Key) {
+        try {
+            const buffer = await getBufferFromR2(r2Key);
+            res.setHeader('Content-Type', mimeType);
+            res.setHeader('Content-Disposition', buildContentDisposition(disposition, filename));
+            res.setHeader('Content-Length', buffer.length);
+            res.setHeader('Cache-Control', 'private, max-age=3600');
+            return res.send(buffer);
+        } catch (r2Err) {
+            console.warn(`R2 read failed for key "${r2Key}":`, r2Err.message);
+            // Fall through to local path check if legacy file also exists locally
+        }
+    }
+
+    const absFilePath = typeof resolveLocalPath === 'function' ? resolveLocalPath(document.filepath) : null;
+    if (!absFilePath || !fs.existsSync(absFilePath)) {
+        return res.status(404).json({ message: 'File not found' });
+    }
+
+    const stat = fs.statSync(absFilePath);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', buildContentDisposition(disposition, filename));
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return fs.createReadStream(absFilePath).pipe(res);
+}
+
 module.exports = {
     uploadToR2,
     deleteFromR2,
@@ -303,4 +378,5 @@ module.exports = {
     uploadR2Middleware,
     uploadMultipleR2Middleware,
     extractKeyFromUrl,
+    streamStoredDocument,
 };
