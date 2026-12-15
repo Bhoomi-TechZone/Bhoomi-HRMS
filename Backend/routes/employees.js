@@ -176,7 +176,7 @@ router.get('/', auth, async (req, res) => {
     const page = parseInt(req.query.page) || 1;
     const limit = req.query.limit ? parseInt(req.query.limit) : 100; // Default 100, allows override
     const skip = (page - 1) * limit;
-    
+
     // OPTIMIZATION: Status filter support
     const statusFilter = req.query.status;
     let statusQuery = {};
@@ -1110,10 +1110,10 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
       const providedLoginUrl = data.loginUrl;
       delete data.sendCredentials;
       delete data.loginUrl;
-      
+
       // Store initial password for later retrieval (will NOT be hashed)
       data.initialPassword = rawPassword;
-      
+
       if (data.isManager !== undefined) {
         data.isManager = data.isManager === true || data.isManager === 'true';
       }
@@ -1121,14 +1121,46 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
         data.assignedManager = null;
       }
 
-      // Add file paths if they exist
+      // Upload employee KYC/education files to Cloudflare R2 if provided
+      const docFieldMap = {
+        aadharCard: { title: 'Aadhar Card', category: 'Aadhar Card' },
+        panCard: { title: 'PAN Card', category: 'PAN Card' },
+        markSheet10: { title: '10th Marksheet', category: 'Marksheet' },
+        markSheet12: { title: '12th Marksheet', category: 'Marksheet' },
+        graduation: { title: 'Graduation Certificate', category: 'Degree Certificate' },
+        otherDocs: { title: 'Other Document', category: 'Other' },
+      };
+
+      const uploadedEmployeeDocs = [];
       if (req.files) {
-        if (req.files.aadharCard) data.aadharCard = req.files.aadharCard[0].path;
-        if (req.files.panCard) data.panCard = req.files.panCard[0].path;
-        if (req.files.markSheet10) data.markSheet10 = req.files.markSheet10[0].path;
-        if (req.files.markSheet12) data.markSheet12 = req.files.markSheet12[0].path;
-        if (req.files.graduation) data.graduation = req.files.graduation[0].path;
-        if (req.files.otherDocs) data.otherDocs = req.files.otherDocs[0].path;
+        for (const [field, meta] of Object.entries(docFieldMap)) {
+          const file = req.files[field] && req.files[field][0];
+          if (!file) continue;
+          if (file.buffer) {
+            const r2Res = await uploadToR2(file.buffer, 'documents', file.originalname, file.mimetype);
+            data[field] = r2Res.url;
+            uploadedEmployeeDocs.push({
+              title: meta.title,
+              category: meta.category,
+              filename: file.originalname || r2Res.fileName,
+              filepath: r2Res.url,
+              r2Key: r2Res.key,
+              filesize: file.size,
+              mimetype: file.mimetype,
+            });
+          } else if (file.path) {
+            const normalizedPath = file.path.replace(/\\/g, '/');
+            data[field] = file.path;
+            uploadedEmployeeDocs.push({
+              title: meta.title,
+              category: meta.category,
+              filename: file.originalname || path.basename(normalizedPath),
+              filepath: normalizedPath,
+              filesize: file.size,
+              mimetype: file.mimetype,
+            });
+          }
+        }
       }
 
       if (!data.shiftType || data.shiftType.trim() === '') {
@@ -1145,33 +1177,15 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
       const employee = await User.create(data);
 
       // Create Document collection records for all uploaded documents
-      const Document = require('../models/Document');
-      const docFieldMap = {
-        aadharCard:  { title: 'Aadhar Card',           category: 'Aadhar Card' },
-        panCard:     { title: 'PAN Card',               category: 'PAN Card' },
-        markSheet10: { title: '10th Marksheet',         category: 'Marksheet' },
-        markSheet12: { title: '12th Marksheet',         category: 'Marksheet' },
-        graduation:  { title: 'Graduation Certificate', category: 'Degree Certificate' },
-        otherDocs:   { title: 'Other Document',         category: 'Other' },
-      };
-
-      if (req.files) {
-        for (const [field, meta] of Object.entries(docFieldMap)) {
-          if (req.files[field] && req.files[field][0]) {
-            const file = req.files[field][0];
-            const normalizedPath = file.path.replace(/\\/g, '/');
-            await Document.create({
-              title: meta.title,
-              category: meta.category,
-              filename: file.originalname || path.basename(normalizedPath),
-              filepath: normalizedPath,
-              filesize: file.size,
-              mimetype: file.mimetype,
-              uploadedBy: req.user._id,
-              user: employee._id,
-              status: 'approved'
-            }).catch(err => console.error('Error creating document on employee create:', err));
-          }
+      if (uploadedEmployeeDocs.length > 0) {
+        const Document = require('../models/Document');
+        for (const docMeta of uploadedEmployeeDocs) {
+          await Document.create({
+            ...docMeta,
+            uploadedBy: req.user._id,
+            user: employee._id,
+            status: 'approved'
+          }).catch(err => console.error('Error creating document on employee create:', err));
         }
       }
 
@@ -1255,170 +1269,170 @@ router.put('/bulk/gender', auth, checkPermission('employees', 'update'), async (
   }
 });
 
-  // Update employee
-  router.put('/:id', auth, checkPermission('employees', 'update'), async (req, res) => {
-    try {
-      const { password, ...updateData } = req.body;
-      if (updateData.isManager !== undefined) {
-        updateData.isManager = updateData.isManager === true || updateData.isManager === 'true';
-      }
-      if (updateData.isManager) {
-        updateData.assignedManager = null;
-      }
-  
-      const existingEmployee = await User.findById(req.params.id)
-        .populate('role')
-        .populate('assignedManager');
-      if (!existingEmployee) {
-        return res.status(404).json({ message: 'Employee not found' });
-      }
-
-      // Pre-compute changes and audit events
-      const clientTz = req.headers['x-timezone'] || req.body?.clientTimezone || 'Asia/Kolkata (IST)';
-      const clientIp = req.ip || req.connection?.remoteAddress || '';
-      const performerName = req.user
-        ? (req.user.name || `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || 'Admin')
-        : 'Admin';
-      const performerRole = req.user?.role?.name || (typeof req.user?.role === 'string' ? req.user.role : '') || 'User';
-      const empName = `${existingEmployee.firstName || ''} ${existingEmployee.lastName || ''}`.trim() || 'Employee';
-
-      const statusChanged = updateData.isActive !== undefined && Boolean(updateData.isActive) !== Boolean(existingEmployee.isActive);
-      const isDeactivating = statusChanged && updateData.isActive === false;
-      const isActivating = statusChanged && updateData.isActive === true;
-      const accessModulesChanged = updateData.accessModules !== undefined && Array.isArray(updateData.accessModules);
-      const profileChanges = computeEmployeeChanges(existingEmployee, updateData);
-
-      if (updateData.shiftType !== undefined && updateData.shiftType !== existingEmployee.shiftType) {
-        if (!updateData.shiftType) {
-          updateData.shiftStartTime = '';
-          updateData.shiftEndTime = '';
-        }
-
-        // Fetch Attendance for today to check if they checked in
-        const Attendance = require('../models/Attendance');
-        
-        const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
-        const todayEnd = new Date();
-        todayEnd.setHours(23, 59, 59, 999);
-
-        const todayAttendance = await Attendance.findOne({
-          employee: req.params.id,
-          date: { $gte: todayStart, $lte: todayEnd },
-          loginTime: { $ne: null }
-        });
-
-        // Determine effective date for new shift
-        // If they checked in today, change applies from tomorrow. Else today.
-        let effectiveDate = new Date();
-        effectiveDate.setHours(0, 0, 0, 0); // start of today
-        
-        if (todayAttendance) {
-           effectiveDate.setDate(effectiveDate.getDate() + 1); // start of tomorrow
-        }
-
-        // Close current active shift history if exists
-        let history = existingEmployee.shiftHistory || [];
-        if (history.length > 0) {
-           const activeIndex = history.findIndex(h => !h.endDate);
-           if (activeIndex !== -1) {
-              history[activeIndex].endDate = effectiveDate;
-           }
-        } else if (existingEmployee.shiftType) {
-           // If no history exists, backfill the previous shift with a start date far in past
-           history.push({
-              shiftType: existingEmployee.shiftType,
-              startDate: new Date('2000-01-01'), // generic past date
-              endDate: effectiveDate,
-              updatedBy: req.user._id
-           });
-        }
-        
-        if (updateData.shiftType) {
-          // Push new shift
-          history.push({
-             shiftType: updateData.shiftType,
-             startDate: effectiveDate,
-             endDate: null,
-             updatedBy: req.user._id
-          });
-        }
-        
-        updateData.shiftHistory = history;
-      }
-
-      const employee = await User.findByIdAndUpdate(
-        req.params.id,
-        updateData,
-        { new: true, runValidators: true }
-      ).select('-password +initialPassword').populate('role'); // Include initialPassword
-
-      // Async write audit logs
-      if (isDeactivating) {
-        const details = updateData.deactivationDetails || {};
-        let reasonSummary = '';
-        if (details.reason) reasonSummary = ` (Reason: ${details.reason})`;
-        else if (details.leavingType) reasonSummary = ` (${details.leavingType})`;
-
-        await logEmployeeAudit({
-          employee: existingEmployee,
-          action: 'DEACTIVATED',
-          actionTitle: `Employee Deactivated`,
-          performedBy: req.user,
-          summary: `Employee ${empName} deactivated by ${performerName}${reasonSummary}`,
-          timezone: clientTz,
-          ipAddress: clientIp,
-          metadata: details
-        });
-      } else if (isActivating) {
-        await logEmployeeAudit({
-          employee: existingEmployee,
-          action: 'ACTIVATED',
-          actionTitle: `Employee Activated`,
-          performedBy: req.user,
-          summary: `Employee ${empName} activated by ${performerName}`,
-          timezone: clientTz,
-          ipAddress: clientIp
-        });
-      }
-
-      if (accessModulesChanged) {
-        await logEmployeeAudit({
-          employee: existingEmployee,
-          action: 'ACCESS_CONTROL_UPDATED',
-          actionTitle: `Access Control Updated`,
-          performedBy: req.user,
-          summary: `Access control modules updated by ${performerName} (${updateData.accessModules.length} module(s) granted)`,
-          timezone: clientTz,
-          ipAddress: clientIp,
-          metadata: { accessModules: updateData.accessModules }
-        });
-      }
-
-      if (profileChanges.length > 0) {
-        const fieldSummaries = profileChanges.map(c => c.field === 'dateOfBirth' ? 'DOB' : (c.fieldLabel || c.field));
-        const summaryText = fieldSummaries.length <= 3
-          ? `${fieldSummaries.join(', ')} edited by ${performerName}`
-          : `${fieldSummaries.slice(0, 3).join(', ')} and ${fieldSummaries.length - 3} other field(s) edited by ${performerName}`;
-
-        await logEmployeeAudit({
-          employee: existingEmployee,
-          action: 'EDITED',
-          actionTitle: `Employee Profile Edited`,
-          performedBy: req.user,
-          changes: profileChanges,
-          summary: summaryText,
-          timezone: clientTz,
-          ipAddress: clientIp
-        });
-      }
-  
-      res.json(employee);
-    } catch (error) {
-      console.error('Error updating employee:', error);
-      res.status(500).json({ message: error.message || 'Error updating employee' });
+// Update employee
+router.put('/:id', auth, checkPermission('employees', 'update'), async (req, res) => {
+  try {
+    const { password, ...updateData } = req.body;
+    if (updateData.isManager !== undefined) {
+      updateData.isManager = updateData.isManager === true || updateData.isManager === 'true';
     }
-  });
+    if (updateData.isManager) {
+      updateData.assignedManager = null;
+    }
+
+    const existingEmployee = await User.findById(req.params.id)
+      .populate('role')
+      .populate('assignedManager');
+    if (!existingEmployee) {
+      return res.status(404).json({ message: 'Employee not found' });
+    }
+
+    // Pre-compute changes and audit events
+    const clientTz = req.headers['x-timezone'] || req.body?.clientTimezone || 'Asia/Kolkata (IST)';
+    const clientIp = req.ip || req.connection?.remoteAddress || '';
+    const performerName = req.user
+      ? (req.user.name || `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || 'Admin')
+      : 'Admin';
+    const performerRole = req.user?.role?.name || (typeof req.user?.role === 'string' ? req.user.role : '') || 'User';
+    const empName = `${existingEmployee.firstName || ''} ${existingEmployee.lastName || ''}`.trim() || 'Employee';
+
+    const statusChanged = updateData.isActive !== undefined && Boolean(updateData.isActive) !== Boolean(existingEmployee.isActive);
+    const isDeactivating = statusChanged && updateData.isActive === false;
+    const isActivating = statusChanged && updateData.isActive === true;
+    const accessModulesChanged = updateData.accessModules !== undefined && Array.isArray(updateData.accessModules);
+    const profileChanges = computeEmployeeChanges(existingEmployee, updateData);
+
+    if (updateData.shiftType !== undefined && updateData.shiftType !== existingEmployee.shiftType) {
+      if (!updateData.shiftType) {
+        updateData.shiftStartTime = '';
+        updateData.shiftEndTime = '';
+      }
+
+      // Fetch Attendance for today to check if they checked in
+      const Attendance = require('../models/Attendance');
+
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const todayEnd = new Date();
+      todayEnd.setHours(23, 59, 59, 999);
+
+      const todayAttendance = await Attendance.findOne({
+        employee: req.params.id,
+        date: { $gte: todayStart, $lte: todayEnd },
+        loginTime: { $ne: null }
+      });
+
+      // Determine effective date for new shift
+      // If they checked in today, change applies from tomorrow. Else today.
+      let effectiveDate = new Date();
+      effectiveDate.setHours(0, 0, 0, 0); // start of today
+
+      if (todayAttendance) {
+        effectiveDate.setDate(effectiveDate.getDate() + 1); // start of tomorrow
+      }
+
+      // Close current active shift history if exists
+      let history = existingEmployee.shiftHistory || [];
+      if (history.length > 0) {
+        const activeIndex = history.findIndex(h => !h.endDate);
+        if (activeIndex !== -1) {
+          history[activeIndex].endDate = effectiveDate;
+        }
+      } else if (existingEmployee.shiftType) {
+        // If no history exists, backfill the previous shift with a start date far in past
+        history.push({
+          shiftType: existingEmployee.shiftType,
+          startDate: new Date('2000-01-01'), // generic past date
+          endDate: effectiveDate,
+          updatedBy: req.user._id
+        });
+      }
+
+      if (updateData.shiftType) {
+        // Push new shift
+        history.push({
+          shiftType: updateData.shiftType,
+          startDate: effectiveDate,
+          endDate: null,
+          updatedBy: req.user._id
+        });
+      }
+
+      updateData.shiftHistory = history;
+    }
+
+    const employee = await User.findByIdAndUpdate(
+      req.params.id,
+      updateData,
+      { new: true, runValidators: true }
+    ).select('-password +initialPassword').populate('role'); // Include initialPassword
+
+    // Async write audit logs
+    if (isDeactivating) {
+      const details = updateData.deactivationDetails || {};
+      let reasonSummary = '';
+      if (details.reason) reasonSummary = ` (Reason: ${details.reason})`;
+      else if (details.leavingType) reasonSummary = ` (${details.leavingType})`;
+
+      await logEmployeeAudit({
+        employee: existingEmployee,
+        action: 'DEACTIVATED',
+        actionTitle: `Employee Deactivated`,
+        performedBy: req.user,
+        summary: `Employee ${empName} deactivated by ${performerName}${reasonSummary}`,
+        timezone: clientTz,
+        ipAddress: clientIp,
+        metadata: details
+      });
+    } else if (isActivating) {
+      await logEmployeeAudit({
+        employee: existingEmployee,
+        action: 'ACTIVATED',
+        actionTitle: `Employee Activated`,
+        performedBy: req.user,
+        summary: `Employee ${empName} activated by ${performerName}`,
+        timezone: clientTz,
+        ipAddress: clientIp
+      });
+    }
+
+    if (accessModulesChanged) {
+      await logEmployeeAudit({
+        employee: existingEmployee,
+        action: 'ACCESS_CONTROL_UPDATED',
+        actionTitle: `Access Control Updated`,
+        performedBy: req.user,
+        summary: `Access control modules updated by ${performerName} (${updateData.accessModules.length} module(s) granted)`,
+        timezone: clientTz,
+        ipAddress: clientIp,
+        metadata: { accessModules: updateData.accessModules }
+      });
+    }
+
+    if (profileChanges.length > 0) {
+      const fieldSummaries = profileChanges.map(c => c.field === 'dateOfBirth' ? 'DOB' : (c.fieldLabel || c.field));
+      const summaryText = fieldSummaries.length <= 3
+        ? `${fieldSummaries.join(', ')} edited by ${performerName}`
+        : `${fieldSummaries.slice(0, 3).join(', ')} and ${fieldSummaries.length - 3} other field(s) edited by ${performerName}`;
+
+      await logEmployeeAudit({
+        employee: existingEmployee,
+        action: 'EDITED',
+        actionTitle: `Employee Profile Edited`,
+        performedBy: req.user,
+        changes: profileChanges,
+        summary: summaryText,
+        timezone: clientTz,
+        ipAddress: clientIp
+      });
+    }
+
+    res.json(employee);
+  } catch (error) {
+    console.error('Error updating employee:', error);
+    res.status(500).json({ message: error.message || 'Error updating employee' });
+  }
+});
 
 // Change employee password
 router.put('/:id/change-password', auth, checkPermission('employees', 'update'), async (req, res) => {
@@ -1441,10 +1455,10 @@ router.put('/:id/change-password', auth, checkPermission('employees', 'update'),
 
     // Update password (will be hashed by the pre-save middleware)
     employee.password = newPassword;
-    
+
     // Also update initialPassword so "Send Credentials" shows the current password
     employee.initialPassword = newPassword;
-    
+
     await employee.save();
 
     logEmployeeAudit({
@@ -1489,7 +1503,7 @@ router.post('/:id/send-credentials', auth, checkPermission('employees', 'update'
     // Update both password (hashed) and initialPassword (plain text)
     employee.password = plainPassword;
     employee.initialPassword = plainPassword;
-    
+
     await employee.save();
 
     await sendEmployeeCredentialsEmail({

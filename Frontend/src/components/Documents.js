@@ -341,8 +341,9 @@ function Documents() {
 
   const fetchEmployees = async () => {
     try {
-      const response = await api.get('/employees');
-      setEmployees(response.data || []);
+      const response = await api.get('/employees/list');
+      const list = Array.isArray(response.data) ? response.data : [];
+      setEmployees(list.filter(emp => emp && emp.isActive !== false));
     } catch (error) {
       console.error('Error fetching employees:', error);
     }
@@ -821,6 +822,11 @@ function Documents() {
       return;
     }
 
+    if (uploadFormData.file.size > 10 * 1024 * 1024) {
+      alert('File size must be 10MB or less');
+      return;
+    }
+
     setUploading(true);
     try {
       const formData = new FormData();
@@ -831,11 +837,7 @@ function Documents() {
       formData.append('category', uploadFormData.category);
       if (uploadFormData.subCategory) formData.append('subCategory', uploadFormData.subCategory);
 
-      await api.post('/documents/upload-for-employee', formData, {
-        headers: {
-          'Content-Type': 'multipart/form-data'
-        }
-      });
+      await api.post('/documents/upload-for-employee', formData);
 
       alert('Document uploaded successfully!');
       setShowUploadModal(false);
@@ -1548,7 +1550,14 @@ function Documents() {
                           All Employees
                         </div>
                         {employees
-                          .filter(emp => `${emp.firstName} ${emp.lastName}`.toLowerCase().includes(employeeSearchText.toLowerCase()))
+                          .filter(emp => {
+                            if (emp.isActive === false) return false;
+                            const search = employeeSearchText.toLowerCase().trim();
+                            if (!search) return true;
+                            const fullName = `${emp.firstName || ''} ${emp.lastName || ''}`.toLowerCase();
+                            return fullName.includes(search) ||
+                              (emp.employeeId && emp.employeeId.toLowerCase().includes(search));
+                          })
                           .map(emp => (
                             <div
                               key={emp._id}
@@ -4085,14 +4094,23 @@ function Documents() {
                           }}
                         />
                         <div style={{ maxHeight: '200px', overflowY: 'auto' }}>
-                          {employees
-                            .filter(e => {
-                              const search = uploadEmployeeSearchText.toLowerCase();
-                              return e.firstName.toLowerCase().includes(search) ||
-                                e.lastName.toLowerCase().includes(search) ||
+                          {(() => {
+                            const filteredUploadEmployees = employees.filter(e => {
+                              if (e.isActive === false) return false;
+                              const search = uploadEmployeeSearchText.toLowerCase().trim();
+                              if (!search) return true;
+                              const fullName = `${e.firstName || ''} ${e.lastName || ''}`.toLowerCase();
+                              return fullName.includes(search) ||
                                 (e.employeeId && e.employeeId.toLowerCase().includes(search));
-                            })
-                            .map(emp => (
+                            });
+                            if (filteredUploadEmployees.length === 0) {
+                              return (
+                                <div style={{ padding: '10px 12px', fontSize: '13px', color: '#94a3b8', textAlign: 'center' }}>
+                                  No active employees found
+                                </div>
+                              );
+                            }
+                            return filteredUploadEmployees.map(emp => (
                               <div
                                 key={emp._id}
                                 onClick={() => { setUploadFormData({ ...uploadFormData, employeeId: emp._id }); setShowUploadEmployeeDropdown(false); setUploadEmployeeSearchText(''); }}
@@ -4112,7 +4130,8 @@ function Documents() {
                               >
                                 {emp.firstName} {emp.lastName} <span style={{ color: '#94a3b8', fontSize: '12px' }}>({emp.employeeId})</span>
                               </div>
-                            ))}
+                            ));
+                          })()}
                         </div>
                       </div>
                     )}
@@ -4340,12 +4359,12 @@ function Documents() {
                     type="file"
                     className="form-control"
                     onChange={(e) => setUploadFormData({ ...uploadFormData, file: e.target.files[0] })}
-                    accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.webp,.zip"
                     required
                     style={{ borderRadius: '8px', padding: '8px 10px' }}
                   />
                   <small style={{ color: '#666', fontSize: '12px' }}>
-                    Allowed formats: PDF, DOC, DOCX, XLS, XLSX, JPG, PNG (Max 10MB)
+                    Allowed formats: PDF, DOC, DOCX, XLS, XLSX, JPG, PNG, WEBP, ZIP (Max 10MB)
                   </small>
                 </div>
 

@@ -26,14 +26,17 @@ async function uploadToR2(fileBuffer, folder, originalName, mimeType) {
         // Construct the key (path in R2)
         const key = `${folder}/${fileName}`;
 
+        const safeOriginalNameHeader = encodeURIComponent(String(originalName || 'file'));
+        const safeMimeType = resolveDocumentMimeType(mimeType, originalName);
+
         const command = new PutObjectCommand({
             Bucket: R2_BUCKET,
             Key: key,
             Body: fileBuffer,
-            ContentType: mimeType,
+            ContentType: safeMimeType,
             Metadata: {
-                originalName: originalName,
-                uploadedAt: new Date().toISOString(),
+                originalname: safeOriginalNameHeader,
+                uploadedat: new Date().toISOString(),
             },
         });
 
@@ -172,13 +175,20 @@ function createR2Multer(folder, options = {}) {
             'application/x-zip-compressed',
         ];
 
+        const ext = path.extname(String(file.originalname || '')).toLowerCase();
+        const mime = String(file.mimetype || '').toLowerCase().trim();
+        const defaultExtensions = ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.jpg', '.jpeg', '.png', '.webp', '.gif', '.txt', '.zip'];
+        const allowedExtensions = (options.allowedExtensions || defaultExtensions).map(e => e.toLowerCase());
+        const genericMimes = ['', 'application/octet-stream', 'binary/octet-stream', 'application/download', 'application/force-download'];
+
         if (options.allowedMimeTypes) {
-            if (options.allowedMimeTypes.includes(file.mimetype)) {
+            const normalizedAllowedMimes = options.allowedMimeTypes.map(m => m.toLowerCase());
+            if (normalizedAllowedMimes.includes(mime) || (allowedExtensions.includes(ext) && (genericMimes.includes(mime) || Boolean(options.allowedExtensions)))) {
                 cb(null, true);
             } else {
-                cb(new Error(`Invalid file type. Allowed types: ${options.allowedMimeTypes.join(', ')}`));
+                cb(new Error(`Invalid file type (${file.mimetype || ext || 'unknown'}). Allowed formats: ${allowedExtensions.join(', ')}`));
             }
-        } else if (allowedMimes.includes(file.mimetype)) {
+        } else if (allowedMimes.includes(mime) || allowedExtensions.includes(ext)) {
             cb(null, true);
         } else {
             cb(new Error('Invalid file type. Only documents and images are allowed.'));
@@ -207,18 +217,19 @@ function uploadR2Middleware(folder, fieldName = 'file') {
                 return next();
             }
 
+            const resolvedMime = resolveDocumentMimeType(file.mimetype, file.originalname);
             const result = await uploadToR2(
                 file.buffer,
                 folder,
                 file.originalname,
-                file.mimetype
+                resolvedMime
             );
 
             // Attach R2 info to request for downstream use
             req.r2File = {
                 ...result,
                 originalName: file.originalname,
-                mimeType: file.mimetype,
+                mimeType: resolvedMime,
                 size: file.size,
             };
 
@@ -248,9 +259,10 @@ function uploadMultipleR2Middleware(folder, fieldName = 'files') {
                 return next();
             }
 
-            const uploadPromises = files.map(file => 
-                uploadToR2(file.buffer, folder, file.originalname, file.mimetype)
-            );
+            const uploadPromises = files.map(file => {
+                const resolvedMime = resolveDocumentMimeType(file.mimetype, file.originalname);
+                return uploadToR2(file.buffer, folder, file.originalname, resolvedMime);
+            });
 
             const results = await Promise.all(uploadPromises);
 
@@ -258,7 +270,7 @@ function uploadMultipleR2Middleware(folder, fieldName = 'files') {
             req.r2Files = results.map((result, index) => ({
                 ...result,
                 originalName: files[index].originalname,
-                mimeType: files[index].mimetype,
+                mimeType: resolveDocumentMimeType(files[index].mimetype, files[index].originalname),
                 size: files[index].size,
             }));
 

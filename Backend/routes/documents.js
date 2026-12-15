@@ -12,8 +12,14 @@ const { createR2Multer, uploadR2Middleware, deleteFromR2, extractKeyFromUrl, str
 // Configure multer for R2 upload
 const upload = createR2Multer('documents', {
   limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
+  allowedExtensions: ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.zip', '.jpg', '.jpeg', '.png', '.webp'],
   allowedMimeTypes: [
     'application/pdf',
+    'application/x-pdf',
+    'application/acrobat',
+    'applications/vnd.pdf',
+    'text/pdf',
+    'text/x-pdf',
     'application/msword',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'application/vnd.ms-excel',
@@ -25,9 +31,22 @@ const upload = createR2Multer('documents', {
     'image/jpg',
     'image/pjpeg',
     'image/png',
-    'image/x-png'
+    'image/x-png',
+    'image/webp'
   ]
 });
+
+const handleDocumentUpload = (req, res, next) => {
+  upload.single('document')(req, res, (err) => {
+    if (err) {
+      if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({ message: 'File size must be 10MB or less' });
+      }
+      return res.status(400).json({ message: err.message || 'Invalid document file' });
+    }
+    next();
+  });
+};
 
 // Auto-sync helper to ensure User profile documents are reflected in Document collection
 const syncUserDocuments = async (userId) => {
@@ -48,20 +67,27 @@ const syncUserDocuments = async (userId) => {
       const filePath = emp[field];
       if (!filePath) continue;
 
-      const normalizedPath = filePath.replace(/\\/g, '/');
-      const absPath = path.isAbsolute(filePath)
-        ? filePath
-        : path.resolve(__dirname, '..', filePath);
+      const isRemoteUrl = /^https?:\/\//i.test(filePath);
+      const normalizedPath = isRemoteUrl ? filePath : filePath.replace(/\\/g, '/');
+      const r2Key = isRemoteUrl ? extractKeyFromUrl(filePath) : null;
+      const absPath = isRemoteUrl
+        ? null
+        : (path.isAbsolute(filePath)
+          ? filePath
+          : path.resolve(__dirname, '..', filePath));
 
-      const ext = path.extname(filePath).toLowerCase();
+      const ext = path.extname(filePath.split('?')[0]).toLowerCase();
       const mimeMap = {
         '.pdf': 'application/pdf',
         '.jpg': 'image/jpeg',
         '.jpeg': 'image/jpeg',
-        '.png': 'image/png'
+        '.png': 'image/png',
+        '.webp': 'image/webp'
       };
       let filesize = 0;
-      try { filesize = fs.statSync(absPath).size; } catch (_) {}
+      if (absPath) {
+        try { filesize = fs.statSync(absPath).size; } catch (_) {}
+      }
 
       await Document.findOneAndUpdate(
         {
@@ -76,8 +102,9 @@ const syncUserDocuments = async (userId) => {
           $setOnInsert: {
             title: meta.title,
             category: meta.category,
-            filename: path.basename(normalizedPath),
+            filename: path.basename(normalizedPath.split('?')[0]),
             filepath: normalizedPath,
+            r2Key,
             filesize,
             mimetype: mimeMap[ext] || 'application/octet-stream',
             uploadedBy: emp._id,
@@ -245,7 +272,7 @@ router.get('/my-documents', auth, checkPermission(['my-documents', 'documents'],
 });
 
 // Upload document
-router.post('/', auth, checkPermission(['my-documents', 'documents'], ['create', 'read']), upload.single('document'), uploadR2Middleware('documents'), async (req, res) => {
+router.post('/', auth, checkPermission(['my-documents', 'documents'], ['create', 'read']), handleDocumentUpload, uploadR2Middleware('documents'), async (req, res) => {
   try {
     if (!req.r2File) {
       return res.status(400).json({ message: 'No file uploaded' });
@@ -510,7 +537,7 @@ router.get('/:id/download', auth, async (req, res) => {
 });
 
 // Update own document (for employees) - with optional file re-upload/replacement
-router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'documents'], ['update', 'create', 'read']), upload.single('document'), uploadR2Middleware('documents'), async (req, res) => {
+router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'documents'], ['update', 'create', 'read']), handleDocumentUpload, uploadR2Middleware('documents'), async (req, res) => {
   try {
     const document = await Document.findById(req.params.id);
     
@@ -695,12 +722,22 @@ router.delete('/:id', auth, checkPermission('documents', 'delete'), async (req, 
   }
 });
 
-// Upload document for any employee (HR/Manager only)
-router.post('/upload-for-employee', auth, upload.single('document'), uploadR2Middleware('documents'), async (req, res) => {
+// Upload document for any employee (HR/Manager/Admin or documents:create)
+router.post('/upload-for-employee', auth, handleDocumentUpload, uploadR2Middleware('documents'), async (req, res) => {
   try {
-    // Check if user is HR, Manager, or HR Manager
+    // Check if user is HR, Manager, Admin, Director, or has documents:create permission
     const user = await User.findById(req.user._id).populate('role');
-    const isAuthorized = ['Admin', 'HR', 'Manager', 'HR Manager'].includes(user.role.name);
+    if (!user) {
+      if (req.r2File && req.r2File.key) {
+        try { await deleteFromR2(req.r2File.key); } catch (delErr) { console.error('Failed to cleanup R2 file:', delErr); }
+      }
+      return res.status(401).json({ message: 'Authenticated user not found' });
+    }
+    const roleName = user?.role?.name || '';
+    const hasDocCreatePerm = user?.role?.permissions?.some(
+      p => p.module === 'documents' && Array.isArray(p.actions) && p.actions.includes('create')
+    );
+    const isAuthorized = ['Admin', 'Super Admin', 'Director', 'HR', 'Manager', 'HR Manager'].includes(roleName) || hasDocCreatePerm;
     
     if (!isAuthorized) {
       // Clean up uploaded file if not authorized
@@ -746,10 +783,15 @@ router.post('/upload-for-employee', auth, upload.single('document'), uploadR2Mid
       return res.status(404).json({ message: 'Employee not found' });
     }
 
+    const allowedCategories = Document.schema.path('category').enumValues || [];
+    const normalizedCategory = typeof category === 'string' && allowedCategories.includes(category.trim())
+      ? category.trim()
+      : 'Other';
+
     const document = await Document.create({
-      title: title || req.r2File.originalName,
-      description: description || `Uploaded by ${user.firstName} ${user.lastName} (${user.role.name})`,
-      category: category || 'Other',
+      title: (title && String(title).trim()) || req.r2File.originalName,
+      description: description || `Uploaded by ${user.firstName || ''} ${user.lastName || ''} (${roleName || 'Admin'})`.trim(),
+      category: normalizedCategory,
       subCategory: subCategory || '',
       filename: req.r2File.originalName,
       filepath: req.r2File.url,  // R2 URL
