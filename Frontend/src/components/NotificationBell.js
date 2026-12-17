@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   Bell, Check, BellRing, Trash2, Megaphone, Briefcase, 
-  Target, Umbrella, Info, Circle, DollarSign, Users, Building, CheckSquare, UserCheck, Calendar, Cake
+  Target, Umbrella, Info, Circle, DollarSign, Users, Building, CheckSquare, UserCheck, Calendar, Cake, Clock
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/axios';
@@ -16,6 +16,7 @@ const getIconForType = (type, title = '') => {
   }
   switch(type) {
     case 'Announcement': return <Megaphone size={16} color="#3b82f6" />;
+    case 'Attendance': return <Clock size={16} color="#15803d" />;
     case 'Project': return <Briefcase size={16} color="#8b5cf6" />;
     case 'Task': return <CheckSquare size={16} color="#10b981" />;
     case 'Leave': return <Umbrella size={16} color="#f59e0b" />;

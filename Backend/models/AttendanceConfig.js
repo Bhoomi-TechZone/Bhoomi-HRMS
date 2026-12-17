@@ -15,7 +15,8 @@ const attendanceConfigSchema = new mongoose.Schema({
   totalBreakLimit: {
     type: Number, // In minutes
     default: 60,
-    min: 0
+    min: 0,
+    max: 60
   },
   checkoutGracePeriod: {
     type: Number, // In minutes

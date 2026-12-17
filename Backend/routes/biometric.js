@@ -8,6 +8,8 @@ const {
 } = require("../models/biometric");
 
 const User = require("../models/User");
+const AttendanceConfig = require("../models/AttendanceConfig");
+const { getRequiredWorkingInfo } = require("../utils/workingHours");
 
 /* ================= PROVIDER ================= */
 
@@ -254,10 +256,16 @@ router.get("/employee-details/:employeeId", async (req, res) => {
             overtime: 0 // Calculate if working hours > expected hours
         };
 
-        // Calculate overtime (assuming 8 hours is standard)
+        // Fetch active break limit to compute dynamic required working hours for overtime
+        const activeAttConfig = await AttendanceConfig.findOne({ isActive: true }).lean();
+        const bioReqInfo = getRequiredWorkingInfo({
+            totalBreakLimit: activeAttConfig?.totalBreakLimit ?? 60
+        });
+
+        // Calculate overtime using dynamic required working hours (shiftTotal - totalBreakLimit)
         dailyData.forEach(day => {
-            if (day.workingHours > 8) {
-                summary.overtime += (day.workingHours - 8);
+            if (day.workingHours > bioReqInfo.requiredWorkingHours) {
+                summary.overtime += (day.workingHours - bioReqInfo.requiredWorkingHours);
             }
         });
 

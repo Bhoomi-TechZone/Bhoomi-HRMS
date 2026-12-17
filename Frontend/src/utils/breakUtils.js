@@ -18,26 +18,89 @@ export const parseTimeString = (timeStr) => {
   }
 };
 
-export const getShiftTotalBreakMinutes = (shiftConfig) => {
-  if (!shiftConfig) return null;
-  let totalMins = 0;
+export const formatMinutesToHm = (totalMinutes) => {
+  const mins = Math.max(0, Math.round(Number(totalMinutes) || 0));
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m > 0 ? `${h}hr ${m}min` : `${h}hr`;
+};
 
-  const addBreakMins = (disabled, allowAnytime, anytimeMins, fallbackAnytime, startStr, endStr) => {
-    if (disabled) return;
-    if (allowAnytime) {
-      totalMins += Number(anytimeMins) || fallbackAnytime;
-      return;
+export const getRequiredWorkingInfo = (totalBreakLimit = 60, shiftConfig = null) => {
+  const parsed = Number(totalBreakLimit);
+  const breakLimitMins = Number.isFinite(parsed)
+    ? Math.max(0, Math.min(60, Math.round(parsed)))
+    : 60;
+
+  let shiftTotalMins = 540; // Standard 9-hour shift
+  if (shiftConfig?.startTime && shiftConfig?.endTime) {
+    const sP = parseTimeString(shiftConfig.startTime);
+    const eP = parseTimeString(shiftConfig.endTime);
+    let dur = (eP.hours * 60 + eP.minutes) - (sP.hours * 60 + sP.minutes);
+    if (dur <= 0) dur += 1440;
+    if (dur > 0 && dur <= 1440) {
+      shiftTotalMins = dur;
     }
-    if (startStr && endStr) {
-      const sP = parseTimeString(startStr);
-      const eP = parseTimeString(endStr);
-      let dur = (eP.hours * 60 + eP.minutes) - (sP.hours * 60 + sP.minutes);
-      if (dur < 0) dur += 1440;
-      totalMins += dur;
-    }
+  }
+
+  const requiredWorkingMins = Math.max(0, shiftTotalMins - breakLimitMins);
+  const halfDayWorkingMins = requiredWorkingMins / 2;
+  const halfDayCeilMins = Math.ceil(halfDayWorkingMins);
+  return {
+    shiftTotalMins,
+    breakLimitMins,
+    requiredWorkingMins,
+    requiredWorkingHours: requiredWorkingMins / 60,
+    formatted: formatMinutesToHm(requiredWorkingMins),
+    halfDayWorkingMins,
+    halfDayWorkingHours: halfDayWorkingMins / 60,
+    halfDayFormatted: formatMinutesToHm(halfDayCeilMins),
   };
+};
 
-  addBreakMins(
+export const calculateBreakWindowDuration = (
+  disabled,
+  allowAnytime,
+  anytimeMins,
+  fallbackAnytime,
+  startStr,
+  endStr
+) => {
+  if (disabled) return 0;
+  if (allowAnytime) {
+    const parsed = Number(anytimeMins);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackAnytime;
+  }
+  if (startStr && endStr) {
+    const sP = parseTimeString(startStr);
+    const eP = parseTimeString(endStr);
+    let dur = (eP.hours * 60 + eP.minutes) - (sP.hours * 60 + sP.minutes);
+    if (dur < 0) dur += 1440;
+    return dur;
+  }
+  return 0;
+};
+
+export const getShiftBreakAllocation = (shiftConfig, totalBreakLimit = 60) => {
+  const limit = Math.max(0, Number(totalBreakLimit) || 0);
+  if (!shiftConfig) {
+    return {
+      limit,
+      lunchMins: 0,
+      ref1Mins: 0,
+      ref2Mins: 0,
+      totalMins: 0,
+      remainingMins: limit,
+      overMins: 0,
+      isSettled: limit === 0,
+      isUnder: limit > 0,
+      isOver: false,
+      status: limit === 0 ? 'balanced' : 'under',
+      warningTitle: '',
+      warningMessage: '',
+    };
+  }
+
+  const lunchMins = calculateBreakWindowDuration(
     shiftConfig.disableLunch,
     shiftConfig.allowLunchAnytime,
     shiftConfig.lunchAnytimeMinutes,
@@ -45,7 +108,7 @@ export const getShiftTotalBreakMinutes = (shiftConfig) => {
     shiftConfig.lunchStartTime || shiftConfig.lunchTime,
     shiftConfig.lunchEndTime
   );
-  addBreakMins(
+  const ref1Mins = calculateBreakWindowDuration(
     shiftConfig.disableRefreshment1,
     shiftConfig.allowRefreshment1Anytime,
     shiftConfig.refreshment1AnytimeMinutes,
@@ -53,7 +116,7 @@ export const getShiftTotalBreakMinutes = (shiftConfig) => {
     shiftConfig.refreshment1StartTime,
     shiftConfig.refreshment1EndTime
   );
-  addBreakMins(
+  const ref2Mins = calculateBreakWindowDuration(
     shiftConfig.disableRefreshment2,
     shiftConfig.allowRefreshment2Anytime,
     shiftConfig.refreshment2AnytimeMinutes,
@@ -62,7 +125,96 @@ export const getShiftTotalBreakMinutes = (shiftConfig) => {
     shiftConfig.refreshment2EndTime
   );
 
-  return totalMins;
+  const totalMins = lunchMins + ref1Mins + ref2Mins;
+  const remainingMins = Math.max(0, limit - totalMins);
+  const overMins = Math.max(0, totalMins - limit);
+  const isSettled = totalMins === limit;
+  const isUnder = totalMins < limit;
+  const isOver = totalMins > limit;
+  const status = isSettled ? 'balanced' : isOver ? 'over' : 'under';
+
+  const windows = [
+    { key: 'lunch', label: 'Lunch Break', mins: lunchMins, disabled: Boolean(shiftConfig.disableLunch) },
+    { key: 'ref1', label: '1st Refreshment Break', mins: ref1Mins, disabled: Boolean(shiftConfig.disableRefreshment1) },
+    { key: 'ref2', label: '2nd Refreshment Break', mins: ref2Mins, disabled: Boolean(shiftConfig.disableRefreshment2) },
+  ];
+
+  const enabledSummary = windows
+    .filter((w) => !w.disabled)
+    .map((w) => `${w.label} (${w.mins} min)`)
+    .join(' + ');
+  const disabledLabels = windows.filter((w) => w.disabled).map((w) => w.label);
+  const disabledText = disabledLabels.length > 0 ? disabledLabels.join(' & ') : '';
+
+  let warningTitle = '';
+  let warningMessage = '';
+
+  if (isSettled) {
+    warningTitle = `Break Limit Settled (${totalMins}/${limit} min)`;
+    warningMessage = enabledSummary
+      ? `Total ${limit} min break limit is properly divided: ${enabledSummary}.`
+      : `Total break limit is set to 0 min and all break windows are disabled.`;
+  } else if (isOver) {
+    warningTitle = `Exceeds Break Limit by ${overMins} min`;
+    warningMessage = `You have set a ${limit} min total break limit, but currently allocated ${totalMins} min (${enabledSummary || '0 min'}). Please reduce active break time or disable a break so total equals ${limit} min before saving.`;
+  } else {
+    warningTitle = `${remainingMins} min Remaining to Settle`;
+    if (disabledLabels.length === 3) {
+      warningMessage = `You have set a ${limit} min total break limit, and all break windows are disabled. Enable break window(s) and allocate all ${limit} min before saving.`;
+    } else if (disabledLabels.length === 2 && !shiftConfig.disableLunch) {
+      warningMessage = `You have set ${limit} min total limit, allocated ${lunchMins} min for Lunch Break, and disabled ${disabledText}. The remaining ${remainingMins} min still needs to be settled before saving — either enable Refreshment Break(s) to split the rest (e.g., 15–15 min or 20–10 min), or allot the complete ${limit} min limit to Lunch Break.`;
+    } else if (disabledLabels.length > 0) {
+      warningMessage = `You have set ${limit} min total limit, allocated ${enabledSummary || '0 min'} (${totalMins} min total), and disabled ${disabledText}. The remaining ${remainingMins} min still needs to be settled before saving — either adjust enabled break(s) or enable ${disabledText} so the total equals ${limit} min.`;
+    } else {
+      warningMessage = `You have set ${limit} min total limit and currently allocated ${enabledSummary} (${totalMins} min total). Please allocate the remaining ${remainingMins} min across your break windows before saving.`;
+    }
+  }
+
+  return {
+    limit,
+    lunchMins,
+    ref1Mins,
+    ref2Mins,
+    totalMins,
+    remainingMins,
+    overMins,
+    isSettled,
+    isUnder,
+    isOver,
+    status,
+    warningTitle,
+    warningMessage,
+  };
+};
+
+export const getShiftTotalBreakMinutes = (shiftConfig) => {
+  if (!shiftConfig) return null;
+  return (
+    calculateBreakWindowDuration(
+      shiftConfig.disableLunch,
+      shiftConfig.allowLunchAnytime,
+      shiftConfig.lunchAnytimeMinutes,
+      30,
+      shiftConfig.lunchStartTime || shiftConfig.lunchTime,
+      shiftConfig.lunchEndTime
+    ) +
+    calculateBreakWindowDuration(
+      shiftConfig.disableRefreshment1,
+      shiftConfig.allowRefreshment1Anytime,
+      shiftConfig.refreshment1AnytimeMinutes,
+      15,
+      shiftConfig.refreshment1StartTime,
+      shiftConfig.refreshment1EndTime
+    ) +
+    calculateBreakWindowDuration(
+      shiftConfig.disableRefreshment2,
+      shiftConfig.allowRefreshment2Anytime,
+      shiftConfig.refreshment2AnytimeMinutes,
+      15,
+      shiftConfig.refreshment2StartTime,
+      shiftConfig.refreshment2EndTime
+    )
+  );
 };
 
 export const isBreakDisabledInShift = (breakType, shiftConfig) => {

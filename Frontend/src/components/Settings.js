@@ -6,7 +6,7 @@ import { Building2, UserCircle, Save, CheckCircle2, AlertCircle, Clock, Shield, 
 import AccessPolicies from './AccessPolicies';
 import PolicyViolations from './PolicyViolations';
 import { useContextualQueryState } from '../utils/routeUtils';
-import { getShiftTotalBreakMinutes } from '../utils/breakUtils';
+import { getShiftBreakAllocation, calculateBreakWindowDuration, getRequiredWorkingInfo } from '../utils/breakUtils';
 
 function Settings() {
     const { user } = useAuth();
@@ -49,7 +49,7 @@ function Settings() {
                 <div className="settings-nav-header">
                     <h2>Settings & Policy Management</h2>
                 </div>
-                
+
                 <nav className="settings-nav-tabs">
                     <button
                         className={`settings-tab ${activeTab === 'company' ? 'active' : ''}`}
@@ -198,7 +198,7 @@ const CompanySettings = () => {
                     <span>{message.text}</span>
                 </div>
             )}
-            
+
             <form onSubmit={handleSubmit} className="settings-form">
                 <div className="form-row">
                     <div className="form-group">
@@ -490,9 +490,9 @@ const ProfileSettings = ({ user }) => {
         } catch (error) {
             const remaining = error.response?.data?.attemptsRemaining;
             const message = error.response?.data?.message || 'Failed to verify OTP';
-            setPasswordMsg({ 
-                text: remaining ? `${message} (${remaining} attempts remaining)` : message, 
-                type: 'error' 
+            setPasswordMsg({
+                text: remaining ? `${message} (${remaining} attempts remaining)` : message,
+                type: 'error'
             });
             setOtpAttempts(otpAttempts + 1);
         } finally {
@@ -651,10 +651,10 @@ const ProfileSettings = ({ user }) => {
                         Click the button below to receive an OTP on your registered email address.
                     </p>
                     <div className="form-actions">
-                        <button 
-                            type="button" 
+                        <button
+                            type="button"
                             onClick={handleSendOtp}
-                            className="btn-primary" 
+                            className="btn-primary"
                             disabled={passwordLoading}
                         >
                             {passwordLoading ? (
@@ -724,7 +724,7 @@ const ProfileSettings = ({ user }) => {
                     </div>
 
                     <div className="form-actions">
-                        <button 
+                        <button
                             type="button"
                             onClick={handleVerifyOtp}
                             className="btn-primary"
@@ -742,7 +742,7 @@ const ProfileSettings = ({ user }) => {
                                 </>
                             )}
                         </button>
-                        <button 
+                        <button
                             type="button"
                             onClick={handleResendOtp}
                             disabled={passwordLoading}
@@ -759,7 +759,7 @@ const ProfileSettings = ({ user }) => {
                         >
                             Didn't receive OTP? Resend
                         </button>
-                        <button 
+                        <button
                             type="button"
                             onClick={() => {
                                 setPasswordStep('idle');
@@ -846,9 +846,9 @@ const ProfileSettings = ({ user }) => {
                     <p className="form-hint">Password must be at least 6 characters long</p>
 
                     <div className="form-actions">
-                        <button 
-                            type="submit" 
-                            className="btn-primary" 
+                        <button
+                            type="submit"
+                            className="btn-primary"
                             disabled={passwordLoading}
                         >
                             {passwordLoading ? (
@@ -863,7 +863,7 @@ const ProfileSettings = ({ user }) => {
                                 </>
                             )}
                         </button>
-                        <button 
+                        <button
                             type="button"
                             onClick={() => {
                                 setPasswordStep('verify-otp');
@@ -915,12 +915,18 @@ const to12Hour = (timeStr24) => {
     return `${String(hours).padStart(2, '0')}:${minutes} ${period}`;
 };
 
+const MAX_BREAK_LIMIT_MINUTES = 60;
+
 const IntervalSettings = () => {
     const [config, setConfig] = useState({ totalBreakLimit: 60 });
     const [shiftConfigs, setShiftConfigs] = useState([]);
     const [loading, setLoading] = useState(false);
     const [dataLoading, setDataLoading] = useState(true);
     const [message, setMessage] = useState({ text: '', type: '' });
+    const [pinnedBreakInfoKey, setPinnedBreakInfoKey] = useState(null);
+    const [hoveredBreakInfoKey, setHoveredBreakInfoKey] = useState(null);
+    const [shiftNoticeMap, setShiftNoticeMap] = useState({});
+    const [limitCapNotice, setLimitCapNotice] = useState('');
 
     useEffect(() => {
         fetchData();
@@ -935,8 +941,11 @@ const IntervalSettings = () => {
             ]);
 
             if (attendanceRes.data) {
+                const fetchedLimit = Number(attendanceRes.data.totalBreakLimit ?? 60);
                 setConfig({
-                    totalBreakLimit: attendanceRes.data.totalBreakLimit ?? 60,
+                    totalBreakLimit: Number.isFinite(fetchedLimit)
+                        ? Math.max(0, Math.min(MAX_BREAK_LIMIT_MINUTES, fetchedLimit))
+                        : 60,
                 });
             }
 
@@ -952,6 +961,29 @@ const IntervalSettings = () => {
 
     const handleLimitChange = (e) => {
         const { name, value } = e.target;
+        if (name === 'totalBreakLimit') {
+            if (value === '') {
+                setLimitCapNotice('');
+                setConfig(prev => ({ ...prev, [name]: '' }));
+                return;
+            }
+            const parsed = Number(value);
+            if (!Number.isFinite(parsed)) return;
+            const rounded = Math.round(parsed);
+            if (rounded > MAX_BREAK_LIMIT_MINUTES) {
+                setLimitCapNotice(`Maximum allowed Total Break Limit is ${MAX_BREAK_LIMIT_MINUTES} minutes.`);
+                setConfig(prev => ({ ...prev, [name]: MAX_BREAK_LIMIT_MINUTES }));
+                return;
+            }
+            if (rounded < 0) {
+                setLimitCapNotice('');
+                setConfig(prev => ({ ...prev, [name]: 0 }));
+                return;
+            }
+            setLimitCapNotice('');
+            setConfig(prev => ({ ...prev, [name]: rounded }));
+            return;
+        }
         setConfig(prev => ({ ...prev, [name]: value === '' ? '' : Number(value) }));
     };
 
@@ -979,9 +1011,73 @@ const IntervalSettings = () => {
     };
 
     const handleShiftBreakChange = (index, field, value) => {
+        const limit = Math.max(0, Number(config.totalBreakLimit) || 0);
+        const shiftItem = shiftConfigs[index];
+        const shiftKey = shiftItem?.type || `shift-${index}`;
+
+        const lunchFields = new Set(['lunchStartTime', 'lunchEndTime', 'allowLunchAnytime', 'lunchAnytimeMinutes', 'disableLunch']);
+        const ref1Fields = new Set(['refreshment1StartTime', 'refreshment1EndTime', 'allowRefreshment1Anytime', 'refreshment1AnytimeMinutes', 'disableRefreshment1']);
+        const groupKey = lunchFields.has(field) ? 'lunch' : ref1Fields.has(field) ? 'ref1' : 'ref2';
+
+        const groupMeta = {
+            lunch: {
+                label: 'Lunch Break',
+                startField: 'lunchStartTime',
+                endField: 'lunchEndTime',
+                anytimeField: 'allowLunchAnytime',
+                minutesField: 'lunchAnytimeMinutes',
+                disableField: 'disableLunch',
+                defaultMinutes: 30,
+                fallbackStart: shiftItem?.lunchTime || '01:00 PM',
+            },
+            ref1: {
+                label: '1st Refreshment Break',
+                startField: 'refreshment1StartTime',
+                endField: 'refreshment1EndTime',
+                anytimeField: 'allowRefreshment1Anytime',
+                minutesField: 'refreshment1AnytimeMinutes',
+                disableField: 'disableRefreshment1',
+                defaultMinutes: 15,
+                fallbackStart: '11:00 AM',
+            },
+            ref2: {
+                label: '2nd Refreshment Break',
+                startField: 'refreshment2StartTime',
+                endField: 'refreshment2EndTime',
+                anytimeField: 'allowRefreshment2Anytime',
+                minutesField: 'refreshment2AnytimeMinutes',
+                disableField: 'disableRefreshment2',
+                defaultMinutes: 15,
+                fallbackStart: shiftItem?.teaTime || '04:00 PM',
+            },
+        };
+
+        const setRowNotice = (text) => {
+            setShiftNoticeMap(prev => ({ ...prev, [shiftKey]: text }));
+        };
+        const clearRowNotice = () => {
+            setShiftNoticeMap(prev => {
+                if (!prev[shiftKey]) return prev;
+                const next = { ...prev };
+                delete next[shiftKey];
+                return next;
+            });
+        };
+
         setShiftConfigs(prev => {
             const updated = [...prev];
-            const currentItem = { ...updated[index], [field]: value };
+            const prevItem = updated[index];
+            const currentItem = { ...prevItem, [field]: value };
+            const meta = groupMeta[groupKey];
+
+            const prevAlloc = getShiftBreakAllocation(prevItem, limit);
+            const currentGroupOldMins = groupKey === 'lunch'
+                ? prevAlloc.lunchMins
+                : groupKey === 'ref1'
+                    ? prevAlloc.ref1Mins
+                    : prevAlloc.ref2Mins;
+            const otherMins = prevAlloc.totalMins - currentGroupOldMins;
+            const maxForGroup = Math.max(0, limit - otherMins);
 
             // Keep "Allow anytime" and "Disable" mutually exclusive per break window
             const mutuallyExclusiveMap = {
@@ -996,35 +1092,100 @@ const IntervalSettings = () => {
                 currentItem[mutuallyExclusiveMap[field]] = false;
             }
 
-            // Ensure anytime minutes have a default when "Allow anytime" is enabled
-            if (value) {
-                if (field === 'allowLunchAnytime' && !currentItem.lunchAnytimeMinutes) {
-                    currentItem.lunchAnytimeMinutes = 30;
-                } else if (field === 'allowRefreshment1Anytime' && !currentItem.refreshment1AnytimeMinutes) {
-                    currentItem.refreshment1AnytimeMinutes = 15;
-                } else if (field === 'allowRefreshment2Anytime' && !currentItem.refreshment2AnytimeMinutes) {
-                    currentItem.refreshment2AnytimeMinutes = 15;
+            // Enabling a previously disabled break window: auto-fit to remaining budget when positive
+            if (field === meta.disableField && value === false) {
+                const candidateMins = calculateBreakWindowDuration(
+                    false,
+                    currentItem[meta.anytimeField],
+                    currentItem[meta.minutesField],
+                    meta.defaultMinutes,
+                    currentItem[meta.startField] || meta.fallbackStart,
+                    currentItem[meta.endField]
+                );
+                if (maxForGroup === 0) {
+                    setPinnedBreakInfoKey(shiftKey);
+                    setRowNotice(`0 mins remaining out of ${limit} min limit. Reduce or disable another break to allocate time to ${meta.label}.`);
+                } else if (candidateMins > maxForGroup) {
+                    if (currentItem[meta.anytimeField]) {
+                        currentItem[meta.minutesField] = maxForGroup;
+                    } else if (currentItem[meta.startField] || meta.fallbackStart) {
+                        const baseStart = currentItem[meta.startField] || meta.fallbackStart;
+                        currentItem[meta.startField] = baseStart;
+                        currentItem[meta.endField] = addMinsTo12Hour(baseStart, maxForGroup);
+                    }
+                    setRowNotice(`${meta.label} adjusted to ${maxForGroup} mins to fit your ${limit} min break limit.`);
+                } else {
+                    clearRowNotice();
                 }
-            }
+            } else if (field === meta.anytimeField && value === true) {
+                // Enabling "Allow anytime": default within remaining break budget
+                const existingAnytime = Number(currentItem[meta.minutesField]) || meta.defaultMinutes;
+                if (maxForGroup === 0) {
+                    currentItem[meta.minutesField] = existingAnytime;
+                    setPinnedBreakInfoKey(shiftKey);
+                    setRowNotice(`0 mins remaining out of ${limit} min limit. Reduce or disable another break before allocating ${meta.label}.`);
+                } else {
+                    currentItem[meta.minutesField] = Math.min(existingAnytime, maxForGroup);
+                    clearRowNotice();
+                }
+            } else if (field === meta.minutesField) {
+                const requested = Number(value) || 0;
+                if (requested > maxForGroup && requested > currentGroupOldMins) {
+                    if (maxForGroup > 0) {
+                        currentItem[meta.minutesField] = maxForGroup;
+                        setRowNotice(`${meta.label} capped at ${maxForGroup} mins (remaining of ${limit} min Total Break Limit).`);
+                    } else {
+                        currentItem[meta.minutesField] = prevItem[meta.minutesField];
+                        setPinnedBreakInfoKey(shiftKey);
+                        setRowNotice(`0 mins remaining out of ${limit} min limit. Reduce another break first.`);
+                    }
+                } else {
+                    clearRowNotice();
+                }
+            } else if (field === meta.startField) {
+                const sMins = parseToMins(value);
+                const eMins = parseToMins(currentItem[meta.endField]);
+                const prevDur = currentItem[meta.endField]
+                    ? ((parseToMins(prevItem[meta.endField]) - parseToMins(prevItem[meta.startField]) + 1440) % 1440)
+                    : 0;
+                const safePrevDur = prevDur > 0 && prevDur <= 240
+                    ? prevDur
+                    : Math.min(meta.defaultMinutes, maxForGroup || meta.defaultMinutes);
+                const targetDur = maxForGroup > 0
+                    ? Math.min(safePrevDur, maxForGroup)
+                    : (currentGroupOldMins > 0 ? Math.min(safePrevDur, currentGroupOldMins) : safePrevDur);
 
-            if (field === 'lunchStartTime') {
-                const sMins = parseToMins(value);
-                const eMins = parseToMins(currentItem.lunchEndTime);
-                if (currentItem.lunchEndTime && eMins <= sMins) {
-                    currentItem.lunchEndTime = addMinsTo12Hour(value, 60);
+                if (!currentItem[meta.endField] || eMins <= sMins) {
+                    currentItem[meta.endField] = addMinsTo12Hour(value, targetDur);
+                } else {
+                    const rawDur = (eMins - sMins + 1440) % 1440;
+                    if (rawDur <= 480 && rawDur > maxForGroup && rawDur > currentGroupOldMins && maxForGroup > 0) {
+                        currentItem[meta.endField] = addMinsTo12Hour(value, maxForGroup);
+                        setRowNotice(`${meta.label} capped at ${maxForGroup} mins (remaining of ${limit} min Total Break Limit).`);
+                    } else {
+                        clearRowNotice();
+                    }
                 }
-            } else if (field === 'refreshment1StartTime') {
-                const sMins = parseToMins(value);
-                const eMins = parseToMins(currentItem.refreshment1EndTime);
-                if (currentItem.refreshment1EndTime && eMins <= sMins) {
-                    currentItem.refreshment1EndTime = addMinsTo12Hour(value, 30);
+            } else if (field === meta.endField) {
+                const startVal = currentItem[meta.startField] || meta.fallbackStart;
+                if (startVal && value) {
+                    const newDur = (parseToMins(value) - parseToMins(startVal) + 1440) % 1440;
+                    // Ignore >480 wraparound values caused while typing AM/PM segments in time inputs
+                    if (newDur > 0 && newDur <= 480 && newDur > maxForGroup && newDur > currentGroupOldMins) {
+                        if (maxForGroup > 0) {
+                            currentItem[meta.endField] = addMinsTo12Hour(startVal, maxForGroup);
+                            setRowNotice(`${meta.label} can only use up to ${maxForGroup} mins (${limit} min Total Break Limit minus other breaks).`);
+                        } else {
+                            currentItem[meta.endField] = prevItem[meta.endField];
+                            setPinnedBreakInfoKey(shiftKey);
+                            setRowNotice(`0 mins left in your ${limit} min Total Break Limit. Reduce or disable another break first.`);
+                        }
+                    } else {
+                        clearRowNotice();
+                    }
                 }
-            } else if (field === 'refreshment2StartTime') {
-                const sMins = parseToMins(value);
-                const eMins = parseToMins(currentItem.refreshment2EndTime);
-                if (currentItem.refreshment2EndTime && eMins <= sMins) {
-                    currentItem.refreshment2EndTime = addMinsTo12Hour(value, 30);
-                }
+            } else {
+                clearRowNotice();
             }
 
             updated[index] = currentItem;
@@ -1035,23 +1196,59 @@ const IntervalSettings = () => {
     const handleSubmit = async (e) => {
         e.preventDefault();
         setMessage({ text: '', type: '' });
+
+        const parsedLimit = Number(config.totalBreakLimit);
+        if (config.totalBreakLimit === '' || !Number.isFinite(parsedLimit) || parsedLimit < 0 || parsedLimit > MAX_BREAK_LIMIT_MINUTES) {
+            setMessage({ text: `Total Break Limit must be between 0 and ${MAX_BREAK_LIMIT_MINUTES} minutes.`, type: 'error' });
+            return;
+        }
+
+        const shiftIssues = shiftConfigs
+            .map((shift, idx) => ({
+                key: shift.type || `shift-${idx}`,
+                name: shift.name || shift.type || `Shift ${idx + 1}`,
+                allocation: getShiftBreakAllocation(shift, parsedLimit),
+            }))
+            .filter(item => !item.allocation.isSettled);
+
+        if (shiftIssues.length > 0) {
+            setPinnedBreakInfoKey(shiftIssues[0].key);
+            const summary = shiftIssues
+                .map(({ name, allocation }) =>
+                    allocation.isOver
+                        ? `${name}: ${allocation.totalMins}/${parsedLimit} mins (+${allocation.overMins}m over limit)`
+                        : `${name}: ${allocation.totalMins}/${parsedLimit} mins (${allocation.remainingMins}m unsettled)`
+                )
+                .join(' | ');
+            setMessage({
+                text: `Please settle all shift break allocations to match the ${parsedLimit} min Total Break Limit before saving — ${summary}.`,
+                type: 'error',
+            });
+            return;
+        }
+
         try {
             setLoading(true);
             // 1. Update Attendance Config (Total Break Limit)
             const existing = await api.get('/attendance-configs');
             const current = existing.data || {};
             await api.put('/attendance-configs', {
-                markLateAfter:    current.markLateAfter    ?? 0.25,
+                markLateAfter: current.markLateAfter ?? 0.25,
                 markHalfdayAfter: current.markHalfdayAfter ?? 2,
-                markAbsentAfter:  current.markAbsentAfter  ?? 4,
-                totalBreakLimit:  Number(config.totalBreakLimit),
+                markAbsentAfter: current.markAbsentAfter ?? 4,
+                totalBreakLimit: parsedLimit,
             });
 
             // 2. Update Shift Break Intervals (Bulk)
             if (shiftConfigs.length > 0) {
-                await api.put('/shift-configs/bulk', { configs: shiftConfigs });
+                await api.put('/shift-configs/bulk', {
+                    configs: shiftConfigs,
+                    totalBreakLimit: parsedLimit,
+                    enforceBreakLimit: true,
+                });
             }
 
+            setShiftNoticeMap({});
             setMessage({ text: 'Interval and shift break configurations updated successfully!', type: 'success' });
         } catch (error) {
             setMessage({ text: error.response?.data?.message || 'Error updating interval configuration', type: 'error' });
@@ -1083,8 +1280,33 @@ const IntervalSettings = () => {
         );
     }
 
+    const rawLimitValue = config.totalBreakLimit;
+    const parsedLimit = rawLimitValue === '' ? NaN : Number(rawLimitValue);
+    const isLimitValid = Number.isFinite(parsedLimit) && parsedLimit >= 0 && parsedLimit <= MAX_BREAK_LIMIT_MINUTES;
+    const normalizedLimit = isLimitValid ? parsedLimit : 0;
+    const unsettledShifts = shiftConfigs
+        .map((shift, idx) => ({
+            key: shift.type || `shift-${idx}`,
+            name: shift.name || shift.type || `Shift ${idx + 1}`,
+            allocation: getShiftBreakAllocation(shift, normalizedLimit),
+        }))
+        .filter(item => !item.allocation.isSettled);
+    const canSave = !loading && isLimitValid && unsettledShifts.length === 0;
+
     return (
-        <div>
+        <div className="settings-save-shell">
+            {loading && (
+                <div className="settings-saving-overlay" role="status" aria-live="polite" aria-busy="true">
+                    <div className="settings-saving-spinner" />
+                    <div>
+                        <div className="settings-saving-title">Saving Settings...</div>
+                        <div className="settings-saving-subtitle">
+                            Updating global break limit and shift break timelines. Please wait.
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {message.text && (
                 <div className={`settings-alert ${message.type === 'error' ? 'error' : 'success'}`}>
                     {message.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
@@ -1117,21 +1339,48 @@ const IntervalSettings = () => {
                                     value={config.totalBreakLimit}
                                     onChange={handleLimitChange}
                                     min={0}
-                                    max={240}
+                                    max={MAX_BREAK_LIMIT_MINUTES}
                                     placeholder="e.g. 60"
                                     required
                                     style={{ maxWidth: '160px' }}
                                 />
-                                <span style={{ fontSize: '14px', color: '#6b7280' }}>minutes</span>
+                                <span style={{ fontSize: '14px', color: '#6b7280' }}>minutes (max {MAX_BREAK_LIMIT_MINUTES})</span>
+                                <span
+                                    style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        padding: '4px 10px',
+                                        borderRadius: '999px',
+                                        background: '#eff6ff',
+                                        border: '1px solid #bfdbfe',
+                                        color: '#1d4ed8',
+                                        fontSize: '12px',
+                                        fontWeight: 700,
+                                    }}
+                                    title="Dynamic net working-hour thresholds on a 9-hour shift based on Total Break Limit"
+                                >
+                                    9h Shift &rarr; Present: {getRequiredWorkingInfo(normalizedLimit).formatted} | Half-day: {getRequiredWorkingInfo(normalizedLimit).halfDayFormatted}
+                                </span>
                             </div>
-                            <p className="form-hint">Total combined time allowed for Lunch and Tea/Refreshment breaks.</p>
+                            {limitCapNotice && (
+                                <p style={{ margin: '6px 0 0', fontSize: '12px', fontWeight: 600, color: '#b45309', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                    <AlertCircle size={13} />
+                                    <span>{limitCapNotice}</span>
+                                </p>
+                            )}
+                            <p className="form-hint">
+                                Total combined time allowed for Lunch and Tea/Refreshment breaks (maximum {MAX_BREAK_LIMIT_MINUTES} minutes). On a 9-hour shift: &ge; {getRequiredWorkingInfo(normalizedLimit).formatted} marks Present, {getRequiredWorkingInfo(normalizedLimit).halfDayFormatted}–&lt;{getRequiredWorkingInfo(normalizedLimit).formatted} marks Half-day, and &lt; {getRequiredWorkingInfo(normalizedLimit).halfDayFormatted} marks Absent.
+                            </p>
                         </div>
                     </div>
 
                     <div style={{ marginTop: '8px', padding: '14px 16px', background: '#f0fdf4', borderRadius: '10px', border: '1px solid #bbf7d0' }}>
                         <p style={{ fontSize: '13px', color: '#166534', margin: 0, fontWeight: 500, display: 'flex', alignItems: 'center', gap: '8px' }}>
                             <Info size={16} style={{ flexShrink: 0 }} />
-                            <span><strong>Example:</strong> Total limit = {config.totalBreakLimit} min. If an employee works a 9-hour shift and takes a 45 min Lunch break and 15 min Tea break, their Working Hours will be calculated as exactly 8 hours.</span>
+                            <span>
+                                <strong>Example:</strong> Total limit = {normalizedLimit} min on a 9-hour shift &rarr; Employees must complete at least <strong>{getRequiredWorkingInfo(normalizedLimit).formatted}</strong> to be marked <strong>Present</strong>, or at least <strong>{getRequiredWorkingInfo(normalizedLimit).halfDayFormatted}</strong> for <strong>Half-day</strong> (less than {getRequiredWorkingInfo(normalizedLimit).halfDayFormatted} marks <strong>Absent</strong>). Divide all {normalizedLimit} min across active break windows (e.g., {Math.round(normalizedLimit * 0.5)} min Lunch + {Math.floor((normalizedLimit - Math.round(normalizedLimit * 0.5)) / 2)} min &amp; {Math.ceil((normalizedLimit - Math.round(normalizedLimit * 0.5)) / 2)} min Refreshment).
+                            </span>
                         </p>
                     </div>
                 </div>
@@ -1175,9 +1424,23 @@ const IntervalSettings = () => {
                             </thead>
                             <tbody>
                                 {shiftConfigs.map((shift, idx) => {
+                                    const shiftKey = shift.type || `shift-${idx}`;
+                                    const limit = Math.max(0, Number(config.totalBreakLimit) || 0);
+                                    const allocation = getShiftBreakAllocation(shift, limit);
+                                    const isInfoOpen = pinnedBreakInfoKey === shiftKey || hoveredBreakInfoKey === shiftKey;
+                                    const isInfoPinned = pinnedBreakInfoKey === shiftKey;
+                                    const rowNotice = shiftNoticeMap[shiftKey];
+
+                                    const badgePalette = allocation.isSettled
+                                        ? { bg: '#f0fdf4', border: '#bbf7d0', color: '#166534', iconBg: '#dcfce7', iconColor: '#15803d' }
+                                        : allocation.isOver
+                                            ? { bg: '#fef2f2', border: '#fecaca', color: '#b91c1c', iconBg: '#fee2e2', iconColor: '#dc2626' }
+                                            : { bg: '#fffbeb', border: '#fcd34d', color: '#b45309', iconBg: '#fef3c7', iconColor: '#d97706' };
+
                                     const breakCells = [
                                         {
                                             key: 'lunch',
+                                            mins: allocation.lunchMins,
                                             startField: 'lunchStartTime',
                                             endField: 'lunchEndTime',
                                             anytimeField: 'allowLunchAnytime',
@@ -1190,6 +1453,7 @@ const IntervalSettings = () => {
                                         },
                                         {
                                             key: 'ref1',
+                                            mins: allocation.ref1Mins,
                                             startField: 'refreshment1StartTime',
                                             endField: 'refreshment1EndTime',
                                             anytimeField: 'allowRefreshment1Anytime',
@@ -1202,6 +1466,7 @@ const IntervalSettings = () => {
                                         },
                                         {
                                             key: 'ref2',
+                                            mins: allocation.ref2Mins,
                                             startField: 'refreshment2StartTime',
                                             endField: 'refreshment2EndTime',
                                             anytimeField: 'allowRefreshment2Anytime',
@@ -1215,7 +1480,7 @@ const IntervalSettings = () => {
                                     ];
 
                                     return (
-                                        <tr key={shift.type || idx}>
+                                        <tr key={shiftKey}>
                                             <td>
                                                 <div className="shift-info-cell">
                                                     <span className="shift-name-title">{shift.name}</span>
@@ -1223,9 +1488,70 @@ const IntervalSettings = () => {
                                                         <Clock size={12} />
                                                         {shift.startTime || ''} – {shift.endTime || ''}
                                                     </span>
-                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginTop: '4px', fontSize: '11.5px', fontWeight: 600, color: '#166534', background: '#f0fdf4', border: '1px solid #bbf7d0', padding: '2px 8px', borderRadius: '999px', width: 'fit-content' }}>
-                                                        Total Break: {getShiftTotalBreakMinutes(shift) ?? 0} mins
-                                                    </span>
+                                                    <div
+                                                        className="break-limit-pill-wrapper"
+                                                        onMouseEnter={() => setHoveredBreakInfoKey(shiftKey)}
+                                                        onMouseLeave={() => setHoveredBreakInfoKey(prev => (prev === shiftKey ? null : prev))}
+                                                    >
+                                                        <span
+                                                            className="break-limit-pill"
+                                                            style={{
+                                                                color: badgePalette.color,
+                                                                background: badgePalette.bg,
+                                                                border: `1px solid ${badgePalette.border}`,
+                                                            }}
+                                                        >
+                                                            <span>
+                                                                Total Break: {allocation.totalMins} / {allocation.limit} mins
+                                                                {allocation.isOver ? ` (+${allocation.overMins}m over)` : allocation.isUnder ? ` (${allocation.remainingMins}m left)` : ''}
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                className={`break-limit-info-btn ${!allocation.isSettled ? 'has-warning' : ''}`}
+                                                                aria-label={allocation.warningTitle}
+                                                                aria-expanded={isInfoOpen}
+                                                                title={allocation.warningTitle}
+                                                                onClick={() => setPinnedBreakInfoKey(prev => (prev === shiftKey ? null : shiftKey))}
+                                                                style={{
+                                                                    background: badgePalette.iconBg,
+                                                                    color: badgePalette.iconColor,
+                                                                    border: `1px solid ${badgePalette.border}`,
+                                                                }}
+                                                            >
+                                                                <Info size={12} strokeWidth={2.5} />
+                                                            </button>
+                                                        </span>
+
+                                                        {isInfoOpen && !isInfoPinned && (
+                                                            <div
+                                                                className={`break-limit-popover ${allocation.status}`}
+                                                                role="tooltip"
+                                                            >
+                                                                <div className="break-limit-popover-title">
+                                                                    {allocation.isSettled ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                                                                    <span>{allocation.warningTitle}</span>
+                                                                </div>
+                                                                <p className="break-limit-popover-text">{allocation.warningMessage}</p>
+                                                            </div>
+                                                        )}
+                                                    </div>
+
+                                                    {isInfoPinned && (
+                                                        <div className={`break-limit-inline-callout ${allocation.status}`}>
+                                                            <div className="break-limit-popover-title">
+                                                                {allocation.isSettled ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                                                                <span>{allocation.warningTitle}</span>
+                                                            </div>
+                                                            <p className="break-limit-popover-text">{allocation.warningMessage}</p>
+                                                        </div>
+                                                    )}
+
+                                                    {rowNotice && (
+                                                        <div className="break-limit-row-notice">
+                                                            <AlertCircle size={12} style={{ flexShrink: 0, marginTop: '1px' }} />
+                                                            <span>{rowNotice}</span>
+                                                        </div>
+                                                    )}
                                                 </div>
                                             </td>
 
@@ -1234,10 +1560,12 @@ const IntervalSettings = () => {
                                                 const isDisabled = Boolean(shift[cell.disableField]);
                                                 const timeInputsDisabled = isAnytime || isDisabled;
                                                 const currentMins = Number(shift[cell.minutesField]) || cell.defaultMinutes;
+                                                const maxAllowedForCell = Math.max(0, limit - (allocation.totalMins - cell.mins));
                                                 const presetMinutes = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 75, 90, 120];
-                                                const minuteOptions = presetMinutes.includes(currentMins)
-                                                    ? presetMinutes
-                                                    : [...presetMinutes, currentMins].sort((a, b) => a - b);
+                                                const availablePool = new Set(presetMinutes.filter(m => m <= maxAllowedForCell));
+                                                if (maxAllowedForCell > 0) availablePool.add(maxAllowedForCell);
+                                                if (currentMins > 0) availablePool.add(currentMins);
+                                                const minuteOptions = Array.from(availablePool).sort((a, b) => a - b);
 
                                                 return (
                                                     <td key={cell.key}>
@@ -1262,7 +1590,7 @@ const IntervalSettings = () => {
                                                                 />
                                                             </div>
                                                         </div>
-                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', marginTop: '6px' }}>
+                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginTop: '6px' }}>
                                                             <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: isDisabled ? 'not-allowed' : 'pointer', fontSize: '12px', color: '#475569', fontWeight: 600, opacity: isDisabled ? 0.5 : 1 }}>
                                                                 <input
                                                                     type="checkbox"
@@ -1282,14 +1610,20 @@ const IntervalSettings = () => {
                                                                 />
                                                                 <span>Disable</span>
                                                             </label>
+                                                            <span
+                                                                className={`break-cell-duration-chip ${isDisabled ? 'disabled' : cell.mins > maxAllowedForCell ? 'over' : 'active'}`}
+                                                                title={isDisabled ? 'Break window disabled (0 mins allocated)' : `Max allowed here within ${limit} min limit: ${maxAllowedForCell} mins`}
+                                                            >
+                                                                {isDisabled ? '0 mins' : `${cell.mins} mins`}
+                                                            </span>
                                                         </div>
                                                         {isAnytime && !isDisabled && (
-                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px' }}>
+                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
                                                                 <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 600 }}>Duration:</span>
                                                                 <select
                                                                     value={currentMins}
                                                                     onChange={(e) => handleShiftBreakChange(idx, cell.minutesField, Number(e.target.value))}
-                                                                    title="Select allowed anytime break duration in minutes"
+                                                                    title={`Select allowed anytime break duration (max ${maxAllowedForCell} mins within ${limit} min limit)`}
                                                                     style={{
                                                                         padding: '3px 8px',
                                                                         fontSize: '12px',
@@ -1303,9 +1637,14 @@ const IntervalSettings = () => {
                                                                     }}
                                                                 >
                                                                     {minuteOptions.map(m => (
-                                                                        <option key={m} value={m}>{m} mins</option>
+                                                                        <option key={m} value={m} disabled={m > maxAllowedForCell}>
+                                                                            {m} mins{m > maxAllowedForCell ? ' (Over limit)' : ''}
+                                                                        </option>
                                                                     ))}
                                                                 </select>
+                                                                <span style={{ fontSize: '11px', color: '#64748b' }}>
+                                                                    max {maxAllowedForCell}m
+                                                                </span>
                                                             </div>
                                                         )}
                                                     </td>
@@ -1319,12 +1658,57 @@ const IntervalSettings = () => {
                     </div>
                 </div>
 
-                <div className="form-actions" style={{ marginTop: '32px' }}>
-                    <button type="submit" className="btn-primary" disabled={loading}>
+                {unsettledShifts.length > 0 && (
+                    <div
+                        style={{
+                            marginTop: '12px',
+                            padding: '12px 16px',
+                            borderRadius: '10px',
+                            background: '#fffbeb',
+                            border: '1px solid #fcd34d',
+                            color: '#92400e',
+                            fontSize: '13px',
+                            lineHeight: '1.5',
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: '10px',
+                        }}
+                    >
+                        <AlertCircle size={17} style={{ flexShrink: 0, marginTop: '2px', color: '#d97706' }} />
+                        <div>
+                            <strong>Break limit settlement required before saving:</strong>{' '}
+                            Each shift must allocate the full <strong>{normalizedLimit} mins</strong> total break limit across active break windows.{' '}
+                            <span style={{ color: '#78350f' }}>
+                                Pending:{' '}
+                                {unsettledShifts
+                                    .map(u => u.allocation.isOver
+                                        ? `${u.name} (${u.allocation.totalMins}/${normalizedLimit} mins — ${u.allocation.overMins}m over)`
+                                        : `${u.name} (${u.allocation.totalMins}/${normalizedLimit} mins — ${u.allocation.remainingMins}m unsettled)`
+                                    )
+                                    .join(', ')}
+                                . Click the <strong>i</strong> icon on a shift&apos;s break badge for details.
+                            </span>
+                        </div>
+                    </div>
+                )}
+
+                <div className="form-actions" style={{ marginTop: '24px' }}>
+                    <button
+                        type="submit"
+                        className="btn-primary"
+                        disabled={!canSave}
+                        title={
+                            !isLimitValid
+                                ? `Enter a valid Total Break Limit (0–${MAX_BREAK_LIMIT_MINUTES} minutes)`
+                                : unsettledShifts.length > 0
+                                    ? 'Settle all shift break durations to match the Total Break Limit before saving'
+                                    : 'Save settings'
+                        }
+                    >
                         {loading ? (
                             <><div className="spinner"></div><span>Saving Settings...</span></>
                         ) : (
-                            <><Save size={16} /><span>Save Interval & Shift Configuration</span></>
+                            <><Save size={16} /><span>Save Settings</span></>
                         )}
                     </button>
                 </div>

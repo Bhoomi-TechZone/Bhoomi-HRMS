@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import api from '../api/axios';
 import { 
   Bell, Check, BellRing, Megaphone, Briefcase, 
-  Target, Umbrella, Info, DollarSign, UserCheck, Building, CheckSquare, Calendar, Cake
+  Target, Umbrella, Info, DollarSign, UserCheck, Building, CheckSquare, Calendar, Cake, Clock
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
@@ -16,6 +16,7 @@ const getNotificationIcon = (type, title = '') => {
   }
   switch(type) {
     case 'Announcement': return <Megaphone size={18} />;
+    case 'Attendance': return <Clock size={18} color="#15803d" />;
     case 'Project': return <Briefcase size={18} />;
     case 'Task': return <CheckSquare size={18} />;
     case 'Leave': return <Umbrella size={18} />;

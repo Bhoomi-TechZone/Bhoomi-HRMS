@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { useLocation } from 'react-router-dom';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
-import { Camera, XCircle, Loader2 } from 'lucide-react';
-import { getBreakExceededSeconds, formatExceededTime } from '../utils/breakUtils';
+import { Camera, XCircle, Loader2, HelpCircle, X, Clock, CheckCircle2, AlertTriangle, Coffee, Info } from 'lucide-react';
+import { getBreakExceededSeconds, formatExceededTime, getRequiredWorkingInfo, getShiftBreakAllocation, formatMinutesToHm } from '../utils/breakUtils';
 import { getProfessionalErrorMessage } from '../utils/errorMessage';
 
 const HoverSelfie = ({ record, type, fetchEmployeeSelfie, formatTime }) => {
@@ -194,6 +195,7 @@ const WeekOffDropdown = ({ currentStatus, onChange }) => {
 
 function Attendance() {
   const { hasPermission, user } = useAuth();
+  const location = useLocation();
   const [attendance, setAttendance] = useState([]);
   const [loading, setLoading] = useState(true);
   const [currentPage, setCurrentPage] = useState(1);
@@ -218,8 +220,37 @@ function Attendance() {
   const [attendanceConfig, setAttendanceConfig] = useState({
     markLateAfter: 0.25,
     checkinWindowBefore: 15,
-    checkoutGracePeriod: 20
+    checkoutGracePeriod: 20,
+    totalBreakLimit: 60
   });
+  const [policyLimits, setPolicyLimits] = useState({
+    totalBreakLimit: 60,
+    requiredWorkingHours: 8,
+    requiredWorkingMinutes: 480,
+    halfDayWorkingHours: 4,
+    halfDayWorkingMinutes: 240,
+    checkinWindowBefore: 15,
+    checkoutGracePeriod: 20,
+    markLateAfter: 0.25
+  });
+  const [policyShifts, setPolicyShifts] = useState([]);
+
+  const fetchBreakPolicyLimits = useCallback(async () => {
+    try {
+      const [limitsRes, shiftsRes] = await Promise.allSettled([
+        api.get('/attendance/break-limits'),
+        api.get('/shift-configs')
+      ]);
+      if (limitsRes.status === 'fulfilled' && limitsRes.value?.data) {
+        setPolicyLimits(prev => ({ ...prev, ...limitsRes.value.data }));
+      }
+      if (shiftsRes.status === 'fulfilled' && Array.isArray(shiftsRes.value?.data)) {
+        setPolicyShifts(shiftsRes.value.data);
+      }
+    } catch (error) {
+      console.error('Error fetching break policy limits:', error);
+    }
+  }, []);
 
   const fetchAttendanceConfig = async () => {
     if (!isAdmin) return;
@@ -229,7 +260,8 @@ function Attendance() {
       setAttendanceConfig({
         markLateAfter: response.data.markLateAfter,
         checkinWindowBefore: response.data.checkinWindowBefore !== undefined ? response.data.checkinWindowBefore : 15,
-        checkoutGracePeriod: response.data.checkoutGracePeriod !== undefined ? response.data.checkoutGracePeriod : 20
+        checkoutGracePeriod: response.data.checkoutGracePeriod !== undefined ? response.data.checkoutGracePeriod : 20,
+        totalBreakLimit: response.data.totalBreakLimit !== undefined ? response.data.totalBreakLimit : 60
       });
     } catch (error) {
       console.error("Error fetching attendance configuration in Attendance page:", error);
@@ -277,6 +309,14 @@ function Attendance() {
   // Updater Info Modal State
   const [updaterInfo, setUpdaterInfo] = useState(null);
   const [showLegendPopover, setShowLegendPopover] = useState(false);
+
+  // Auto-open the Attendance Guide (i) drawer when navigated via feature notification link (?guide=1)
+  useEffect(() => {
+    const query = new URLSearchParams(location.search);
+    if (query.get('guide') === '1') {
+      setShowLegendPopover(true);
+    }
+  }, [location.search]);
 
   // Break modal state
   const [showBreakModal, setShowBreakModal] = useState(false);
@@ -479,10 +519,11 @@ function Attendance() {
   };
 
   useEffect(() => {
+    fetchBreakPolicyLimits();
     if (isAdmin) {
       fetchAttendanceConfig();
     }
-  }, [isAdmin]);
+  }, [isAdmin, fetchBreakPolicyLimits]);
 
   // Close attendance config modal when clicking outside
   useEffect(() => {
@@ -514,22 +555,20 @@ function Attendance() {
     };
   }, [showEmployeeDropdown]);
 
-  // Close legend popover when clicking outside
+  // Close attendance help drawer on Escape key and refresh live limits when opened
   useEffect(() => {
-    const handleClickOutside = () => {
-      if (showLegendPopover) {
+    if (!showLegendPopover) return undefined;
+    fetchBreakPolicyLimits();
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
         setShowLegendPopover(false);
       }
     };
-
-    if (showLegendPopover) {
-      document.addEventListener('click', handleClickOutside);
-    }
-
+    document.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('click', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [showLegendPopover]);
+  }, [showLegendPopover, fetchBreakPolicyLimits]);
 
   // Sparkline data — last 6 months (from aggregated backend endpoint)
   const sparklineData = useMemo(() => {
@@ -1712,6 +1751,17 @@ function Attendance() {
             transform: translateY(0) scale(1);
           }
         }
+
+        @keyframes attHelpDrawerSlideIn {
+          from {
+            opacity: 0.6;
+            transform: translateX(100%);
+          }
+          to {
+            opacity: 1;
+            transform: translateX(0);
+          }
+        }
       `}</style>
 
       <div
@@ -2739,118 +2789,400 @@ function Attendance() {
 
             <div style={{ position: "relative", display: "inline-block" }}>
               <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setShowLegendPopover(!showLegendPopover);
+                  setShowLegendPopover(prev => !prev);
                 }}
                 style={{
-                  background: 'none',
-                  border: 'none',
-                  padding: '4px',
+                  background: showLegendPopover ? '#eff6ff' : 'none',
+                  border: showLegendPopover ? '1px solid #bfdbfe' : '1px solid transparent',
+                  borderRadius: '999px',
+                  padding: '5px',
                   cursor: 'pointer',
-                  color: showLegendPopover ? '#0284c7' : '#94a3b8',
+                  color: showLegendPopover ? '#0284c7' : '#64748b',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  transition: 'color 0.2s',
+                  transition: 'all 0.2s',
                   outline: 'none',
                 }}
-                title="View logout status legends"
+                title="Attendance rules, break logic & status guide"
+                aria-label="Open Attendance Policy & Help Guide"
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                   <circle cx="12" cy="12" r="10" />
                   <line x1="12" y1="16" x2="12" y2="12" />
                   <line x1="12" y1="8" x2="12.01" y2="8" />
                 </svg>
               </button>
 
-              {showLegendPopover && (
-                <div
-                  style={{
-                    position: "absolute",
-                    top: "calc(100% + 5px)",
-                    right: "0px",
-                    width: "280px",
-                    background: "#ffffff",
-                    border: "1px solid #e2e8f0",
-                    borderRadius: "12px",
-                    boxShadow: "0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -2px rgba(0,0,0,0.05)",
-                    padding: "14px",
-                    zIndex: 50,
-                    textAlign: "left",
-                    textTransform: "none",
-                    letterSpacing: "normal",
-                    fontWeight: "normal",
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <h4 style={{ margin: "0 0 10px 0", fontSize: "12px", fontWeight: 700, color: "#1e293b", display: "flex", alignItems: "center", gap: "6px" }}>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#0284c7" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                      <circle cx="12" cy="12" r="10" />
-                      <line x1="12" y1="16" x2="12" y2="12" />
-                      <line x1="12" y1="8" x2="12.01" y2="8" />
-                    </svg>
-                    Logout Status Legend
-                  </h4>
+              {showLegendPopover && createPortal((() => {
+                const activeBreakLimit = Number(policyLimits.totalBreakLimit ?? attendanceConfig.totalBreakLimit ?? 60);
+                const activeShifts = (policyShifts || []).filter(s => s && s.isActive !== false);
+                const primaryShift = activeShifts[0] || null;
+                const reqInfo = getRequiredWorkingInfo(activeBreakLimit, primaryShift);
+                const graceMins = Math.round((Number(policyLimits.markLateAfter ?? attendanceConfig.markLateAfter ?? 0.25)) * 60);
+                const checkinBefore = Number(policyLimits.checkinWindowBefore ?? attendanceConfig.checkinWindowBefore ?? 15);
+                const checkoutGrace = Number(policyLimits.checkoutGracePeriod ?? attendanceConfig.checkoutGracePeriod ?? 20);
 
-                  <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                      <span style={{
-                        alignSelf: "flex-start",
-                        padding: "2px 8px",
-                        borderRadius: "20px",
-                        fontSize: "9px",
-                        fontWeight: 700,
-                        background: "rgba(139,92,246,0.15)",
-                        color: "#8b5cf6",
-                        border: "none",
-                      }}>
-                        Self Checkout
-                      </span>
-                      <span style={{ fontSize: "11px", color: "#64748b", lineHeight: "1.4" }}>
-                        The employee has self checked out from his system/device.
-                      </span>
-                    </div>
+                const shiftDurationText = formatMinutesToHm(reqInfo.shiftTotalMins);
+                const unusedSampleBreak = activeBreakLimit >= 5 ? activeBreakLimit - 5 : Math.max(0, activeBreakLimit - 1);
+                const unusedBonusMins = Math.max(0, activeBreakLimit - unusedSampleBreak);
+                const unusedSampleNetMins = Math.max(0, reqInfo.shiftTotalMins - unusedSampleBreak);
+                const exceededSampleBreak = activeBreakLimit + 10;
+                const exceededSampleNetMins = Math.max(0, reqInfo.shiftTotalMins - exceededSampleBreak);
 
-                    <div style={{ display: "flex", flexDirection: "column", gap: "4px", borderTop: "1px solid #f1f5f9", paddingTop: "8px" }}>
-                      <span style={{
-                        alignSelf: "flex-start",
-                        padding: "2px 8px",
-                        borderRadius: "20px",
-                        fontSize: "9px",
-                        fontWeight: 700,
-                        background: "rgba(14, 165, 233, 0.15)",
-                        color: "#0284c7",
-                        border: "1px solid rgba(14, 165, 233, 0.3)",
-                      }}>
-                        Checkout
-                      </span>
-                      <span style={{ fontSize: "11px", color: "#64748b", lineHeight: "1.4" }}>
-                        This record entry is updated by the user (click to view who updated).
-                      </span>
-                    </div>
+                const formatBreakSummary = (s) => {
+                  const alloc = getShiftBreakAllocation(s, activeBreakLimit);
+                  const parts = [];
+                  if (!s.disableLunch) {
+                    parts.push(`Lunch ${alloc.lunchMins}m${s.allowLunchAnytime ? ' (Anytime)' : ''}`);
+                  }
+                  if (!s.disableRefreshment1) {
+                    parts.push(`Ref 1 ${alloc.ref1Mins}m${s.allowRefreshment1Anytime ? ' (Anytime)' : ''}`);
+                  }
+                  if (!s.disableRefreshment2) {
+                    parts.push(`Ref 2 ${alloc.ref2Mins}m${s.allowRefreshment2Anytime ? ' (Anytime)' : ''}`);
+                  }
+                  return parts.length > 0 ? parts.join(' + ') : 'All breaks disabled';
+                };
 
-                    <div style={{ display: "flex", flexDirection: "column", gap: "4px", borderTop: "1px solid #f1f5f9", paddingTop: "8px" }}>
-                      <span style={{
-                        alignSelf: "flex-start",
-                        padding: "2px 8px",
-                        borderRadius: "20px",
-                        fontSize: "9px",
-                        fontWeight: 700,
-                        textTransform: "uppercase",
-                        background: "#0f172a",
-                        color: "#ffffff",
-                        border: "1px solid rgba(0, 0, 0, 0.2)",
-                      }}>
-                        Updated
-                      </span>
-                      <span style={{ fontSize: "11px", color: "#64748b", lineHeight: "1.4" }}>
-                        This attendance record's status was updated. Click on the badge to view the reason and details.
-                      </span>
-                    </div>
+                const mediumSpan = (text) => (
+                  <span style={{ fontWeight: 500, color: '#0f172a' }}>{text}</span>
+                );
+
+                return (
+                  <div
+                    onClick={() => setShowLegendPopover(false)}
+                    style={{
+                      position: 'fixed',
+                      inset: 0,
+                      zIndex: 99999,
+                      background: 'rgba(15, 23, 42, 0.36)',
+                      backdropFilter: 'blur(2px)',
+                      WebkitBackdropFilter: 'blur(2px)',
+                      display: 'flex',
+                      justifyContent: 'flex-end',
+                    }}
+                  >
+                    <aside
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label="Attendance Rules & Working Hours Guide"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        width: '490px',
+                        maxWidth: '94vw',
+                        height: '100vh',
+                        background: '#ffffff',
+                        boxShadow: '-12px 0 40px rgba(15, 23, 42, 0.14)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        animation: 'attHelpDrawerSlideIn 0.24s cubic-bezier(0.16, 1, 0.3, 1)',
+                        fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
+                      }}
+                    >
+                      {/* Drawer Top Header */}
+                      <div
+                        style={{
+                          padding: '15px 22px',
+                          borderBottom: '1px solid #e2e8f0',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          background: '#ffffff',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '9px' }}>
+                          <HelpCircle size={17} color="#475569" strokeWidth={1.9} />
+                          <span style={{ fontSize: '14.5px', fontWeight: 600, color: '#0f172a' }}>
+                            Bhoomi HRMS Attendance Guide
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowLegendPopover(false)}
+                          aria-label="Close help drawer"
+                          style={{
+                            background: '#f8fafc',
+                            border: '1px solid #e2e8f0',
+                            borderRadius: '8px',
+                            width: '30px',
+                            height: '30px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            cursor: 'pointer',
+                            color: '#64748b',
+                          }}
+                        >
+                          <X size={15} />
+                        </button>
+                      </div>
+
+                      {/* Scrollable Content */}
+                      <div
+                        style={{
+                          flex: 1,
+                          overflowY: 'auto',
+                          padding: '22px 24px 30px',
+                          color: '#475569',
+                          fontWeight: 400,
+                          lineHeight: 1.62,
+                        }}
+                      >
+                        <h2 style={{ margin: '0 0 8px', fontSize: '19px', fontWeight: 600, color: '#0f172a', letterSpacing: '-0.01em' }}>
+                          Daily Attendance &amp; Break Rules
+                        </h2>
+                        <p style={{ margin: '0 0 18px', fontSize: '13.5px', color: '#64748b' }}>
+                          Attendance status ({mediumSpan('Present')}, {mediumSpan('Half-day')}, {mediumSpan('Absent')}) and net{' '}
+                          {mediumSpan('Working Hours')} are calculated dynamically from your live shift schedule, active{' '}
+                          {mediumSpan('Global Break Limit')}, punch timestamps, and actual break usage.
+                        </p>
+
+                        {/* Live Active Policy Snapshot */}
+                        <div
+                          style={{
+                            background: '#f8fafc',
+                            border: '1px solid #e2e8f0',
+                            borderRadius: '12px',
+                            padding: '14px 16px',
+                            marginBottom: '20px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '11.5px', fontWeight: 600, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '10px' }}>
+                            <Info size={14} color="#15803d" />
+                            <span>Active Company Configuration</span>
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px' }}>
+                            <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px 10px' }}>
+                              <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 500 }}>Total Break Limit</div>
+                              <div style={{ fontSize: '13.5px', color: '#0f172a', fontWeight: 600 }}>{reqInfo.breakLimitMins} mins / day</div>
+                            </div>
+                            <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px 10px' }}>
+                              <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 500 }}>Check-in Grace</div>
+                              <div style={{ fontSize: '13.5px', color: '#0f172a', fontWeight: 600 }}>{graceMins} mins late buffer</div>
+                            </div>
+                            <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '8px', padding: '8px 10px' }}>
+                              <div style={{ fontSize: '11px', color: '#166534', fontWeight: 500 }}>
+                                Present ({primaryShift ? `${primaryShift.name} · ${shiftDurationText}` : `${shiftDurationText} Shift`})
+                              </div>
+                              <div style={{ fontSize: '13.5px', color: '#15803d', fontWeight: 600 }}>&ge; {reqInfo.formatted}</div>
+                            </div>
+                            <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', padding: '8px 10px' }}>
+                              <div style={{ fontSize: '11px', color: '#92400e', fontWeight: 500 }}>
+                                Half-day ({primaryShift ? `${primaryShift.name} · ${shiftDurationText}` : `${shiftDurationText} Shift`})
+                              </div>
+                              <div style={{ fontSize: '13.5px', color: '#b45309', fontWeight: 600 }}>&ge; {reqInfo.halfDayFormatted}</div>
+                            </div>
+                          </div>
+                          <div style={{ marginTop: '8px', fontSize: '11.5px', color: '#64748b' }}>
+                            Check-in opens {mediumSpan(`${checkinBefore} mins`)} before shift start &middot; Checkout grace: {mediumSpan(`${checkoutGrace} mins`)}.
+                          </div>
+                        </div>
+
+                        {/* Section 1: Status Marking Logic */}
+                        <div style={{ marginBottom: '20px' }}>
+                          <h3 style={{ margin: '0 0 8px', fontSize: '14px', fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '7px' }}>
+                            <CheckCircle2 size={15} color="#15803d" />
+                            <span>1. Present, Half-day &amp; Absent Marking Logic</span>
+                          </h3>
+                          <div
+                            style={{
+                              background: '#eff6ff',
+                              border: '1px solid #bfdbfe',
+                              borderRadius: '8px',
+                              padding: '10px 12px',
+                              fontSize: '12.5px',
+                              color: '#1e3a8a',
+                              marginBottom: '10px',
+                            }}
+                          >
+                            <div>
+                              <span style={{ fontWeight: 600 }}>Required Present Hours</span> = Shift Duration ({shiftDurationText}) &minus; Total Break Limit ({reqInfo.breakLimitMins}m) = <span style={{ fontWeight: 600 }}>{reqInfo.formatted}</span>
+                            </div>
+                            <div>
+                              <span style={{ fontWeight: 600 }}>Minimum Half-day Hours</span> = Required Present Hours &divide; 2 = <span style={{ fontWeight: 600 }}>{reqInfo.halfDayFormatted}</span>
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '12.5px', color: '#475569' }}>
+                            <div style={{ padding: '9px 11px', borderRadius: '8px', background: '#f0fdf4', border: '1px solid #dcfce7' }}>
+                              <span style={{ fontWeight: 600, color: '#15803d' }}>PRESENT:</span> Employee checked out, took at least 1 break{reqInfo.breakLimitMins > 0 ? ' (since break limit > 0)' : ''}, and completed at least {mediumSpan(reqInfo.formatted)} net working hours{primaryShift ? ` on ${primaryShift.name}` : ''}.
+                            </div>
+                            <div style={{ padding: '9px 11px', borderRadius: '8px', background: '#fffbeb', border: '1px solid #fef3c7' }}>
+                              <span style={{ fontWeight: 600, color: '#b45309' }}>HALF-DAY:</span> Net working hours are between {mediumSpan(reqInfo.halfDayFormatted)} and {mediumSpan(`< ${reqInfo.formatted}`)}, <em>or</em> employee checked out without taking any break during the shift{reqInfo.breakLimitMins > 0 ? ' (when break limit > 0)' : ''}.
+                            </div>
+                            <div style={{ padding: '9px 11px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fee2e2' }}>
+                              <span style={{ fontWeight: 600, color: '#b91c1c' }}>ABSENT:</span> Net working hours are below {mediumSpan(reqInfo.halfDayFormatted)}, <em>or</em> the employee forgot to check out ({mediumSpan('Not Checkout')}).
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Section 2: Working Hours & Check-in Rules */}
+                        <div style={{ marginBottom: '20px' }}>
+                          <h3 style={{ margin: '0 0 8px', fontSize: '14px', fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '7px' }}>
+                            <Clock size={15} color="#0284c7" />
+                            <span>2. Working Hours &amp; Shift Timing Rules</span>
+                          </h3>
+                          <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12.5px', color: '#475569', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                            <li>
+                              {mediumSpan(`On-time / Grace Check-in (\u2264 ${graceMins}m after shift start):`)} Working hours start counting from your scheduled {mediumSpan('Shift Start Time')}.
+                            </li>
+                            <li>
+                              {mediumSpan(`Late Check-in (> ${graceMins}m after shift start):`)} Status is marked {mediumSpan('Late Check-in')} and working hours count from your actual {mediumSpan('Login Time')}.
+                            </li>
+                            <li>
+                              {mediumSpan('Shift End Cap:')} Checking out after scheduled {mediumSpan('Shift End Time')} caps working-hour calculation at Shift End Time.
+                            </li>
+                          </ul>
+                        </div>
+
+                        {/* Section 3: Break Deduction & Unused Break Credit */}
+                        <div style={{ marginBottom: '20px' }}>
+                          <h3 style={{ margin: '0 0 8px', fontSize: '14px', fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '7px' }}>
+                            <Coffee size={15} color="#d97706" />
+                            <span>3. Break Calculation &amp; Deduction Rules</span>
+                          </h3>
+                          <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12.5px', color: '#475569', display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                            <li>
+                              {mediumSpan('Allowed Breaks (Lunch, 1st & 2nd Refreshment):')} Deducted from shift duration within your {reqInfo.breakLimitMins}m daily limit; disabled breaks cannot be started.
+                            </li>
+                            <li>
+                              {mediumSpan('Unused Break Credited to Working Hours:')} Only the <em>actual break time taken</em> inside permitted windows is deducted. With your active {mediumSpan(`${reqInfo.breakLimitMins}m`)} limit on a {shiftDurationText} shift, taking {mediumSpan(`${unusedSampleBreak}m`)} leaves {mediumSpan(`${unusedBonusMins}m`)} unused, keeping your net working hours at {mediumSpan(formatMinutesToHm(unusedSampleNetMins))}.
+                            </li>
+                            <li>
+                              {mediumSpan('Exceeded Break Deduction:')} Ending a break past its scheduled window end (or exceeding its allowed duration) deducts {mediumSpan('Scheduled Window + Exceeded Minutes')} (for example, {exceededSampleBreak}m total deducted gives {formatMinutesToHm(exceededSampleNetMins)} on a {shiftDurationText} shift, marking Half-day).
+                            </li>
+                            <li>
+                              {mediumSpan('Non-Deducted Breaks:')} {mediumSpan('Other')} and {mediumSpan('Briefing/Meeting')} breaks remain included in Working Hours (0m deducted).
+                            </li>
+                          </ul>
+                        </div>
+
+                        {/* Section 4: Live Configured Shifts & Thresholds */}
+                        <div style={{ marginBottom: '20px' }}>
+                          <h3 style={{ margin: '0 0 8px', fontSize: '14px', fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '7px' }}>
+                            <AlertTriangle size={15} color="#7c3aed" />
+                            <span>4. Live Shift Schedules &amp; Break Splits ({reqInfo.breakLimitMins}m Limit)</span>
+                          </h3>
+                          <div style={{ border: '1px solid #e2e8f0', borderRadius: '10px', overflow: 'hidden' }}>
+                            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left' }}>
+                              <thead>
+                                <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', color: '#475569' }}>
+                                  <th style={{ padding: '8px 10px', fontWeight: 600 }}>Shift &amp; Timings</th>
+                                  <th style={{ padding: '8px 10px', fontWeight: 600 }}>Break Division</th>
+                                  <th style={{ padding: '8px 10px', fontWeight: 600 }}>Present (&ge;)</th>
+                                  <th style={{ padding: '8px 10px', fontWeight: 600 }}>Half-day (&ge;)</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {activeShifts.length > 0 ? activeShifts.map((shift, sIdx) => {
+                                  const sReq = getRequiredWorkingInfo(activeBreakLimit, shift);
+                                  return (
+                                    <tr
+                                      key={shift.type || shift._id || sIdx}
+                                      style={{
+                                        background: '#ffffff',
+                                        borderBottom: sIdx < activeShifts.length - 1 ? '1px solid #f1f5f9' : 'none',
+                                      }}
+                                    >
+                                      <td style={{ padding: '8px 10px', color: '#0f172a', verticalAlign: 'top' }}>
+                                        <div style={{ fontWeight: 500 }}>{shift.name || shift.type}</div>
+                                        <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                          {shift.startTime} &ndash; {shift.endTime} ({formatMinutesToHm(sReq.shiftTotalMins)})
+                                        </div>
+                                      </td>
+                                      <td style={{ padding: '8px 10px', color: '#475569', fontSize: '11.5px', verticalAlign: 'top' }}>
+                                        {formatBreakSummary(shift)}
+                                      </td>
+                                      <td style={{ padding: '8px 10px', color: '#15803d', fontWeight: 500, verticalAlign: 'top', whiteSpace: 'nowrap' }}>
+                                        {sReq.formatted}
+                                      </td>
+                                      <td style={{ padding: '8px 10px', color: '#b45309', fontWeight: 500, verticalAlign: 'top', whiteSpace: 'nowrap' }}>
+                                        {sReq.halfDayFormatted}
+                                      </td>
+                                    </tr>
+                                  );
+                                }) : (
+                                  <tr style={{ background: '#ffffff' }}>
+                                    <td style={{ padding: '8px 10px', color: '#0f172a' }}>Default Shift ({shiftDurationText})</td>
+                                    <td style={{ padding: '8px 10px', color: '#475569' }}>{reqInfo.breakLimitMins}m total limit</td>
+                                    <td style={{ padding: '8px 10px', color: '#15803d', fontWeight: 500 }}>{reqInfo.formatted}</td>
+                                    <td style={{ padding: '8px 10px', color: '#b45309', fontWeight: 500 }}>{reqInfo.halfDayFormatted}</td>
+                                  </tr>
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        {/* Section 5: Logout & Record Status Legend */}
+                        <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '16px' }}>
+                          <h4 style={{ margin: '0 0 10px', fontSize: '13.5px', fontWeight: 600, color: '#0f172a' }}>
+                            Logout &amp; Edit Status Legend
+                          </h4>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <span style={{
+                                alignSelf: 'flex-start',
+                                padding: '2px 8px',
+                                borderRadius: '20px',
+                                fontSize: '10px',
+                                fontWeight: 600,
+                                background: 'rgba(139,92,246,0.15)',
+                                color: '#8b5cf6',
+                              }}>
+                                Self Checkout
+                              </span>
+                              <span style={{ fontSize: '12px', color: '#64748b' }}>
+                                The employee checked out directly from their own system/device.
+                              </span>
+                            </div>
+
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', borderTop: '1px solid #f1f5f9', paddingTop: '8px' }}>
+                              <span style={{
+                                alignSelf: 'flex-start',
+                                padding: '2px 8px',
+                                borderRadius: '20px',
+                                fontSize: '10px',
+                                fontWeight: 600,
+                                background: 'rgba(14, 165, 233, 0.15)',
+                                color: '#0284c7',
+                                border: '1px solid rgba(14, 165, 233, 0.3)',
+                              }}>
+                                Checkout
+                              </span>
+                              <span style={{ fontSize: '12px', color: '#64748b' }}>
+                                Record entry was updated or closed by an HR/Admin user (click to view updater details).
+                              </span>
+                            </div>
+
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', borderTop: '1px solid #f1f5f9', paddingTop: '8px' }}>
+                              <span style={{
+                                alignSelf: 'flex-start',
+                                padding: '2px 8px',
+                                borderRadius: '20px',
+                                fontSize: '10px',
+                                fontWeight: 600,
+                                textTransform: 'uppercase',
+                                background: '#0f172a',
+                                color: '#ffffff',
+                              }}>
+                                Updated
+                              </span>
+                              <span style={{ fontSize: '12px', color: '#64748b' }}>
+                                This attendance record&apos;s status or timings were manually updated (click badge for reason &amp; history).
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </aside>
                   </div>
-                </div>
-              )}
+                );
+              })(), document.body)}
             </div>
           </div>
 

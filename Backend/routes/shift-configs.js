@@ -3,6 +3,7 @@ const router = express.Router();
 const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const ShiftConfig = require('../models/ShiftConfig');
+const AttendanceConfig = require('../models/AttendanceConfig');
 
 // Helper to provide default shift configs with full break windows
 const getDefaultConfigs = () => [
@@ -120,13 +121,92 @@ const canUpdateShifts = (req, res, next) => {
   return checkPermission(['employees', 'settings'], 'update')(req, res, next);
 };
 
+// Helper to calculate a break window duration in minutes
+const calculateBreakWindowDuration = (
+  disabled,
+  allowAnytime,
+  anytimeMinutes,
+  fallbackAnytime,
+  startStr,
+  endStr
+) => {
+  if (disabled) return 0;
+  if (allowAnytime) {
+    const parsed = parseInt(anytimeMinutes, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(240, parsed) : fallbackAnytime;
+  }
+  if (startStr && endStr) {
+    const sP = parseTimeString(startStr);
+    const eP = parseTimeString(endStr);
+    let dur = (eP.hours * 60 + eP.minutes) - (sP.hours * 60 + sP.minutes);
+    if (dur < 0) dur += 1440;
+    return dur;
+  }
+  return 0;
+};
+
 // Update shift configurations (bulk update)
 router.put('/bulk', auth, canUpdateShifts, async (req, res) => {
   try {
-    const { configs } = req.body;
+    const { configs, totalBreakLimit, enforceBreakLimit } = req.body;
 
     if (!Array.isArray(configs)) {
       return res.status(400).json({ message: 'Configs must be an array' });
+    }
+
+    if (enforceBreakLimit) {
+      let limit = Number(totalBreakLimit);
+      if (!Number.isFinite(limit) || limit < 0) {
+        const attendanceConfig = await AttendanceConfig.findOne({ isActive: true }).lean();
+        limit = Number(attendanceConfig?.totalBreakLimit ?? 60);
+      }
+      if (limit > 60) {
+        return res.status(400).json({ message: 'Total break limit cannot exceed 60 minutes' });
+      }
+      limit = Math.max(0, Math.min(60, limit));
+
+      const invalidShifts = [];
+      for (const item of configs) {
+        const lunchMins = calculateBreakWindowDuration(
+          Boolean(item.disableLunch),
+          Boolean(item.allowLunchAnytime),
+          item.lunchAnytimeMinutes,
+          30,
+          item.lunchStartTime || item.lunchTime,
+          item.lunchEndTime
+        );
+        const ref1Mins = calculateBreakWindowDuration(
+          Boolean(item.disableRefreshment1),
+          Boolean(item.allowRefreshment1Anytime),
+          item.refreshment1AnytimeMinutes,
+          15,
+          item.refreshment1StartTime,
+          item.refreshment1EndTime
+        );
+        const ref2Mins = calculateBreakWindowDuration(
+          Boolean(item.disableRefreshment2),
+          Boolean(item.allowRefreshment2Anytime),
+          item.refreshment2AnytimeMinutes,
+          15,
+          item.refreshment2StartTime,
+          item.refreshment2EndTime
+        );
+        const totalMins = lunchMins + ref1Mins + ref2Mins;
+        if (totalMins !== limit) {
+          const shiftName = item.name || item.type || 'Shift';
+          invalidShifts.push(
+            totalMins > limit
+              ? `${shiftName}: ${totalMins}/${limit} mins (+${totalMins - limit}m over limit)`
+              : `${shiftName}: ${totalMins}/${limit} mins (${limit - totalMins}m unsettled)`
+          );
+        }
+      }
+
+      if (invalidShifts.length > 0) {
+        return res.status(400).json({
+          message: `All shift break durations must equal the ${limit} min Total Break Limit before saving — ${invalidShifts.join(' | ')}`,
+        });
+      }
     }
 
     console.log('Updating shift configurations with dynamic break intervals:', configs);

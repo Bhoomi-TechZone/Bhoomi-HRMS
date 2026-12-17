@@ -42,8 +42,8 @@ router.put('/', auth, checkPermission('employees', 'update'), async (req, res) =
       return res.status(400).json({ message: 'Checkin window before must be a positive number of minutes' });
     }
 
-    if (totalBreakLimit !== undefined && (typeof totalBreakLimit !== 'number' || totalBreakLimit < 0)) {
-      return res.status(400).json({ message: 'Total break limit must be a positive number of minutes' });
+    if (totalBreakLimit !== undefined && (typeof totalBreakLimit !== 'number' || totalBreakLimit < 0 || totalBreakLimit > 60)) {
+      return res.status(400).json({ message: 'Total break limit must be between 0 and 60 minutes' });
     }
     if (checkoutGracePeriod !== undefined && (typeof checkoutGracePeriod !== 'number' || checkoutGracePeriod < 0)) {
       return res.status(400).json({ message: 'Checkout grace period must be a positive number of minutes' });

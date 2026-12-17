@@ -4,14 +4,20 @@ const auth = require('../middleware/auth');
 const Attendance = require('../models/Attendance');
 const Goal = require('../models/Goal');
 const { escapeRegex, sendErrorResponse } = require('../utils/errorResponse');
+const {
+  getRequiredWorkingInfo,
+  hasMetRequiredWorkingHours,
+  hasMetHalfDayWorkingHours,
+} = require('../utils/workingHours');
 const xlsx = require('xlsx');
 const { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType, AlignmentType } = require('docx');
 
-// Helper function to determine attendance status based on working hours (legacy)
-const calculateAttendanceStatus = (workingHours) => {
-  if (workingHours < 4) {
+// Helper function to determine attendance status based on working hours
+const calculateAttendanceStatus = (workingHours, requiredHours = 8.0, halfDayHours = requiredHours / 2) => {
+  const workedMins = Math.round((Number(workingHours) || 0) * 60);
+  if (workedMins < Math.round(halfDayHours * 60)) {
     return 'absent';
-  } else if (workingHours >= 4 && workingHours < 9) {
+  } else if (workedMins < Math.round(requiredHours * 60)) {
     return 'half-day';
   } else {
     return 'present';
@@ -197,11 +203,16 @@ const getCurrentShiftInfo = (employee, now = new Date()) => {
 
 // NEW ATTENDANCE STATUS LOGIC
 // - On check-in:  status = 'checked-in'
-// - On check-out: workingHours < 4 → absent
-//                 4 ≤ workingHours < 8 → half-day
-//                 workingHours ≥ 8 AND checked out → present
+// - Required net working hours = Shift Duration (default 9h) - Global Total Break Limit
+//   (e.g., 60m break -> Present ≥ 8h 00m, Half-day ≥ 4h 00m |
+//          45m break -> Present ≥ 8h 15m, Half-day ≥ 4h 08m |
+//          40m break -> Present ≥ 8h 20m, Half-day ≥ 4h 10m |
+//          30m break -> Present ≥ 8h 30m, Half-day ≥ 4h 15m)
+// - On check-out: workingHours < halfDayWorkingHours → absent
+//                 halfDayWorkingHours ≤ workingHours < requiredWorkingHours → half-day
+//                 workingHours ≥ requiredWorkingHours AND checked out → present
 // - Forgot to checkout (no logoutTime by end of day) → absent
-// - Only Lunch Break and Tea Break time is considered (Other breaks are fully ignored).
+// - Only Lunch Break and Refreshment/Tea Break time is considered (Other/Briefing breaks are ignored).
 // - Only the EXCEEDED portion of Lunch/Tea break is subtracted from working hours.
 
 /**
@@ -406,16 +417,22 @@ const calculateFinalAttendanceStatus = async (loginTime, logoutTime, breaks = []
   }
 
   const workingHours = calculateWorkingHours(loginTime, logoutTime, breaksArr, config, shiftEndTime, shiftStartTime, null, shiftConfig);
+  const reqInfo = getRequiredWorkingInfo({
+    totalBreakLimit: config.totalBreakLimit,
+    shiftStartTime,
+    shiftEndTime,
+    shiftConfig,
+  });
 
-  if (workingHours < 4) return 'absent';
+  if (!hasMetHalfDayWorkingHours(workingHours, reqInfo)) return 'absent';
 
-  // Requirement: If employee has not taken any break for the day, mark half-day
+  // Requirement: If breaks are enabled (limit > 0) and employee has not taken any break for the day, mark half-day
   const hasTakenBreak = breaksArr.length > 0;
-  if (!hasTakenBreak) {
+  if (reqInfo.breakLimitMins > 0 && !hasTakenBreak) {
     return 'half-day';
   }
 
-  if (workingHours < 8.0) return 'half-day';
+  if (!hasMetRequiredWorkingHours(workingHours, reqInfo)) return 'half-day';
   return 'present';
 };
 
@@ -427,9 +444,17 @@ router.get('/break-limits', auth, async (req, res) => {
     if (!config) {
       config = { totalBreakLimit: 60 };
     }
+    const limit = config.totalBreakLimit !== undefined ? config.totalBreakLimit : 60;
+    const reqInfo = getRequiredWorkingInfo({ totalBreakLimit: limit });
     res.json({
-      totalBreakLimit: config.totalBreakLimit,
+      totalBreakLimit: limit,
+      requiredWorkingHours: reqInfo.requiredWorkingHoursRounded,
+      requiredWorkingMinutes: reqInfo.requiredWorkingMins,
+      halfDayWorkingHours: reqInfo.halfDayWorkingHoursRounded,
+      halfDayWorkingMinutes: reqInfo.halfDayWorkingMins,
+      defaultShiftHours: 9,
       checkinWindowBefore: config.checkinWindowBefore !== undefined ? config.checkinWindowBefore : 15,
+      checkoutGracePeriod: config.checkoutGracePeriod !== undefined ? config.checkoutGracePeriod : 20,
       markLateAfter: config.markLateAfter !== undefined ? config.markLateAfter : 0.25
     });
   } catch (error) {
@@ -1325,9 +1350,14 @@ router.get('/export/excel', auth, async (req, res) => {
       const workbook = new ExcelJS.Workbook();
       const worksheet = workbook.addWorksheet(sheetTitle);
 
-      // Pre-fetch shift configs for all shift types
+      // Pre-fetch shift configs and active attendance break limit config
       const ShiftConfig = require('../models/ShiftConfig');
-      const shiftConfigs = await ShiftConfig.find({});
+      const AttendanceConfigModel = require('../models/AttendanceConfig');
+      const [shiftConfigs, activeAttendanceConfig] = await Promise.all([
+        ShiftConfig.find({}),
+        AttendanceConfigModel.findOne({ isActive: true }).lean()
+      ]);
+      const activeTotalBreakLimit = activeAttendanceConfig?.totalBreakLimit ?? 60;
       const shiftConfigMap = {};
       shiftConfigs.forEach(sc => { shiftConfigMap[sc.type] = sc; });
 
@@ -1447,9 +1477,15 @@ router.get('/export/excel', auth, async (req, res) => {
             } else if (st === 'absent' || st === 'not-checkout') {
               absentCount++;
             } else {
-              if (record.workingHours >= 8) {
+              const recReqInfo = getRequiredWorkingInfo({
+                totalBreakLimit: activeTotalBreakLimit,
+                shiftStartTime: record.shiftStartTime,
+                shiftEndTime: record.shiftEndTime,
+                shiftConfig,
+              });
+              if (hasMetRequiredWorkingHours(record.workingHours, recReqInfo)) {
                 presentCount++;
-              } else if (record.workingHours >= 4) {
+              } else if (hasMetHalfDayWorkingHours(record.workingHours, recReqInfo)) {
                 halfDayCount++;
               } else {
                 absentCount++;
@@ -1688,14 +1724,22 @@ router.get('/export/excel', auth, async (req, res) => {
               // If manually updated / edited or explicit present status
               if (record.editReason || record.method === 'hr-checkin' || record.logoutMethod === 'updated' || st === 'present') {
                 status = 'P';
-              } else if (record.workingHours >= 8) {
-                status = 'P';
-              } else if (record.workingHours >= 4) {
-                status = 'P/2';
-              } else if (record.workingHours > 0) {
-                status = 'POW';
               } else {
-                status = 'P';
+                const matReqInfo = getRequiredWorkingInfo({
+                  totalBreakLimit: activeTotalBreakLimit,
+                  shiftStartTime: record.shiftStartTime,
+                  shiftEndTime: record.shiftEndTime,
+                  shiftConfig,
+                });
+                if (hasMetRequiredWorkingHours(record.workingHours, matReqInfo)) {
+                  status = 'P';
+                } else if (hasMetHalfDayWorkingHours(record.workingHours, matReqInfo)) {
+                  status = 'P/2';
+                } else if (record.workingHours > 0) {
+                  status = 'POW';
+                } else {
+                  status = 'P';
+                }
               }
             } else {
               status = 'A';
@@ -1774,6 +1818,10 @@ router.get('/export/excel', auth, async (req, res) => {
         query.employee = req.user._id;
       }
 
+      const AttendanceConfigExport = require('../models/AttendanceConfig');
+      const exportAttConfig = await AttendanceConfigExport.findOne({ isActive: true }).lean();
+      const exportBreakLimit = exportAttConfig?.totalBreakLimit ?? 60;
+
       const attendance = await Attendance.find(query)
         .populate('employee', 'firstName lastName employeeId department designation')
         .sort({ date: -1 });
@@ -1815,10 +1863,17 @@ router.get('/export/excel', auth, async (req, res) => {
           displayStatus = 'Not Checkout';
         } else if (st === 'absent') {
           displayStatus = 'Absent';
-        } else if (workingHours >= 8) {
-          displayStatus = 'Present';
-        } else if (workingHours >= 4) {
-          displayStatus = 'Half-day';
+        } else {
+          const rowReqInfo = getRequiredWorkingInfo({
+            totalBreakLimit: exportBreakLimit,
+            shiftStartTime: record.shiftStartTime,
+            shiftEndTime: record.shiftEndTime,
+          });
+          if (hasMetRequiredWorkingHours(workingHours, rowReqInfo)) {
+            displayStatus = 'Present';
+          } else if (hasMetHalfDayWorkingHours(workingHours, rowReqInfo)) {
+            displayStatus = 'Half-day';
+          }
         }
 
         return {
@@ -2931,13 +2986,12 @@ router.post('/checkout', auth, async (req, res) => {
       });
     }
 
-    let config = { lunchBreakLimit: 30, teaBreakLimit: 15, checkoutGracePeriod: 20, markLateAfter: 0.25 };
+    let config = { totalBreakLimit: 60, checkoutGracePeriod: 20, markLateAfter: 0.25 };
     try {
       const AttendanceConfigModel = require('../models/AttendanceConfig');
       const dbConfig = await AttendanceConfigModel.findOne({ isActive: true });
       if (dbConfig) {
-        config.lunchBreakLimit = dbConfig.lunchBreakLimit;
-        config.teaBreakLimit = dbConfig.teaBreakLimit;
+        config.totalBreakLimit = dbConfig.totalBreakLimit !== undefined ? dbConfig.totalBreakLimit : 60;
         config.checkoutGracePeriod = dbConfig.checkoutGracePeriod !== undefined ? dbConfig.checkoutGracePeriod : 20;
         config.markLateAfter = dbConfig.markLateAfter !== undefined ? dbConfig.markLateAfter : 0.25;
       }
@@ -3091,7 +3145,13 @@ router.put('/update-status', auth, async (req, res) => {
 
         // If no manual status provided and logout time is also provided, calculate based on working hours
         if (!status && logoutTime) {
-          attendanceData.status = await calculateFinalAttendanceStatus(new Date(loginTime), new Date(logoutTime), []);
+          attendanceData.status = await calculateFinalAttendanceStatus(
+            new Date(loginTime),
+            new Date(logoutTime),
+            [],
+            attendanceData.shiftEndTime,
+            attendanceData.shiftStartTime
+          );
         }
       }
 
@@ -3214,13 +3274,12 @@ router.put('/update-status', auth, async (req, res) => {
           updateData.logoutTime = logoutDate;
         }
 
-        let wcConfig = { lunchBreakLimit: 30, teaBreakLimit: 15, markLateAfter: 0.25 };
+        let wcConfig = { totalBreakLimit: 60, markLateAfter: 0.25 };
         try {
           const AttendanceConfigModel = require('../models/AttendanceConfig');
           const dbConf = await AttendanceConfigModel.findOne({ isActive: true });
           if (dbConf) { 
-            wcConfig.lunchBreakLimit = dbConf.lunchBreakLimit; 
-            wcConfig.teaBreakLimit = dbConf.teaBreakLimit; 
+            wcConfig.totalBreakLimit = dbConf.totalBreakLimit !== undefined ? dbConf.totalBreakLimit : 60;
             wcConfig.markLateAfter = dbConf.markLateAfter !== undefined ? dbConf.markLateAfter : 0.25;
           }
         } catch (e) { console.warn('[update-status edit] Could not fetch AttendanceConfig:', e.message); }
@@ -3349,13 +3408,12 @@ router.put('/:id', auth, async (req, res) => {
       updateData.logoutTime = logoutTime;
       const attendance = await Attendance.findById(req.params.id).populate('employee');
       if (attendance && attendance.loginTime) {
-        let putConfig = { lunchBreakLimit: 30, teaBreakLimit: 15, markLateAfter: 0.25 };
+        let putConfig = { totalBreakLimit: 60, markLateAfter: 0.25 };
         try {
           const AttendanceConfigModel = require('../models/AttendanceConfig');
           const dbConf = await AttendanceConfigModel.findOne({ isActive: true });
           if (dbConf) { 
-            putConfig.lunchBreakLimit = dbConf.lunchBreakLimit; 
-            putConfig.teaBreakLimit = dbConf.teaBreakLimit; 
+            putConfig.totalBreakLimit = dbConf.totalBreakLimit !== undefined ? dbConf.totalBreakLimit : 60;
             putConfig.markLateAfter = dbConf.markLateAfter !== undefined ? dbConf.markLateAfter : 0.25;
           }
         } catch (e) { console.warn('[PUT /:id] Could not fetch AttendanceConfig:', e.message); }
@@ -3938,7 +3996,12 @@ router.get('/employee-details/:employeeId/export', auth, async (req, res) => {
     const ShiftConfig = require('../models/ShiftConfig');
     const shiftConfig = await ShiftConfig.findOne({ type: employee.shiftType || 'morning' });
     const weekoffDays = shiftConfig?.weekoff || 1;
-    const allShiftConfigs = await ShiftConfig.find({});
+    const AttendanceConfigReport = require('../models/AttendanceConfig');
+    const [allShiftConfigs, reportAttendanceConfig] = await Promise.all([
+      ShiftConfig.find({}),
+      AttendanceConfigReport.findOne({ isActive: true }).lean()
+    ]);
+    const reportBreakLimit = reportAttendanceConfig?.totalBreakLimit ?? 60;
 
     // Helper: format time to 12-hour AM/PM format (IST Timezone)
     const formatTime12hr = (timeVal) => {
@@ -4148,10 +4211,16 @@ router.get('/employee-details/:employeeId/export', auth, async (req, res) => {
           attStatus = st === 'not-checkout' ? 'Not Checkout' : 'Absent';
           absentCount++;
         } else {
-          if (att.workingHours >= 8) {
+          const reportReqInfo = getRequiredWorkingInfo({
+            totalBreakLimit: reportBreakLimit,
+            shiftStartTime: att.shiftStartTime,
+            shiftEndTime: att.shiftEndTime,
+            shiftConfig,
+          });
+          if (hasMetRequiredWorkingHours(att.workingHours, reportReqInfo)) {
             attStatus = 'Present';
             presentCount++;
-          } else if (att.workingHours >= 4) {
+          } else if (hasMetHalfDayWorkingHours(att.workingHours, reportReqInfo)) {
             attStatus = 'Half-day';
             halfDayCount++;
           } else {
@@ -4545,5 +4614,8 @@ router.get('/history/:id', auth, async (req, res) => {
     res.status(500).json({ message: 'Error fetching attendance history' });
   }
 });
+
+router.calculateWorkingHours = calculateWorkingHours;
+router.calculateFinalAttendanceStatus = calculateFinalAttendanceStatus;
 
 module.exports = router;
