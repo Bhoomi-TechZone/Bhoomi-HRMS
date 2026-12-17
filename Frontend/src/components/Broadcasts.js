@@ -5,9 +5,63 @@ import NotificationBell from './NotificationBell';
 import UserAvatar from './UserAvatar';
 import './Broadcasts.css';
 
+const ANNOUNCEMENT_CATEGORIES = [
+  'General',
+  'HR Policy',
+  'Shift & Timing',
+  'Event',
+  'Operations',
+  'Urgent Notice',
+];
+
+const INITIAL_ANNOUNCEMENT_FORM = {
+  title: '',
+  message: '',
+  priority: 'medium',
+  category: 'General',
+  sendInAppNotification: true,
+  sendEmailNotification: false,
+  allowComments: true,
+  attachmentFile: null,
+  existingAttachment: null,
+  removeAttachment: false,
+};
+
+const hasHtmlMarkup = (value) => /<\/?[a-z][\s\S]*>/i.test(String(value || ''));
+
+const stripAnnouncementHtml = (value) => {
+  const raw = String(value || '');
+  if (!raw) return '';
+  return raw
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6]|blockquote)>/gi, '\n')
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+};
+
+const sanitizeAnnouncementHtml = (value) => {
+  const raw = String(value || '');
+  if (!raw) return '';
+  return raw
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, '')
+    .replace(/<(iframe|object|embed|svg|form|input|button|meta|link)[\s\S]*?>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(iframe|object|embed|svg|form|input|button|meta|link)[^>]*\/?>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/href\s*=\s*(["'])\s*(?:javascript|data|vbscript):[^"']*\1/gi, 'href="#"');
+};
+
 const REACTION_OPTIONS = [
   { type: 'like', label: 'Like', color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe' },
-  { type: 'heart', label: 'Heart', color: '#e11d48', bg: '#fff1f2', border: '#fecdd3' },
+  { type: 'heart', label: 'Love', color: '#e11d48', bg: '#fff1f2', border: '#fecdd3' },
   { type: 'laugh', label: 'Haha', color: '#d97706', bg: '#fffbeb', border: '#fde68a' },
   { type: 'sad', label: 'Sad', color: '#0284c7', bg: '#f0f9ff', border: '#bae6fd' },
   { type: 'angry', label: 'Angry', color: '#dc2626', bg: '#fef2f2', border: '#fecaca' }
@@ -218,6 +272,34 @@ const getUserReactionType = (broadcast, currentUserId) => {
   return null;
 };
 
+const getReactorUsers = (broadcast) => {
+  if (!broadcast) return [];
+  const list = [];
+  const seen = new Set();
+
+  const pushUser = (rawUser) => {
+    if (!rawUser || typeof rawUser !== 'object') return;
+    const uid = String(rawUser._id || '');
+    if (!uid || seen.has(uid)) return;
+    if (!rawUser.firstName && !rawUser.lastName && !rawUser.profileImage) return;
+    seen.add(uid);
+    list.push(rawUser);
+  };
+
+  if (Array.isArray(broadcast.reactions)) {
+    for (let i = broadcast.reactions.length - 1; i >= 0; i -= 1) {
+      pushUser(broadcast.reactions[i]?.user);
+    }
+  }
+  if (Array.isArray(broadcast.likes)) {
+    for (let i = broadcast.likes.length - 1; i >= 0; i -= 1) {
+      pushUser(broadcast.likes[i]);
+    }
+  }
+
+  return list;
+};
+
 const getReactionSummary = (broadcast) => {
   const counts = { like: 0, heart: 0, laugh: 0, sad: 0, angry: 0 };
   if (broadcast?.reactionCounts) {
@@ -250,19 +332,15 @@ function Broadcasts() {
   const [commentsByBroadcast, setCommentsByBroadcast] = useState({});
   const [loadingComments, setLoadingComments] = useState({});
   const [postingComment, setPostingComment] = useState({});
+  const [mailingIds, setMailingIds] = useState({});
   const [adminView, setAdminView] = useState(false);
   const [allComments, setAllComments] = useState([]);
   const [commentStats, setCommentStats] = useState(null);
   const [editingBroadcast, setEditingBroadcast] = useState(null);
   const [showEditModal, setShowEditModal] = useState(false);
-  const [formData, setFormData] = useState({
-    title: '',
-    message: '',
-    priority: 'medium',
-    mediaType: null,
-    mediaFile: null,
-    mediaCaption: ''
-  });
+  const [formData, setFormData] = useState(INITIAL_ANNOUNCEMENT_FORM);
+  const [submitting, setSubmitting] = useState(false);
+  const attachmentInputRef = useRef(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
   const [departmentFilter, setDepartmentFilter] = useState('');
@@ -275,6 +353,7 @@ function Broadcasts() {
   const [viewPostBroadcast, setViewPostBroadcast] = useState(null);
   const [announcementPage, setAnnouncementPage] = useState(1);
   const announcementListRef = useRef(null);
+  const hydratedReactorsRef = useRef({});
   // Likers/Reactions modal state
   const [likersModal, setLikersModal] = useState({ open: false, likers: [], loading: false, broadcastTitle: '', activeFilter: 'all' });
 
@@ -310,7 +389,62 @@ function Broadcasts() {
         broadcastsData = [];
       }
       
-      setBroadcasts(broadcastsData);
+      // Merge any cached hydrated reactor profiles immediately to prevent count-only flicker
+      const mergedBroadcasts = broadcastsData.map((b) => {
+        if (getReactorUsers(b).length > 0) {
+          hydratedReactorsRef.current[b._id] = b.reactions;
+          return b;
+        }
+        const cachedReactions = hydratedReactorsRef.current[b._id];
+        if (Array.isArray(cachedReactions) && cachedReactions.length > 0) {
+          return { ...b, reactions: cachedReactions };
+        }
+        return b;
+      });
+
+      setBroadcasts(mergedBroadcasts);
+
+      // Hydrate reactor user profiles if backend response did not populate reactions/likes yet
+      const needsReactorHydration = mergedBroadcasts.filter(
+        (b) => getReactionSummary(b).total > 0 && getReactorUsers(b).length === 0
+      );
+      if (needsReactorHydration.length > 0) {
+        Promise.all(
+          needsReactorHydration.map(async (b) => {
+            try {
+              const likesRes = await api.get(`/broadcasts/${b._id}/likes`);
+              const likers = Array.isArray(likesRes.data) ? likesRes.data : [];
+              return { id: b._id, likers };
+            } catch (_) {
+              return { id: b._id, likers: [] };
+            }
+          })
+        ).then((hydrated) => {
+          const map = new Map(hydrated.filter((h) => h.likers.length > 0).map((h) => [h.id, h.likers]));
+          if (map.size === 0) return;
+          setBroadcasts((prev) =>
+            prev.map((item) => {
+              const likers = map.get(item._id);
+              if (!likers) return item;
+              const populatedReactions = likers.map((u) => ({
+                user: {
+                  _id: u._id,
+                  firstName: u.firstName || '',
+                  lastName: u.lastName || '',
+                  profileImage: u.profileImage || '',
+                },
+                type: u.reactionType || 'like',
+              }));
+              hydratedReactorsRef.current[item._id] = populatedReactions;
+              return {
+                ...item,
+                reactions: populatedReactions,
+                likes: likers,
+              };
+            })
+          );
+        });
+      }
 
       // Mark all broadcasts as viewed (only for regular view)
       if (!adminView) {
@@ -349,17 +483,16 @@ function Broadcasts() {
   }, []);
 
   useEffect(() => {
-    fetchBroadcasts();
     if (isAdmin()) {
       fetchCommentStats();
     }
-  }, [fetchBroadcasts, isAdmin, fetchCommentStats]);
+  }, [isAdmin, fetchCommentStats]);
 
   useEffect(() => {
     if (adminView && isAdmin()) {
       fetchAllComments();
     }
-    fetchBroadcasts(); // Refetch broadcasts when switching views
+    fetchBroadcasts(); // Fetches on mount and whenever switching admin/feed views
   }, [adminView, fetchBroadcasts, isAdmin, fetchAllComments]);
 
   useEffect(() => {
@@ -373,48 +506,114 @@ function Broadcasts() {
     return () => document.removeEventListener('click', handleClickOutside);
   }, [openMenuId, openPinnedMenuId]);
 
+  const handleOpenCreateModal = () => {
+    setFormData(INITIAL_ANNOUNCEMENT_FORM);
+    setShowModal(true);
+  };
+
+  const buildAnnouncementFormData = () => {
+    const fd = new FormData();
+    fd.append('title', formData.title.trim());
+    fd.append('message', formData.message.trim());
+    fd.append('priority', formData.priority);
+    fd.append('category', formData.category || 'General');
+    fd.append('targetRoles', JSON.stringify(['ALL']));
+    fd.append('targetDepartments', JSON.stringify(['ALL']));
+    fd.append('sendInAppNotification', String(Boolean(formData.sendInAppNotification)));
+    fd.append('sendEmailNotification', String(Boolean(formData.sendEmailNotification)));
+    fd.append('allowComments', String(Boolean(formData.allowComments)));
+    if (formData.attachmentFile) {
+      fd.append('attachment', formData.attachmentFile);
+    }
+    if (formData.removeAttachment) {
+      fd.append('removeAttachment', 'true');
+    }
+    return fd;
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!formData.title.trim()) {
+      alert('Announcement title is required.');
+      return;
+    }
+    if (!formData.message.trim()) {
+      alert('Announcement details are required.');
+      return;
+    }
+    setSubmitting(true);
     try {
-      await api.post('/broadcasts', formData);
+      const payload = buildAnnouncementFormData();
+      await api.post('/broadcasts', payload);
       setShowModal(false);
-      setFormData({ title: '', message: '', priority: 'medium' });
+      setFormData(INITIAL_ANNOUNCEMENT_FORM);
       fetchBroadcasts();
     } catch (error) {
-      alert('Error creating broadcast');
+      alert(error.response?.data?.message || 'Error creating broadcast');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleEdit = (broadcast) => {
     setEditingBroadcast(broadcast);
+    const editableMessage = hasHtmlMarkup(broadcast.message)
+      ? stripAnnouncementHtml(broadcast.message)
+      : (broadcast.message || '');
     setFormData({
-      title: broadcast.title,
-      message: broadcast.message,
-      priority: broadcast.priority,
-      mediaType: null,
-      mediaFile: null,
-      mediaCaption: ''
+      title: broadcast.title || '',
+      message: editableMessage,
+      priority: broadcast.priority || 'medium',
+      category: broadcast.category || 'General',
+      sendInAppNotification: broadcast.sendInAppNotification !== undefined ? broadcast.sendInAppNotification : true,
+      sendEmailNotification: Boolean(broadcast.sendEmailNotification),
+      allowComments: broadcast.allowComments !== undefined ? broadcast.allowComments : true,
+      attachmentFile: null,
+      existingAttachment: broadcast.attachment?.filename ? broadcast.attachment : null,
+      removeAttachment: false,
     });
     setShowEditModal(true);
   };
 
   const handleUpdate = async (e) => {
     e.preventDefault();
+    if (!formData.title.trim()) {
+      alert('Announcement title is required.');
+      return;
+    }
+    if (!formData.message.trim()) {
+      alert('Announcement details are required.');
+      return;
+    }
+    setSubmitting(true);
     try {
-      const updatePayload = {
-        title: formData.title,
-        message: formData.message,
-        priority: formData.priority
-      };
-      
-      await api.put(`/broadcasts/${editingBroadcast._id}`, updatePayload);
-      
+      const payload = buildAnnouncementFormData();
+      await api.put(`/broadcasts/${editingBroadcast._id}`, payload);
       setShowEditModal(false);
       setEditingBroadcast(null);
-      setFormData({ title: '', message: '', priority: 'medium', mediaType: null, mediaFile: null, mediaCaption: '' });
+      setFormData(INITIAL_ANNOUNCEMENT_FORM);
       fetchBroadcasts();
     } catch (error) {
-      alert('Error updating broadcast');
+      alert(error.response?.data?.message || 'Error updating broadcast');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (broadcast) => {
+    if (!broadcast?._id || !broadcast?.attachment?.filename) return;
+    try {
+      const response = await api.get(`/broadcasts/${broadcast._id}/attachment`, { responseType: 'blob' });
+      const blobUrl = window.URL.createObjectURL(new Blob([response.data], { type: broadcast.attachment.mimetype || 'application/octet-stream' }));
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.setAttribute('download', broadcast.attachment.filename);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(blobUrl);
+    } catch (error) {
+      alert('Unable to download attachment right now.');
     }
   };
 
@@ -462,7 +661,17 @@ function Broadcasts() {
     }
   };
 
+  const getEngagementDisabledLabel = (broadcast) => {
+    const actor = broadcast?.engagementDisabledBy || broadcast?.createdBy;
+    const username = [actor?.firstName, actor?.lastName].filter(Boolean).join(' ').trim() || 'Admin';
+    return `${username} turned off comments and reacts`;
+  };
+
   const handleAddComment = async (broadcastId) => {
+    const targetBroadcast = broadcasts.find(b => b._id === broadcastId);
+    if (targetBroadcast?.allowComments === false) {
+      return;
+    }
     const comment = commentText[broadcastId]?.trim();
     if (!comment) {
       alert('Comment cannot be empty');
@@ -576,6 +785,9 @@ function Broadcasts() {
   const handleReaction = async (broadcastId, explicitType = null) => {
     const currentUserId = user?._id || user?.id;
     const targetBroadcast = broadcasts.find(b => b._id === broadcastId);
+    if (targetBroadcast?.allowComments === false) {
+      return;
+    }
     const currentType = getUserReactionType(targetBroadcast, currentUserId);
 
     // Determine next reaction type
@@ -607,7 +819,13 @@ function Broadcasts() {
           : (b.likes || []).map(id => ({ user: id, type: 'like' }));
 
         const filtered = existingReactions.filter(r => String(r?.user?._id || r?.user || '') !== uidStr);
-        const updatedReactions = nextType ? [...filtered, { user: currentUserId, type: nextType }] : filtered;
+        const optimisticUser = {
+          _id: currentUserId,
+          firstName: user?.firstName || '',
+          lastName: user?.lastName || '',
+          profileImage: user?.profileImage || ''
+        };
+        const updatedReactions = nextType ? [...filtered, { user: optimisticUser, type: nextType }] : filtered;
         const nextCounts = { like: 0, heart: 0, laugh: 0, sad: 0, angry: 0 };
         updatedReactions.forEach(r => {
           if (r?.type && nextCounts[r.type] !== undefined) nextCounts[r.type] += 1;
@@ -624,16 +842,37 @@ function Broadcasts() {
 
       const res = await api.post(`/broadcasts/${broadcastId}/react`, explicitType ? { type: explicitType } : {});
       if (res.data) {
-        setBroadcasts(prev => prev.map(b =>
-          b._id === broadcastId
-            ? {
-                ...b,
-                reactions: res.data.reactions ?? b.reactions,
-                reactionCounts: res.data.reactionCounts ?? b.reactionCounts,
-                likesCount: res.data.likesCount ?? b.likesCount
-              }
-            : b
-        ));
+        setBroadcasts(prev => prev.map(b => {
+          if (b._id !== broadcastId) return b;
+          const knownUsers = new Map();
+          (b.reactions || []).forEach(r => {
+            if (r?.user && typeof r.user === 'object' && r.user._id) {
+              knownUsers.set(String(r.user._id), r.user);
+            }
+          });
+          if (currentUserId) {
+            knownUsers.set(String(currentUserId), {
+              _id: currentUserId,
+              firstName: user?.firstName || '',
+              lastName: user?.lastName || '',
+              profileImage: user?.profileImage || ''
+            });
+          }
+          const mergedReactions = Array.isArray(res.data.reactions)
+            ? res.data.reactions.map(r => {
+                if (r?.user && typeof r.user === 'object') return r;
+                const uid = String(r?.user || '');
+                return { ...r, user: knownUsers.get(uid) || r.user };
+              })
+            : b.reactions;
+          hydratedReactorsRef.current[broadcastId] = mergedReactions;
+          return {
+            ...b,
+            reactions: mergedReactions,
+            reactionCounts: res.data.reactionCounts ?? b.reactionCounts,
+            likesCount: res.data.likesCount ?? b.likesCount
+          };
+        }));
       }
     } catch (error) {
       console.error('Error adding reaction:', error);
@@ -654,6 +893,48 @@ function Broadcasts() {
   const renderReactionStats = (broadcast) => {
     const { activeReactions, total } = getReactionSummary(broadcast);
     const currentUserReaction = getUserReactionType(broadcast, user?._id || user?.id);
+    const reactors = getReactorUsers(broadcast);
+    const leadUser = reactors[0];
+    const secondUser = reactors[1];
+    const leadName = leadUser ? `${leadUser.firstName || ''} ${leadUser.lastName || ''}`.trim() : '';
+    const secondName = secondUser ? `${secondUser.firstName || ''} ${secondUser.lastName || ''}`.trim() : '';
+    const othersCount = Math.max(0, total - 1);
+
+    const renderInstaReactionText = () => {
+      if (total === 0) {
+        return <span className="stat-reaction-copy">0</span>;
+      }
+      if (!leadName) {
+        return (
+          <span className="stat-reaction-copy">
+            <strong className="stat-reaction-strong">{total.toLocaleString('en-IN')}</strong>
+          </span>
+        );
+      }
+      if (total === 1) {
+        return (
+          <span className="stat-reaction-copy">
+            <strong className="stat-reaction-strong">{leadName}</strong>
+          </span>
+        );
+      }
+      if (total === 2 && secondName) {
+        return (
+          <span className="stat-reaction-copy">
+            <strong className="stat-reaction-strong">{leadName}</strong> and{' '}
+            <strong className="stat-reaction-strong">{secondName}</strong>
+          </span>
+        );
+      }
+      return (
+        <span className="stat-reaction-copy">
+          <strong className="stat-reaction-strong">{leadName}</strong> and{' '}
+          <strong className="stat-reaction-strong">
+            {othersCount.toLocaleString('en-IN')} {othersCount === 1 ? 'other' : 'others'}
+          </strong>
+        </span>
+      );
+    };
 
     return (
       <span
@@ -662,21 +943,34 @@ function Broadcasts() {
         onClick={() => total > 0 && handleShowLikers(broadcast._id, broadcast.title)}
         title={total > 0 ? 'See all reactions' : ''}
       >
-        {activeReactions.length > 0 ? (
+        {total > 0 && activeReactions.length > 0 ? (
           <span className="stat-emoji-stack" aria-hidden="true">
             {activeReactions.slice(0, 3).map((r, idx) => (
-              <span key={r.type} className="stat-emoji-chip" style={{ zIndex: 5 - idx }}>
+              <span key={r.type} className="stat-emoji-chip" style={{ zIndex: 8 - idx }}>
                 <ReactionIcon type={r.type} size={17} />
               </span>
             ))}
           </span>
-        ) : (
+        ) : total === 0 ? (
           <svg width="13" height="13" viewBox="0 0 24 24" fill={currentUserReaction ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2">
             <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14z"/>
             <path d="M7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/>
           </svg>
+        ) : null}
+        {total > 0 && reactors.length > 0 && (
+          <span className="stat-avatar-stack" aria-hidden="true">
+            {reactors.slice(0, 3).map((reactor, idx) => (
+              <UserAvatar
+                key={reactor._id || idx}
+                user={reactor}
+                size={21}
+                className="stat-avatar-item"
+                style={{ zIndex: 6 - idx }}
+              />
+            ))}
+          </span>
         )}
-        <span>{total} {total === 1 ? 'Reaction' : 'Reactions'}</span>
+        {renderInstaReactionText()}
       </span>
     );
   };
@@ -743,7 +1037,7 @@ function Broadcasts() {
             )}
             {activeOpt ? (
               <span className="react-btn-emoji">
-                <ReactionIcon type={activeOpt.type} size={15} />
+                <ReactionIcon type={activeOpt.type} size={18} />
               </span>
             ) : (
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
@@ -751,13 +1045,24 @@ function Broadcasts() {
               </svg>
             )}
           </span>
-          <span>{activeOpt ? activeOpt.label : 'React'}</span>
+          <span className={activeOpt ? 'react-btn-label--reacted' : undefined}>{activeOpt ? activeOpt.label : 'React'}</span>
         </button>
       </div>
     );
   };
 
   const renderCommentsPanel = (broadcast, isFullPage = false) => {
+    if (broadcast?.allowComments === false) {
+      return (
+        <div className="bc-comments-locked-banner">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          <span>{getEngagementDisabledLabel(broadcast)}</span>
+        </div>
+      );
+    }
     const commentsList = commentsByBroadcast[broadcast._id] || broadcast.comments || [];
     const totalCount = commentsByBroadcast[broadcast._id]?.length ?? broadcast.comments?.length ?? broadcast.commentsCount ?? 0;
     const isLoadingList = Boolean(loadingComments[broadcast._id]);
@@ -845,12 +1150,26 @@ function Broadcasts() {
     );
   };
 
-  const handleShare = async (broadcastId) => {
+  const handleShare = async (broadcastOrId) => {
+    const broadcastObj = typeof broadcastOrId === 'object' ? broadcastOrId : broadcasts.find(b => b._id === broadcastOrId);
+    const broadcastId = broadcastObj?._id || broadcastOrId;
+    if (!broadcastId || mailingIds[broadcastId]) return;
+
+    const titleText = broadcastObj?.title ? `"${broadcastObj.title}"` : 'this announcement';
+    if (!window.confirm(`Send ${titleText} via email to all active employees?`)) {
+      return;
+    }
+
+    setMailingIds(prev => ({ ...prev, [broadcastId]: true }));
     try {
-      await api.post(`/broadcasts/${broadcastId}/share`);
+      const response = await api.post(`/broadcasts/${broadcastId}/share`);
+      alert(response.data?.message || 'Announcement email sent to all active employees.');
       fetchBroadcasts();
     } catch (error) {
-      console.error('Error sharing broadcast:', error);
+      console.error('Error sending announcement email:', error);
+      alert(error.response?.data?.message || 'Unable to send announcement emails right now. Please try again.');
+    } finally {
+      setMailingIds(prev => ({ ...prev, [broadcastId]: false }));
     }
   };
 
@@ -866,8 +1185,9 @@ function Broadcasts() {
 
   const filteredBroadcasts = broadcasts.filter(b => {
     const creatorName = `${b.createdBy?.firstName || ''} ${b.createdBy?.lastName || ''}`.toLowerCase();
+    const plainMessage = stripAnnouncementHtml(b.message).toLowerCase();
     const matchesSearch = b.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      b.message.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      plainMessage.includes(searchTerm.toLowerCase()) ||
       creatorName.includes(searchTerm.toLowerCase());
     const matchesPriority = priorityFilter ? b.priority === priorityFilter : true;
 
@@ -984,7 +1304,7 @@ function Broadcasts() {
               onChange={(e) => setSearchTerm(e.target.value)}
             />
             <div className="create-actions">
-              <button className="btn-generate" onClick={() => setShowModal(true)}>
+              <button className="btn-generate" onClick={handleOpenCreateModal}>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <rect x="3" y="3" width="7" height="7" rx="1"/>
                   <rect x="14" y="3" width="7" height="7" rx="1"/>
@@ -1124,7 +1444,27 @@ function Broadcasts() {
               {/* Post Content */}
               <div className="post-content">
                 <h3 className="post-title">{broadcast.title}</h3>
-                <p className="post-message">{broadcast.message}</p>
+                {hasHtmlMarkup(broadcast.message) ? (
+                  <div
+                    className="post-message post-message--rich"
+                    dangerouslySetInnerHTML={{ __html: sanitizeAnnouncementHtml(broadcast.message) }}
+                  />
+                ) : (
+                  <p className="post-message">{broadcast.message}</p>
+                )}
+                {broadcast.attachment?.filename && (
+                  <button
+                    type="button"
+                    className="bc-attachment-chip"
+                    onClick={() => handleDownloadAttachment(broadcast)}
+                    title={`Download ${broadcast.attachment.filename}`}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                    </svg>
+                    <span>{broadcast.attachment.filename}</span>
+                  </button>
+                )}
               </div>
 
               {/* Post Stats */}
@@ -1132,45 +1472,62 @@ function Broadcasts() {
                 {renderReactionStats(broadcast)}
                 <span
                   className="stat-engagement"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => handleToggleComments(broadcast._id)}
+                  style={{ cursor: broadcast.allowComments === false ? 'default' : 'pointer' }}
+                  onClick={() => broadcast.allowComments !== false && handleToggleComments(broadcast._id)}
                 >
                   {commentsByBroadcast[broadcast._id]?.length ?? broadcast.comments?.length ?? broadcast.commentsCount ?? 0} {(commentsByBroadcast[broadcast._id]?.length ?? broadcast.comments?.length ?? broadcast.commentsCount ?? 0) === 1 ? 'Comment' : 'Comments'}
                 </span>
               </div>
 
               {/* Post Actions */}
-              <div className="post-actions">
-                {renderReactControl(broadcast, 'feed')}
-                <button className="action-btn" onClick={() => handleToggleComments(broadcast._id)}>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-                  </svg>
-                  <span>Comment</span>
-                </button>
-                {canUpdate && (
-                  <button className="action-btn" onClick={() => handleShare(broadcast._id)}>
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                      <circle cx="18" cy="5" r="3"/>
-                      <circle cx="6" cy="12" r="3"/>
-                      <circle cx="18" cy="19" r="3"/>
-                      <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/>
-                      <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+              <div className={`post-actions${broadcast.allowComments === false ? ' post-actions--locked' : ''}`}>
+                {broadcast.allowComments === false ? (
+                  <span className="bc-engagement-locked">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+                      <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
                     </svg>
-                    <span>Mail</span>
-                  </button>
+                    <span>{getEngagementDisabledLabel(broadcast)}</span>
+                  </span>
+                ) : (
+                  <>
+                    {renderReactControl(broadcast, 'feed')}
+                    <button className="action-btn" onClick={() => handleToggleComments(broadcast._id)}>
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                      </svg>
+                      <span>Comment</span>
+                    </button>
+                  </>
                 )}
-                <button className="action-btn" onClick={() => handleOpenViewPost(broadcast)}>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-                    <polyline points="14 2 14 8 20 8"/>
-                  </svg>
-                  <span>View Full Post</span>
-                </button>
+                <div className={broadcast.allowComments === false ? 'post-actions-trailing' : 'post-actions-inline'}>
+                  {canUpdate && (
+                    <button
+                      type="button"
+                      className="action-btn"
+                      onClick={() => handleShare(broadcast)}
+                      disabled={Boolean(mailingIds[broadcast._id])}
+                      title="Send this announcement via email to all active employees"
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                        <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/>
+                        <polyline points="22,6 12,13 2,6"/>
+                      </svg>
+                      <span>{mailingIds[broadcast._id] ? 'Sending...' : 'Mail'}</span>
+                    </button>
+                  )}
+                  <button className="action-btn" onClick={() => handleOpenViewPost(broadcast)}>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                      <polyline points="14 2 14 8 20 8"/>
+                    </svg>
+                    <span>View Full Post</span>
+                  </button>
+                </div>
               </div>
 
               {/* Fade-in / Fade-out one-by-one posted comments preview when comment box is collapsed */}
-              {expandedBroadcastId !== broadcast._id && (commentsByBroadcast[broadcast._id] || broadcast.comments)?.length > 0 && (
+              {broadcast.allowComments !== false && expandedBroadcastId !== broadcast._id && (commentsByBroadcast[broadcast._id] || broadcast.comments)?.length > 0 && (
                 <CommentTicker
                   comments={commentsByBroadcast[broadcast._id] || broadcast.comments}
                   onOpen={() => handleToggleComments(broadcast._id)}
@@ -1178,7 +1535,7 @@ function Broadcasts() {
               )}
 
               {/* Comments Section (Simple when opened) */}
-              {expandedBroadcastId === broadcast._id && renderCommentsPanel(broadcast, false)}
+              {broadcast.allowComments !== false && expandedBroadcastId === broadcast._id && renderCommentsPanel(broadcast, false)}
             </div>
             ))
           )}
@@ -1270,7 +1627,7 @@ function Broadcasts() {
                   {pin.priority ? pin.priority.charAt(0).toUpperCase() + pin.priority.slice(1) : 'Medium'}
                 </div>
                 <p className="pinned-title">{pin.title}</p>
-                <p className="pinned-preview">{pin.message.substring(0, 60)}...</p>
+                <p className="pinned-preview">{stripAnnouncementHtml(pin.message).substring(0, 65)}{stripAnnouncementHtml(pin.message).length > 65 ? '...' : ''}</p>
                 <button className="btn-view-post" onClick={() => handleOpenViewPost(pin)} onMouseEnter={(e) => { e.currentTarget.style.color = '#1f2937'; }} onMouseLeave={(e) => { e.currentTarget.style.color = '#6b7280'; }}>
                   <span>View post &rarr;</span>
                 </button>
@@ -1314,7 +1671,27 @@ function Broadcasts() {
                 {/* Content */}
                 <div className="vp-card-body">
                   <h2 className="vp-title">{livePost.title}</h2>
-                  <p className="vp-message">{livePost.message}</p>
+                  {hasHtmlMarkup(livePost.message) ? (
+                    <div
+                      className="vp-message post-message--rich"
+                      dangerouslySetInnerHTML={{ __html: sanitizeAnnouncementHtml(livePost.message) }}
+                    />
+                  ) : (
+                    <p className="vp-message">{livePost.message}</p>
+                  )}
+                  {livePost.attachment?.filename && (
+                    <button
+                      type="button"
+                      className="bc-attachment-chip"
+                      style={{ marginTop: 12 }}
+                      onClick={() => handleDownloadAttachment(livePost)}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                      </svg>
+                      <span>{livePost.attachment.filename}</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Stats */}
@@ -1325,9 +1702,34 @@ function Broadcasts() {
                   </span>
                 </div>
 
-                {/* Like Action */}
-                <div className="post-actions" style={{ paddingTop: '8px', paddingBottom: '4px', borderTop: '1px solid #f1f5f9' }}>
-                  {renderReactControl(livePost, 'vp')}
+                {/* Like & Mail Actions */}
+                <div className={`post-actions${livePost.allowComments === false ? ' post-actions--locked' : ''}`} style={{ paddingTop: '8px', paddingBottom: '4px', borderTop: '1px solid #f1f5f9' }}>
+                  {livePost.allowComments === false ? (
+                    <span className="bc-engagement-locked">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                      </svg>
+                      <span>{getEngagementDisabledLabel(livePost)}</span>
+                    </span>
+                  ) : (
+                    renderReactControl(livePost, 'vp')
+                  )}
+                  {canUpdate && (
+                    <button
+                      type="button"
+                      className={`action-btn${livePost.allowComments === false ? ' post-actions-trailing' : ''}`}
+                      onClick={() => handleShare(livePost)}
+                      disabled={Boolean(mailingIds[livePost._id])}
+                      title="Send this announcement via email to all active employees"
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                        <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/>
+                        <polyline points="22,6 12,13 2,6"/>
+                      </svg>
+                      <span>{mailingIds[livePost._id] ? 'Sending...' : 'Mail'}</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Comments */}
@@ -1389,144 +1791,206 @@ function Broadcasts() {
         );
       })()}
 
-      {/* Create Broadcast Modal */}
-      {showModal && (
-        <div className="modal-overlay" onClick={() => setShowModal(false)}>
-          <div className="bc-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="bc-modal-header">
-              <div className="bc-modal-title-wrap">
-                <div className="bc-modal-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
-                  </svg>
-                </div>
+      {/* Create / Edit Announcement Composer Modal */}
+      {(showModal || showEditModal) && (() => {
+        const isEdit = showEditModal;
+        const closeModal = () => {
+          if (isEdit) {
+            setShowEditModal(false);
+            setEditingBroadcast(null);
+          } else {
+            setShowModal(false);
+          }
+          setFormData(INITIAL_ANNOUNCEMENT_FORM);
+        };
+        const selectedFileName = formData.attachmentFile?.name || (!formData.removeAttachment ? formData.existingAttachment?.filename : '');
+        return (
+          <div className="modal-overlay bc-modal-overlay" onClick={closeModal}>
+            <div className="bc-modal bc-pro-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="bc-pro-header">
                 <div>
-                  <h2 className="bc-modal-title">New Announcement</h2>
-                  <p className="bc-modal-subtitle">Fill in the details to broadcast</p>
+                  <h2 className="bc-pro-heading">{isEdit ? 'Edit Announcement' : 'Add Announcement'}</h2>
+                  <p className="bc-pro-subheading">
+                    {isEdit
+                      ? 'Update announcement details, audience, schedule, or attachments'
+                      : 'Compose and publish a formatted announcement across your organization'}
+                  </p>
                 </div>
+                <button type="button" className="bc-modal-close" onClick={closeModal} aria-label="Close">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+                    <line x1="18" y1="6" x2="6" y2="18"/>
+                    <line x1="6" y1="6" x2="18" y2="18"/>
+                  </svg>
+                </button>
               </div>
-              <button className="bc-modal-close" onClick={() => setShowModal(false)}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <line x1="18" y1="6" x2="6" y2="18"/>
-                  <line x1="6" y1="6" x2="18" y2="18"/>
-                </svg>
-              </button>
-            </div>
-            <form onSubmit={handleSubmit}>
-              <div className="bc-modal-body">
-                <div className="bc-priority-tabs">
-                  {['low', 'medium', 'high'].map(p => (
-                    <button
-                      key={p}
-                      type="button"
-                      className={`bc-tab-btn${formData.priority === p ? ' bc-tab-active' : ''}`}
-                      onClick={() => setFormData({ ...formData, priority: p })}
-                    >
-                      {p.charAt(0).toUpperCase() + p.slice(1)}
-                    </button>
-                  ))}
-                </div>
-                <div className="bc-form-group">
-                  <label className="bc-label">Announcement Title<span className="bc-label-required">*</span></label>
-                  <input
-                    type="text"
-                    className="bc-input"
-                    placeholder="Enter Title"
-                    value={formData.title}
-                    onChange={(e) => setFormData({ ...formData, title: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="bc-form-group">
-                  <label className="bc-label">Message<span className="bc-label-required">*</span></label>
-                  <textarea
-                    className="bc-input bc-textarea"
-                    rows="4"
-                    placeholder="Add Message..."
-                    value={formData.message}
-                    onChange={(e) => setFormData({ ...formData, message: e.target.value })}
-                    required
-                  ></textarea>
-                </div>
-              </div>
-              <div className="bc-modal-footer">
-                <button type="button" className="bc-btn-cancel" onClick={() => setShowModal(false)}>Cancel</button>
-                <button type="submit" className="bc-btn-submit">Post Announcement</button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
-      {/* Edit Broadcast Modal */}
-      {showEditModal && (
-        <div className="modal-overlay" onClick={() => { setShowEditModal(false); setEditingBroadcast(null); }}>
-          <div className="bc-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="bc-modal-header">
-              <div className="bc-modal-title-wrap">
-                <div className="bc-modal-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-                  </svg>
+              <form className="bc-modal-form" onSubmit={isEdit ? handleUpdate : handleSubmit}>
+                <div className="bc-pro-body">
+                  {/* Row 1: Priority & Category */}
+                  <div className="bc-pro-grid">
+                    <div className="bc-pro-field">
+                      <label className="bc-pro-label">Priority</label>
+                      <div className="bc-priority-tabs bc-priority-tabs--pro" role="radiogroup" aria-label="Announcement priority">
+                        {[
+                          { key: 'low', label: 'Low' },
+                          { key: 'medium', label: 'Medium' },
+                          { key: 'high', label: 'High' },
+                        ].map((p) => (
+                          <button
+                            key={p.key}
+                            type="button"
+                            role="radio"
+                            aria-checked={formData.priority === p.key}
+                            className={`bc-tab-btn bc-tab-btn--${p.key}${formData.priority === p.key ? ' bc-tab-active' : ''}`}
+                            onClick={() => setFormData({ ...formData, priority: p.key })}
+                          >
+                            <span className={`bc-priority-dot bc-priority-dot--${p.key}`} aria-hidden="true"></span>
+                            <span>{p.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="bc-pro-field">
+                      <label className="bc-pro-label">Category</label>
+                      <select
+                        className="bc-input bc-pro-select"
+                        value={formData.category || 'General'}
+                        onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                      >
+                        {ANNOUNCEMENT_CATEGORIES.map((cat) => (
+                          <option key={cat} value={cat}>{cat}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Row 2: Title & Attachment */}
+                  <div className="bc-pro-grid">
+                    <div className="bc-pro-field">
+                      <label className="bc-pro-label">
+                        Announcement Title<span className="bc-label-required">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        className="bc-input bc-pro-control"
+                        placeholder="Enter a clear announcement headline..."
+                        value={formData.title}
+                        onChange={(e) => setFormData({ ...formData, title: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="bc-pro-field">
+                      <label className="bc-pro-label">Attachment</label>
+                      <div className="bc-pro-filebox">
+                        <input
+                          ref={attachmentInputRef}
+                          type="file"
+                          className="bc-pro-file-hidden"
+                          accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.webp,.txt,.csv"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0] || null;
+                            setFormData((prev) => ({
+                              ...prev,
+                              attachmentFile: file,
+                              removeAttachment: false,
+                            }));
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="bc-pro-file-btn"
+                          onClick={() => attachmentInputRef.current?.click()}
+                        >
+                          Choose file
+                        </button>
+                        <span className="bc-pro-file-name" title={selectedFileName || 'No file chosen'}>
+                          {selectedFileName || 'No file chosen'}
+                        </span>
+                        {selectedFileName && (
+                          <button
+                            type="button"
+                            className="bc-pro-file-clear"
+                            onClick={() => {
+                              if (attachmentInputRef.current) attachmentInputRef.current.value = '';
+                              setFormData((prev) => ({
+                                ...prev,
+                                attachmentFile: null,
+                                removeAttachment: Boolean(prev.existingAttachment),
+                              }));
+                            }}
+                            title="Remove file"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Row 3: Distribution & Engagement Toggles */}
+                  <div className="bc-pro-options-bar">
+                    <label className="bc-toggle-row">
+                      <input
+                        type="checkbox"
+                        className="bc-toggle-input"
+                        checked={Boolean(formData.sendEmailNotification)}
+                        onChange={(e) => setFormData({ ...formData, sendEmailNotification: e.target.checked })}
+                      />
+                      <span className="bc-toggle-switch" aria-hidden="true"></span>
+                      <span className="bc-toggle-text">Send announcement via email</span>
+                    </label>
+
+                    <label className="bc-toggle-row">
+                      <input
+                        type="checkbox"
+                        className="bc-toggle-input"
+                        checked={Boolean(formData.allowComments)}
+                        onChange={(e) => setFormData({ ...formData, allowComments: e.target.checked })}
+                      />
+                      <span className="bc-toggle-switch" aria-hidden="true"></span>
+                      <span className="bc-toggle-text">Allow employee comments &amp; reactions</span>
+                    </label>
+                  </div>
+
+                  {/* Row 4: Announcement Details Textarea */}
+                  <div className="bc-pro-field">
+                    <label className="bc-pro-label">
+                      Announcement Details<span className="bc-label-required">*</span>
+                    </label>
+                    <div className="bc-pro-textarea-card">
+                      <textarea
+                        className="bc-pro-textarea"
+                        rows="8"
+                        placeholder="Write your announcement message, key dates, policy updates, or action items clearly for all employees..."
+                        value={formData.message}
+                        onChange={(e) => setFormData((prev) => ({ ...prev, message: e.target.value }))}
+                        required
+                      />
+                      <div className="bc-pro-textarea-bar">
+                        <span>Formatting and line breaks are preserved in the feed and email templates</span>
+                        <span>{formData.message.length} characters</span>
+                      </div>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <h2 className="bc-modal-title">Edit Announcement</h2>
-                  <p className="bc-modal-subtitle">Update the broadcast details</p>
+
+                <div className="bc-pro-footer">
+                  <button type="button" className="bc-btn-cancel" onClick={closeModal} disabled={submitting}>
+                    Cancel
+                  </button>
+                  <button type="submit" className="bc-pro-submit-btn" disabled={submitting}>
+                    {submitting
+                      ? (isEdit ? 'Updating...' : 'Publishing...')
+                      : (isEdit ? 'Update Announcement' : 'Add Announcement +')}
+                  </button>
                 </div>
-              </div>
-              <button className="bc-modal-close" onClick={() => { setShowEditModal(false); setEditingBroadcast(null); }}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <line x1="18" y1="6" x2="6" y2="18"/>
-                  <line x1="6" y1="6" x2="18" y2="18"/>
-                </svg>
-              </button>
+              </form>
             </div>
-            <form onSubmit={handleUpdate}>
-              <div className="bc-modal-body">
-                <div className="bc-priority-tabs">
-                  {['low', 'medium', 'high'].map(p => (
-                    <button
-                      key={p}
-                      type="button"
-                      className={`bc-tab-btn${formData.priority === p ? ' bc-tab-active' : ''}`}
-                      onClick={() => setFormData({ ...formData, priority: p })}
-                    >
-                      {p.charAt(0).toUpperCase() + p.slice(1)}
-                    </button>
-                  ))}
-                </div>
-                <div className="bc-form-group">
-                  <label className="bc-label">Announcement Title<span className="bc-label-required">*</span></label>
-                  <input
-                    type="text"
-                    className="bc-input"
-                    placeholder="e.g. Leave Policy Update"
-                    value={formData.title}
-                    onChange={(e) => setFormData({ ...formData, title: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="bc-form-group">
-                  <label className="bc-label">Message<span className="bc-label-required">*</span></label>
-                  <textarea
-                    className="bc-input bc-textarea"
-                    rows="4"
-                    placeholder="Add notes or details..."
-                    value={formData.message}
-                    onChange={(e) => setFormData({ ...formData, message: e.target.value })}
-                    required
-                  ></textarea>
-                </div>
-              </div>
-              <div className="bc-modal-footer">
-                <button type="button" className="bc-btn-cancel" onClick={() => { setShowEditModal(false); setEditingBroadcast(null); }}>Cancel</button>
-                <button type="submit" className="bc-btn-submit">Update Announcement</button>
-              </div>
-            </form>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ── Instagram-style Reactions Modal ── */}
       {likersModal.open && (() => {

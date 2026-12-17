@@ -246,6 +246,154 @@ function formatEditorialHeading(text) {
   return `${words.slice(0, cut).join(' ')} <span style="color:#15803d;">${words.slice(cut).join(' ')}</span>`;
 }
 
+function buildTemplatedEmailHtml({
+  subject,
+  title = 'Bhoomi Techzone Private Limited',
+  bannerLead = 'Work at the heart of',
+  bannerAccent = 'innovation',
+  heading,
+  recipientName,
+  intro,
+  bodyHtml = '',
+  details = [],
+  closingNote = 'We look forward to your continued growth and success with us.',
+  signOffGreeting = 'Warm regards,',
+  signOffName = 'Human Resources Team',
+  signOffSubtitle,
+  footerNote = '2nd Floor, A-43, Sector 63, Noida - 201301, Uttar Pradesh',
+  hasLogo = false,
+}) {
+  const validDetails = Array.isArray(details)
+    ? details.filter((d) => d && d.label && d.value)
+    : [];
+
+  const detailsLinesHtml = validDetails.length > 0
+    ? `
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#f8fafc" style="margin:14px 0 18px;background-color:#f8fafc;border:1px solid #e2e8f0;border-collapse:collapse;">
+        ${validDetails
+          .map(
+            (item, idx) => `
+          <tr>
+            <td width="150" valign="top" style="width:150px;padding:9px 12px 9px 14px;font-size:13.5px;line-height:1.55;color:#475569;font-weight:600;${idx < validDetails.length - 1 ? 'border-bottom:1px solid #e2e8f0;' : ''}">
+              ${escapeHtml(item.label)}
+            </td>
+            <td valign="top" style="padding:9px 14px 9px 8px;font-size:13.5px;line-height:1.55;color:#0f172a;${idx < validDetails.length - 1 ? 'border-bottom:1px solid #e2e8f0;' : ''}">
+              ${escapeHtml(item.value)}
+            </td>
+          </tr>`
+          )
+          .join('')}
+      </table>`
+    : '';
+
+  const fontStack = "'Segoe UI', -apple-system, BlinkMacSystemFont, 'Roboto', 'Helvetica Neue', Arial, sans-serif";
+  const resolvedSignOffSubtitle = signOffSubtitle !== undefined ? signOffSubtitle : title;
+
+  return `
+    <!DOCTYPE html>
+    <html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
+    <head>
+      <meta charset="UTF-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+      <meta name="x-apple-disable-message-reformatting" />
+      <meta name="color-scheme" content="light only" />
+      <meta name="supported-color-schemes" content="light" />
+      <title>${escapeHtml(subject)}</title>
+      <!--[if gte mso 9]>
+      <xml>
+        <o:OfficeDocumentSettings>
+          <o:AllowPNG/>
+          <o:PixelsPerInch>96</o:PixelsPerInch>
+        </o:OfficeDocumentSettings>
+      </xml>
+      <![endif]-->
+      <style>
+        :root { color-scheme: light only; supported-color-schemes: light; }
+        body, table, td { font-family: ${fontStack}; }
+      </style>
+    </head>
+    <body bgcolor="#f8fafc" style="margin:0;padding:0;background-color:#f8fafc;font-family:${fontStack};color:#1e293b;-webkit-font-smoothing:antialiased;">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#f8fafc" style="background-color:#f8fafc;border-collapse:collapse;">
+        <tr>
+          <td align="center" bgcolor="#f8fafc" style="background-color:#f8fafc;padding:20px 12px;">
+            <table role="presentation" width="600" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #e2e8f0;border-collapse:collapse;">
+
+              <!-- MNC Corporate Hero Banner -->
+              <tr>
+                <td bgcolor="#14532d" style="background-color:#14532d;background:linear-gradient(135deg,#064e3b 0%,#15803d 55%,#0d9488 100%);padding:24px 28px;border-bottom:2px solid #0f3f22;">
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
+                    <tr>
+                      <td align="left" valign="middle" style="padding-right:16px;">
+                        <p style="margin:0 0 2px;font-size:19px;font-weight:400;color:#ffffff;line-height:1.25;letter-spacing:-0.2px;">
+                          ${escapeHtml(bannerLead)}
+                        </p>
+                        <p style="margin:0;font-size:23px;font-weight:700;color:#ffffff;line-height:1.2;letter-spacing:-0.3px;">
+                          ${escapeHtml(bannerAccent)}
+                        </p>
+                      </td>
+                      <td align="right" valign="middle" width="175" style="width:175px;">
+                        <table role="presentation" cellspacing="0" cellpadding="0" align="right" bgcolor="#ffffff" style="background-color:#ffffff;border-collapse:collapse;">
+                          <tr>
+                            <td bgcolor="#ffffff" style="background-color:#ffffff;padding:7px 11px;border:1px solid #e2e8f0;">
+                              ${
+                                hasLogo
+                                  ? `<img src="cid:bhoomi-company-logo" alt="${escapeHtml(title)}" height="32" style="display:block;height:32px;width:auto;max-width:155px;border:0;outline:none;" />`
+                                  : `<span style="font-size:13px;font-weight:700;color:#14532d;white-space:nowrap;">${escapeHtml(title)}</span>`
+                              }
+                            </td>
+                          </tr>
+                        </table>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+
+              <!-- Editorial Title & Copy -->
+              <tr>
+                <td bgcolor="#ffffff" style="background-color:#ffffff;padding:28px 28px 12px;">
+                  <h1 style="margin:0 0 18px;font-size:21px;font-weight:700;color:#0f172a;line-height:1.35;letter-spacing:-0.2px;">
+                    ${formatEditorialHeading(heading || subject)}
+                  </h1>
+                  ${recipientName ? `<p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#0f172a;">Dear <strong>${escapeHtml(recipientName)}</strong>,</p>` : ''}
+                  ${intro ? `<div style="margin:0 0 16px;font-size:14.5px;line-height:1.68;color:#334155;">${intro}</div>` : ''}
+                  ${detailsLinesHtml}
+                  ${bodyHtml}
+                  ${closingNote ? `<p style="margin:14px 0 0;font-size:14px;line-height:1.65;color:#475569;">${escapeHtml(closingNote)}</p>` : ''}
+                </td>
+              </tr>
+
+              <!-- Sign-off & Clean Corporate Footer -->
+              <tr>
+                <td bgcolor="#ffffff" style="background-color:#ffffff;padding:16px 28px 26px;">
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
+                    <tr>
+                      <td style="border-top:1px solid #e2e8f0;padding-top:16px;">
+                        <p style="margin:0 0 3px;font-size:14px;color:#475569;">${escapeHtml(signOffGreeting)}</p>
+                        <p style="margin:0;font-size:14.5px;font-weight:700;color:#0f172a;">${escapeHtml(signOffName)}</p>
+                        ${resolvedSignOffSubtitle ? `<p style="margin:2px 0 12px;font-size:13.5px;font-weight:600;color:#15803d;">${escapeHtml(resolvedSignOffSubtitle)}</p>` : ''}
+                        <p style="margin:0;font-size:12px;color:#64748b;line-height:1.6;">
+                          ${escapeHtml(footerNote)}<br />
+                          <a href="https://www.bhoomitechzone.in" style="color:#15803d;text-decoration:none;font-weight:600;">www.bhoomitechzone.in</a>
+                          &nbsp;|&nbsp;
+                          <a href="mailto:hr@bhoomitechzone.in" style="color:#475569;text-decoration:none;">hr@bhoomitechzone.in</a>
+                        </p>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+
+            </table>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+  `;
+}
+
 /**
  * Send a clean MNC-grade white-theme automated HRMS email with hero banner,
  * company logo from Frontend/public, and spacious editorial typography.
@@ -265,6 +413,9 @@ async function sendTemplatedEmail({
   bodyHtml = '',
   details = [],
   closingNote = 'We look forward to your continued growth and success with us.',
+  signOffGreeting,
+  signOffName,
+  signOffSubtitle,
   footerNote = '2nd Floor, A-43, Sector 63, Noida - 201301, Uttar Pradesh',
   attachments = [],
   includeLogo = true,
@@ -275,122 +426,23 @@ async function sendTemplatedEmail({
     allAttachments.push(logoAttachment);
   }
 
-  const validDetails = Array.isArray(details)
-    ? details.filter((d) => d && d.label && d.value)
-    : [];
-
-  const detailsLinesHtml = validDetails.length > 0
-    ? `
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="margin:18px 0 20px;background-color:#ffffff;">
-        ${validDetails
-          .map(
-            (item) => `
-          <tr>
-            <td style="padding:5px 0;font-size:14.5px;line-height:1.6;color:#111827;">
-              <strong style="color:#111827;">${escapeHtml(item.label)}:</strong>
-              <span style="color:#1f2937;"> ${escapeHtml(item.value)}</span>
-            </td>
-          </tr>`
-          )
-          .join('')}
-      </table>`
-    : '';
-
-  const fontStack = "'Segoe UI', -apple-system, BlinkMacSystemFont, 'Roboto', 'Helvetica Neue', Arial, sans-serif";
-
-  const html = `
-    <!DOCTYPE html>
-    <html lang="en" xmlns="http://www.w3.org/1999/xhtml">
-    <head>
-      <meta charset="UTF-8" />
-      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-      <meta name="color-scheme" content="light only" />
-      <meta name="supported-color-schemes" content="light" />
-      <title>${escapeHtml(subject)}</title>
-      <style>
-        :root { color-scheme: light only; supported-color-schemes: light; }
-        body, table, td { font-family: ${fontStack}; }
-      </style>
-    </head>
-    <body bgcolor="#ffffff" style="margin:0;padding:0;background-color:#ffffff;font-family:${fontStack};color:#1f2937;-webkit-font-smoothing:antialiased;">
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="background-color:#ffffff;padding:12px 0;">
-        <tr>
-          <td align="center" bgcolor="#ffffff" style="background-color:#ffffff;">
-            <table role="presentation" width="600" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="max-width:600px;width:100%;background-color:#ffffff;">
-
-              <!-- MNC Corporate Hero Banner -->
-              <tr>
-                <td bgcolor="#14532d" style="background-color:#14532d;background:linear-gradient(135deg,#064e3b 0%,#15803d 55%,#0d9488 100%);padding:26px 28px;border-radius:6px 6px 0 0;">
-                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
-                    <tr>
-                      <td align="left" valign="middle" style="padding-right:16px;">
-                        <div style="font-size:21px;font-weight:300;color:#ffffff;line-height:1.25;letter-spacing:-0.2px;">
-                          ${escapeHtml(bannerLead)}
-                        </div>
-                        <div style="font-size:24px;font-weight:700;color:#ffffff;line-height:1.2;letter-spacing:-0.3px;">
-                          ${escapeHtml(bannerAccent)}
-                        </div>
-                      </td>
-                      <td align="right" valign="middle" width="175" style="width:175px;">
-                        <table role="presentation" cellspacing="0" cellpadding="0" align="right" bgcolor="#ffffff" style="background-color:#ffffff;border-radius:6px;">
-                          <tr>
-                            <td bgcolor="#ffffff" style="background-color:#ffffff;padding:7px 11px;border-radius:6px;">
-                              ${
-                                logoAttachment
-                                  ? `<img src="cid:bhoomi-company-logo" alt="${escapeHtml(title)}" height="32" style="display:block;height:32px;width:auto;max-width:155px;border:0;outline:none;" />`
-                                  : `<div style="font-size:13px;font-weight:700;color:#14532d;white-space:nowrap;">${escapeHtml(title)}</div>`
-                              }
-                            </td>
-                          </tr>
-                        </table>
-                      </td>
-                    </tr>
-                  </table>
-                </td>
-              </tr>
-
-              <!-- Editorial Title & Copy -->
-              <tr>
-                <td bgcolor="#ffffff" style="background-color:#ffffff;padding:28px 24px 10px;">
-                  <h1 style="margin:0 0 18px;font-size:22px;font-weight:700;color:#111827;line-height:1.3;letter-spacing:-0.3px;">
-                    ${formatEditorialHeading(heading || subject)}
-                  </h1>
-                  ${recipientName ? `<p style="margin:0 0 16px;font-size:15px;line-height:1.65;color:#111827;">Dear <strong>${escapeHtml(recipientName)}</strong>,</p>` : ''}
-                  ${intro ? `<div style="margin:0 0 16px;font-size:14.5px;line-height:1.72;color:#1f2937;">${intro}</div>` : ''}
-                  ${detailsLinesHtml}
-                  ${bodyHtml}
-                  ${closingNote ? `<p style="margin:12px 0 0;font-size:14.5px;line-height:1.7;color:#1f2937;">${escapeHtml(closingNote)}</p>` : ''}
-                </td>
-              </tr>
-
-              <!-- Sign-off & Clean Corporate Footer -->
-              <tr>
-                <td bgcolor="#ffffff" style="background-color:#ffffff;padding:18px 24px 26px;">
-                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-top:1px solid #e5e7eb;padding-top:18px;">
-                    <tr>
-                      <td style="padding-top:16px;">
-                        <p style="margin:0 0 3px;font-size:14px;color:#4b5563;">Warm regards,</p>
-                        <p style="margin:0;font-size:14.5px;font-weight:700;color:#111827;">Human Resources Team</p>
-                        <p style="margin:2px 0 12px;font-size:13.5px;font-weight:600;color:#15803d;">${escapeHtml(title)}</p>
-                        <p style="margin:0;font-size:12px;color:#6b7280;line-height:1.55;">
-                          ${escapeHtml(footerNote)}<br />
-                          <a href="https://www.bhoomitechzone.in" style="color:#15803d;text-decoration:none;font-weight:600;">www.bhoomitechzone.in</a>
-                          &nbsp;|&nbsp;
-                          <a href="mailto:hr@bhoomitechzone.in" style="color:#4b5563;text-decoration:none;">hr@bhoomitechzone.in</a>
-                        </p>
-                      </td>
-                    </tr>
-                  </table>
-                </td>
-              </tr>
-
-            </table>
-          </td>
-        </tr>
-      </table>
-    </body>
-    </html>
-  `;
+  const html = buildTemplatedEmailHtml({
+    subject,
+    title,
+    bannerLead,
+    bannerAccent,
+    heading,
+    recipientName,
+    intro,
+    bodyHtml,
+    details,
+    closingNote,
+    signOffGreeting,
+    signOffName,
+    signOffSubtitle,
+    footerNote,
+    hasLogo: Boolean(logoAttachment),
+  });
 
   return sendEmail({ to, cc, bcc, replyTo, subject, html, attachments: allAttachments });
 }
@@ -852,9 +904,152 @@ async function sendEmployeeCredentialsEmail({
   });
 }
 
+function formatAnnouncementMessageForEmail(rawMessage) {
+  const raw = String(rawMessage || '').trim();
+  if (!raw) return '';
+
+  // Remove dangerous tags/attributes first regardless of plain vs rich HTML
+  const cleanedUnsafe = raw
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, '')
+    .replace(/<(iframe|object|embed|svg|form|input|button|meta|link)[\s\S]*?>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(iframe|object|embed|svg|form|input|button|meta|link)[^>]*\/?>/gi, '');
+
+  const hasRichTags = /<\/?(p|br|strong|b|em|i|u|s|ul|ol|li|blockquote|h[1-6]|a|div|span)\b[^>]*>/i.test(cleanedUnsafe);
+  if (!hasRichTags) {
+    return escapeHtml(cleanedUnsafe).replace(/\r?\n/g, '<br />');
+  }
+
+  return cleanedUnsafe
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/href\s*=\s*(["'])\s*(?:javascript|data|vbscript):[^"']*\1/gi, 'href="#"');
+}
+
+/**
+ * Build professional MNC white-theme email HTML and inline attachments for an official announcement.
+ */
+function buildAnnouncementEmailTemplate({
+  broadcast,
+  recipientName = 'Team Member',
+  sentByUser,
+  portalUrl = 'https://hrms.bhoomitechzone.in/operations/broadcasts/overview?ref=sidebar&tab=announcements',
+}) {
+  const priorityRaw = String(broadcast?.priority || 'medium').toLowerCase();
+  const priorityMap = {
+    high: { label: 'High Priority', border: '#dc2626', badgeBg: '#fef2f2', badgeBorder: '#fecaca', badgeColor: '#b91c1c' },
+    medium: { label: 'Medium Priority', border: '#15803d', badgeBg: '#f0fdf4', badgeBorder: '#bbf7d0', badgeColor: '#166534' },
+    low: { label: 'Low Priority', border: '#0284c7', badgeBg: '#f0f9ff', badgeBorder: '#bae6fd', badgeColor: '#0369a1' },
+  };
+  const priorityStyle = priorityMap[priorityRaw] || priorityMap.medium;
+
+  const sentByName = [sentByUser?.firstName, sentByUser?.lastName]
+    .filter(Boolean)
+    .join(' ')
+    .trim() || sentByUser?.email || 'Admin';
+  const sentByRole = typeof sentByUser?.role === 'object' ? (sentByUser?.role?.name || '') : '';
+
+  const authorName = broadcast?.createdBy
+    ? [broadcast.createdBy.firstName, broadcast.createdBy.lastName].filter(Boolean).join(' ').trim()
+    : '';
+
+  const publishedAt = broadcast?.createdAt ? new Date(broadcast.createdAt) : new Date();
+  const publishedText = !Number.isNaN(publishedAt.getTime())
+    ? publishedAt.toLocaleString('en-IN', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+        timeZone: 'Asia/Kolkata',
+      })
+    : '';
+
+  const safeTitle = String(broadcast?.title || 'Company Announcement').trim();
+  const formattedMessageHtml = formatAnnouncementMessageForEmail(broadcast?.message);
+  const normalizedUrl = /^https?:\/\//i.test(String(portalUrl || '').trim())
+    ? String(portalUrl).trim()
+    : 'https://hrms.bhoomitechzone.in/operations/broadcasts/overview?ref=sidebar&tab=announcements';
+  const safePortalUrl = escapeHtml(normalizedUrl);
+
+  const subjectPrefix = priorityRaw === 'high' ? '[Important Announcement]' : 'Announcement:';
+  const subject = `${subjectPrefix} ${safeTitle} - Bhoomi Techzone`;
+
+  const attachmentName = String(broadcast?.attachment?.filename || '').trim();
+
+  const details = [
+    { label: 'Priority', value: priorityStyle.label },
+    publishedText ? { label: 'Published On', value: `${publishedText} IST` } : null,
+    attachmentName ? { label: 'Attachment', value: attachmentName } : null,
+    authorName && authorName.toLowerCase() !== sentByName.toLowerCase()
+      ? { label: 'Originally Posted By', value: authorName }
+      : null,
+  ].filter(Boolean);
+
+  const bodyHtml = `
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#f8fafc" style="margin:6px 0 18px;background-color:#f8fafc;border:1px solid #e2e8f0;border-left:4px solid ${priorityStyle.border};border-collapse:collapse;">
+      <tr>
+        <td style="padding:18px 20px 14px;">
+          <table role="presentation" cellspacing="0" cellpadding="0" style="margin:0 0 12px;border-collapse:collapse;">
+            <tr>
+              <td bgcolor="${priorityStyle.badgeBg}" style="background-color:${priorityStyle.badgeBg};border:1px solid ${priorityStyle.badgeBorder};padding:4px 10px;font-size:11px;font-weight:700;color:${priorityStyle.badgeColor};text-transform:uppercase;letter-spacing:0.05em;line-height:1.2;">
+                ${escapeHtml(priorityStyle.label)}
+              </td>
+            </tr>
+          </table>
+          <div style="font-size:14.5px;line-height:1.72;color:#1e293b;">
+            ${formattedMessageHtml}
+          </div>
+        </td>
+      </tr>
+      <tr>
+        <td bgcolor="#ffffff" style="background-color:#ffffff;border-top:1px solid #e2e8f0;padding:11px 20px;font-size:13.5px;line-height:1.5;color:#334155;">
+          Sent by - <strong style="color:#0f172a;">${escapeHtml(sentByName)}</strong>${sentByRole ? ` <span style="color:#64748b;">(${escapeHtml(sentByRole)})</span>` : ''}
+        </td>
+      </tr>
+    </table>
+
+    <table role="presentation" cellspacing="0" cellpadding="0" style="margin:6px 0 18px;border-collapse:collapse;">
+      <tr>
+        <td align="center" bgcolor="#15803d" style="background-color:#15803d;border:1px solid #166534;">
+          <a href="${safePortalUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:11px 24px;font-size:14px;font-weight:600;color:#ffffff;text-decoration:none;mso-padding-alt:11px 24px;">
+            View Announcement in HRMS
+          </a>
+        </td>
+      </tr>
+    </table>
+  `;
+
+  const logoAttachment = getCompanyLogoInlineAttachment();
+  const attachments = logoAttachment ? [logoAttachment] : [];
+
+  const html = buildTemplatedEmailHtml({
+    subject,
+    title: 'Bhoomi Techzone Private Limited',
+    bannerLead: 'Official Company',
+    bannerAccent: 'Announcement',
+    heading: safeTitle,
+    recipientName,
+    intro: 'Please take a moment to review the following official announcement from <strong>Bhoomi Techzone Private Limited</strong>:',
+    details,
+    bodyHtml,
+    closingNote: 'You can also react or share your feedback directly on this announcement inside the Bhoomi HRMS portal.',
+    signOffGreeting: 'Warm regards,',
+    signOffName: sentByName,
+    signOffSubtitle: sentByRole
+      ? `${sentByRole} · Bhoomi Techzone Private Limited`
+      : 'Bhoomi Techzone Private Limited',
+    hasLogo: Boolean(logoAttachment),
+  });
+
+  return { subject, html, attachments };
+}
+
 module.exports = {
   isMicrosoftMailConfigured,
   sendEmail,
+  buildTemplatedEmailHtml,
+  buildAnnouncementEmailTemplate,
   sendTemplatedEmail,
   sendInterviewScheduleEmail,
   sendInterviewCancellationEmail,

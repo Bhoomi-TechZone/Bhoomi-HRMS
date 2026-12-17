@@ -317,7 +317,7 @@ router.put('/:id', auth, checkPermission('proposals', 'update'), async (req, res
             'title', 'proposalNumber', 'proposalType', 'date', 'validTill',
             'clientName', 'clientEmail', 'clientPhone', 'clientAddress', 'contactName',
             'projectSections', 'projectTimeline', 'items',
-            'subtotal', 'taxPercentage', 'taxAmount', 'discount', 'total',
+            'subtotal', 'taxPercentage', 'taxAmount', 'discount', 'roundingMode', 'roundOff', 'total',
             'paymentTerms', 'termsAndConditions', 'notes',
             'authorizedSignature', 'clientSignature'
         ];
@@ -909,6 +909,15 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
         drawTableRow(margin, y, ['Individuals', "Term's", 'Price Rs.(₹)'], costColWidths, 24, { fill: GREEN_DARK, bold: true, textColor: '#fff', fontSize: 9 });
         y += 24;
 
+        const fmtCurrency = (n) => {
+            const num = Math.round(((Number(n) || 0) + Number.EPSILON * (Math.abs(Number(n) || 0) + 1)) * 100) / 100;
+            const hasDecimals = Math.abs(num % 1) > 0;
+            return num.toLocaleString('en-IN', {
+                minimumFractionDigits: hasDecimals ? 2 : 0,
+                maximumFractionDigits: 2
+            });
+        };
+
         // Item rows with page break support
         if (proposal.items && proposal.items.length > 0) {
             proposal.items.forEach((item) => {
@@ -923,7 +932,7 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
                 drawTableRow(margin, y, [
                     item.description,
                     item.quantity > 1 ? `${item.quantity} units` : 'Total',
-                    `${item.amount.toLocaleString('en-IN')}/-`
+                    `${fmtCurrency(item.amount)}/-`
                 ], costColWidths, rowH, { fontSize: 8.5 });
                 y += rowH;
             });
@@ -932,23 +941,33 @@ router.get('/:id/pdf', auth, checkPermission('proposals', 'read'), async (req, r
         // Sub Total
         const summaryLabelW = costColWidths[0] + costColWidths[1];
         const summaryValW = costColWidths[2];
-        drawTableRow(margin, y, ['Sub Total', `${proposal.subtotal.toLocaleString('en-IN')}/-`], [summaryLabelW, summaryValW], 22, { bold: true, fontSize: 9 });
+        drawTableRow(margin, y, ['Sub Total', `${fmtCurrency(proposal.subtotal)}/-`], [summaryLabelW, summaryValW], 22, { bold: true, fontSize: 9 });
         y += 22;
 
         // GST
         if (proposal.taxAmount > 0) {
-            drawTableRow(margin, y, [`GST ${proposal.taxPercentage}%`, `${proposal.taxAmount.toLocaleString('en-IN')}/-`], [summaryLabelW, summaryValW], 22, { fontSize: 9 });
+            drawTableRow(margin, y, [`GST ${proposal.taxPercentage}%`, `${fmtCurrency(proposal.taxAmount)}/-`], [summaryLabelW, summaryValW], 22, { fontSize: 9 });
             y += 22;
         }
 
         // Discount
         if (proposal.discount > 0) {
-            drawTableRow(margin, y, ['Discount', `-${proposal.discount.toLocaleString('en-IN')}/-`], [summaryLabelW, summaryValW], 22, { fontSize: 9 });
+            drawTableRow(margin, y, ['Discount', `-${fmtCurrency(proposal.discount)}/-`], [summaryLabelW, summaryValW], 22, { fontSize: 9 });
+            y += 22;
+        }
+
+        // Round Off / Round Up
+        if (Number(proposal.roundOff) !== 0) {
+            const roundLabel = proposal.roundingMode === 'up' ? 'Round Up' : 'Round Off';
+            const roundVal = proposal.roundOff > 0
+                ? `+${fmtCurrency(proposal.roundOff)}/-`
+                : `-${fmtCurrency(Math.abs(proposal.roundOff))}/-`;
+            drawTableRow(margin, y, [roundLabel, roundVal], [summaryLabelW, summaryValW], 22, { fontSize: 9 });
             y += 22;
         }
 
         // Total (highlighted)
-        drawTableRow(margin, y, ['Offered Price / Net Amount', `${proposal.total.toLocaleString('en-IN')}/-`], [summaryLabelW, summaryValW], 26, { fill: GREEN_LIGHT, bold: true, textColor: GREEN_DARK, fontSize: 10 });
+        drawTableRow(margin, y, ['Offered Price / Net Amount', `${fmtCurrency(proposal.total)}/-`], [summaryLabelW, summaryValW], 26, { fill: GREEN_LIGHT, bold: true, textColor: GREEN_DARK, fontSize: 10 });
         y += 40;
 
         // PAYMENT DETAILS — needs ~5 rows*20 + heading(26) + note(30) + payment-method(36) ~ 190px

@@ -278,6 +278,65 @@ Our approach combines creative design, modern technology, functionality, and res
 
 With a focus on quality and innovation, we aim to deliver effective digital solutions that turn ideas into impactful online experiences and help businesses grow with confidence.`;
 
+const round2 = (n) => {
+    const num = Number(n);
+    if (!Number.isFinite(num)) return 0;
+    const rounded = Math.round((num + Number.EPSILON * (Math.abs(num) + 1)) * 100) / 100;
+    return rounded === 0 ? 0 : rounded;
+};
+
+const computePricingTotals = (items, taxPercentage, discount, roundingMode = 'none') => {
+    const subtotal = round2((items || []).reduce((s, i) => s + (Number(i.amount) || 0), 0));
+    const taxPct = Number(taxPercentage) || 0;
+    const discountVal = Number(discount) || 0;
+    const taxAmount = round2((subtotal * taxPct) / 100);
+    const rawTotal = round2(subtotal + taxAmount - discountVal);
+
+    let roundedTotal = rawTotal;
+    if (roundingMode === 'nearest') {
+        roundedTotal = Math.round(rawTotal + Number.EPSILON * (Math.abs(rawTotal) + 1));
+    } else if (roundingMode === 'up') {
+        roundedTotal = Math.ceil(rawTotal);
+    }
+    const roundOff = round2(roundedTotal - rawTotal);
+    const total = round2(rawTotal + roundOff);
+    return { subtotal, taxAmount, roundOff, total };
+};
+
+const sanitizeDecimalInput = (rawValue) => {
+    const cleaned = String(rawValue ?? '').replace(/,/g, '').trim();
+    if (cleaned === '') return '';
+    if (!/^\d*\.?\d*$/.test(cleaned)) return null;
+    // Strip leading zeros before another digit (e.g. "05" -> "5"), preserving "0."
+    return cleaned.replace(/^0+(?=\d)/, '');
+};
+
+const formatAmountDisplay = (amount) => {
+    const val = round2(amount);
+    return Math.abs(val % 1) > 0 ? val.toFixed(2) : String(val);
+};
+
+const sanitizePricingForm = (formState) => ({
+    ...formState,
+    items: (formState.items || []).map(it => {
+        const quantity = Number(it.quantity) || 0;
+        const rate = Number(it.rate) || 0;
+        return {
+            ...it,
+            quantity,
+            rate,
+            amount: round2(quantity * rate)
+        };
+    }),
+    taxPercentage: Number(formState.taxPercentage) || 0,
+    discount: Number(formState.discount) || 0,
+    subtotal: round2(formState.subtotal),
+    taxAmount: round2(formState.taxAmount),
+    roundingMode: formState.roundingMode || 'none',
+    roundOff: round2(formState.roundOff),
+    total: round2(formState.total),
+});
+
 export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposalId, initialTab = 'form', readOnly = false, backgroundDownloadRequest = null }) {
     const { user, hasPermission } = useAuth();
     const hasAccess = hasPermission('proposals', 'create') || hasPermission('proposals', 'read');
@@ -360,6 +419,8 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
         taxPercentage: 18,
         taxAmount: 0,
         discount: 0,
+        roundingMode: 'none',
+        roundOff: 0,
         total: 0,
         paymentTerms: 'Payment Method: 50% Payment Advance • 30% in between • 20% After Completion',
         termsAndConditions: `1. Payment terms: 50% advance, 50% on project completion\n2. Project timeline is estimated and may vary based on client inputs\n3. Any additional features beyond scope will be quoted separately\n4. Client must provide all necessary access and resources\n5. All intellectual property rights remain with the company until full payment`,
@@ -413,6 +474,8 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                 taxPercentage: p.taxPercentage !== undefined ? p.taxPercentage : 18,
                 taxAmount: p.taxAmount || 0,
                 discount: p.discount || 0,
+                roundingMode: p.roundingMode || 'none',
+                roundOff: p.roundOff || 0,
                 total: p.total || 0,
                 paymentTerms: p.paymentTerms || 'Payment Method: 50% Payment Advance • 30% in between • 20% After Completion',
                 termsAndConditions: p.termsAndConditions || `1. Payment terms: 50% advance, 50% on project completion\n2. Project timeline is estimated and may vary based on client inputs\n3. Any additional features beyond scope will be quoted separately\n4. Client must provide all necessary access and resources\n5. All intellectual property rights remain with the company until full payment`,
@@ -471,6 +534,8 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                     taxPercentage: 18,
                     taxAmount: 0,
                     discount: 0,
+                    roundingMode: 'none',
+                    roundOff: 0,
                     total: 0,
                     paymentTerms: 'Payment Method: 50% Payment Advance • 30% in between • 20% After Completion',
                     termsAndConditions: `1. Payment terms: 50% advance, 50% on project completion\n2. Project timeline is estimated and may vary based on client inputs\n3. Any additional features beyond scope will be quoted separately\n4. Client must provide all necessary access and resources\n5. All intellectual property rights remain with the company until full payment`,
@@ -491,25 +556,51 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
 
     // Auto calculate
     useEffect(() => {
-        const subtotal = form.items.reduce((s, i) => s + (i.amount || 0), 0);
-        const taxAmount = Math.round(subtotal * form.taxPercentage / 100 * 100) / 100;
-        const total = subtotal + taxAmount - (form.discount || 0);
+        const { subtotal, taxAmount, roundOff, total } = computePricingTotals(
+            form.items,
+            form.taxPercentage,
+            form.discount,
+            form.roundingMode
+        );
         setForm(p => (
-            p.subtotal === subtotal && p.taxAmount === taxAmount && p.total === total
+            p.subtotal === subtotal && p.taxAmount === taxAmount && p.roundOff === roundOff && p.total === total
                 ? p
-                : { ...p, subtotal, taxAmount, total }
+                : { ...p, subtotal, taxAmount, roundOff, total }
         ));
-    }, [form.items, form.taxPercentage, form.discount]);
+    }, [form.items, form.taxPercentage, form.discount, form.roundingMode]);
 
     const set = (name, value) => setForm(p => ({ ...p, [name]: value }));
     const handleChange = (e) => set(e.target.name, e.target.value);
 
     const handleItemChange = (idx, field, val) => {
-        const items = [...form.items];
-        items[idx][field] = val;
-        if (field === 'quantity' || field === 'rate') {
-            items[idx].amount = items[idx].quantity * items[idx].rate;
-        }
+        const items = form.items.map((item, i) => {
+            if (i !== idx) return item;
+            if (field === 'quantity' || field === 'rate') {
+                const sanitized = sanitizeDecimalInput(val);
+                if (sanitized === null) return item;
+                const updated = { ...item, [field]: sanitized };
+                const qty = parseFloat(updated.quantity) || 0;
+                const rate = parseFloat(updated.rate) || 0;
+                updated.amount = round2(qty * rate);
+                return updated;
+            }
+            return { ...item, [field]: val };
+        });
+        set('items', items);
+    };
+
+    const handleItemBlur = (idx, field) => {
+        const items = form.items.map((item, i) => {
+            if (i !== idx) return item;
+            const raw = item[field];
+            const fallback = field === 'quantity' ? 1 : 0;
+            const parsed = raw === '' || raw === '.' ? fallback : (Number(raw) || 0);
+            const updated = { ...item, [field]: parsed };
+            const qty = Number(updated.quantity) || 0;
+            const rate = Number(updated.rate) || 0;
+            updated.amount = round2(qty * rate);
+            return updated;
+        });
         set('items', items);
     };
     const addItem = () => set('items', [...form.items, { description: '', quantity: 1, rate: 0, amount: 0 }]);
@@ -1603,7 +1694,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                     try {
                         const base64Pdf = pdf.output('datauristring');
                         api.put(`/proposals/${proposalId}`, {
-                            ...form,
+                            ...sanitizePricingForm(form),
                             proposalType: 'domestic',
                             pdfEditorState: {
                                 ...(form.pdfEditorState || {}),
@@ -1623,7 +1714,7 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     };
 
     const saveProposalWithSignatures = async (capturedBase64Pdf = null) => {
-        const cleanForm = { ...form };
+        const cleanForm = sanitizePricingForm(form);
         cleanForm.proposalType = 'domestic';
         if (!cleanForm.clientName) {
             cleanForm.clientName = cleanForm.contactName || 'Client';
@@ -1722,7 +1813,14 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
     };
 
     const fmtDate = (d) => d ? new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
-    const fmtINR = (n) => Number(n || 0).toLocaleString('en-IN');
+    const fmtINR = (n) => {
+        const val = round2(n);
+        const hasDecimals = Math.abs(val % 1) > 0;
+        return val.toLocaleString('en-IN', {
+            minimumFractionDigits: hasDecimals ? 2 : 0,
+            maximumFractionDigits: 2
+        });
+    };
 
     const renderRepeatedHeader = () => (
         <>
@@ -2065,6 +2163,14 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                                     <tr className="pg-ct-summary">
                                         <td colSpan="2" style={{ width: '72%' }}>Discount</td>
                                         <td className="pg-ct-amount" style={{ width: '28%', textAlign: 'right' }}>-{fmtINR(form.discount)}/-</td>
+                                    </tr>
+                                )}
+                                {Number(form.roundOff) !== 0 && (
+                                    <tr className="pg-ct-summary">
+                                        <td colSpan="2" style={{ width: '72%' }}>{form.roundingMode === 'up' ? 'Round Up' : 'Round Off'}</td>
+                                        <td className="pg-ct-amount" style={{ width: '28%', textAlign: 'right' }}>
+                                            {form.roundOff > 0 ? `+${fmtINR(form.roundOff)}` : `-${fmtINR(Math.abs(form.roundOff))}`}/-
+                                        </td>
                                     </tr>
                                 )}
                                 <tr className="pg-ct-total">
@@ -2770,9 +2876,27 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                                             {form.items.map((item, i) => (
                                                 <div className="pg-item-row" key={i}>
                                                     <input type="text" className="pg-input" placeholder="Service name" value={item.description} onChange={(e) => handleItemChange(i, 'description', e.target.value)} required />
-                                                    <input type="number" className="pg-input" min="1" value={item.quantity} onChange={(e) => handleItemChange(i, 'quantity', parseFloat(e.target.value) || 0)} />
-                                                    <input type="number" className="pg-input" min="0" value={item.rate} onChange={(e) => handleItemChange(i, 'rate', parseFloat(e.target.value) || 0)} />
-                                                    <input type="number" className="pg-input pg-readonly" value={item.amount} readOnly />
+                                                    <input
+                                                        type="text"
+                                                        inputMode="decimal"
+                                                        className="pg-input"
+                                                        placeholder="1"
+                                                        value={item.quantity}
+                                                        onFocus={(e) => { if (String(item.quantity) === '0' || String(item.quantity) === '1') e.target.select(); }}
+                                                        onChange={(e) => handleItemChange(i, 'quantity', e.target.value)}
+                                                        onBlur={() => handleItemBlur(i, 'quantity')}
+                                                    />
+                                                    <input
+                                                        type="text"
+                                                        inputMode="decimal"
+                                                        className="pg-input"
+                                                        placeholder="0"
+                                                        value={item.rate}
+                                                        onFocus={(e) => { if (String(item.rate) === '0') e.target.select(); }}
+                                                        onChange={(e) => handleItemChange(i, 'rate', e.target.value)}
+                                                        onBlur={() => handleItemBlur(i, 'rate')}
+                                                    />
+                                                    <input type="text" className="pg-input pg-readonly" value={formatAmountDisplay(item.amount)} readOnly />
                                                     {form.items.length > 1 ? (
                                                         <button type="button" className="pg-btn-remove" onClick={() => removeItem(i)}>×</button>
                                                     ) : <span />}
@@ -2782,12 +2906,35 @@ export function DomesticProposalGenerator({ isOpen, onClose, onSuccess, proposal
                                             <div className="pg-totals">
                                                 <div className="pg-total-row"><span>Subtotal</span><span>₹{fmtINR(form.subtotal)}</span></div>
                                                 <div className="pg-total-row">
-                                                    <span className="pg-total-with-input">Tax <input type="number" name="taxPercentage" className="pg-input pg-input-mini" value={form.taxPercentage} onChange={handleChange} min="0" max="100" /> %</span>
+                                                    <span className="pg-total-with-input">Tax <input type="number" name="taxPercentage" className="pg-input pg-input-mini" value={form.taxPercentage} onChange={handleChange} min="0" max="100" step="any" /> %</span>
                                                     <span>₹{fmtINR(form.taxAmount)}</span>
                                                 </div>
                                                 <div className="pg-total-row">
-                                                    <span className="pg-total-with-input">Discount <input type="number" name="discount" className="pg-input pg-input-mini" value={form.discount} onChange={handleChange} min="0" style={{ width: '80px' }} /></span>
+                                                    <span className="pg-total-with-input">Discount <input type="number" name="discount" className="pg-input pg-input-mini" value={form.discount} onChange={handleChange} min="0" step="any" style={{ width: '80px' }} /></span>
                                                     <span>−₹{fmtINR(form.discount)}</span>
+                                                </div>
+                                                <div className="pg-total-row">
+                                                    <span className="pg-total-with-input">
+                                                        Rounding
+                                                        <select
+                                                            name="roundingMode"
+                                                            className="pg-input pg-input-mini"
+                                                            value={form.roundingMode || 'none'}
+                                                            onChange={handleChange}
+                                                            style={{ width: 'auto', minWidth: '140px' }}
+                                                        >
+                                                            <option value="none">None (Exact)</option>
+                                                            <option value="nearest">Round Off (Nearest ₹)</option>
+                                                            <option value="up">Round Up (Next ₹)</option>
+                                                        </select>
+                                                    </span>
+                                                    <span>
+                                                        {form.roundOff > 0
+                                                            ? `+₹${fmtINR(form.roundOff)}`
+                                                            : form.roundOff < 0
+                                                                ? `−₹${fmtINR(Math.abs(form.roundOff))}`
+                                                                : '₹0'}
+                                                    </span>
                                                 </div>
                                                 <div className="pg-total-row pg-total-final"><span>Total</span><span>₹{fmtINR(form.total)}</span></div>
                                             </div>

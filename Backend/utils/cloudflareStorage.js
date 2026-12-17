@@ -390,5 +390,6 @@ module.exports = {
     uploadR2Middleware,
     uploadMultipleR2Middleware,
     extractKeyFromUrl,
+    resolveDocumentMimeType,
     streamStoredDocument,
 };

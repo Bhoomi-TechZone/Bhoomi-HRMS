@@ -852,7 +852,7 @@ function Proposals() {
 
                         <div style={{ marginBottom: '16px' }}>
                             <label style={{ display: 'block', marginBottom: '6px', fontSize: '13px', fontWeight: 500, color: '#374151' }}>Total Amount</label>
-                            <input type="number" value={currentEditData.total} onChange={e => setCurrentEditData({ ...currentEditData, total: Number(e.target.value) })} style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid #d1d5db', outline: 'none', fontSize: '14px', boxSizing: 'border-box' }} />
+                            <input type="number" step="any" value={currentEditData.total} onChange={e => setCurrentEditData({ ...currentEditData, total: Number(e.target.value) })} style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid #d1d5db', outline: 'none', fontSize: '14px', boxSizing: 'border-box' }} />
                         </div>
 
                         <div style={{ marginBottom: '24px' }}>

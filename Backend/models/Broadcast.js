@@ -26,12 +26,53 @@ const broadcastSchema = new mongoose.Schema({
     required: true,
     default: 'medium'
   },
+  category: {
+    type: String,
+    default: 'General',
+    trim: true
+  },
+  targetRoles: {
+    type: [String],
+    default: ['ALL']
+  },
+  targetDepartments: {
+    type: [String],
+    default: ['ALL']
+  },
+  sendInAppNotification: {
+    type: Boolean,
+    default: true
+  },
+  sendEmailNotification: {
+    type: Boolean,
+    default: false
+  },
+  allowComments: {
+    type: Boolean,
+    default: true
+  },
+  engagementDisabledBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
   isActive: {
     type: Boolean,
     default: true
   },
+  startDate: {
+    type: Date,
+    default: null
+  },
   expiresAt: {
     type: Date
+  },
+  attachment: {
+    filename: { type: String, default: '' },
+    url: { type: String, default: '' },
+    r2Key: { type: String, default: '' },
+    mimetype: { type: String, default: '' },
+    size: { type: Number, default: 0 }
   },
   viewedBy: [{
     type: mongoose.Schema.Types.ObjectId,

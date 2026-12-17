@@ -22,18 +22,18 @@ function Navbar() {
   const unreadAssignmentNotificationsCount = notifications?.filter(n => !n.isRead && n.type === 'Project').length || 0;
   const unreadLeaveNotificationsCount = notifications?.filter(n => !n.isRead && n.type === 'Leave').length || 0;
   const unreadClientNotificationsCount = notifications?.filter(n => !n.isRead && n.type === 'Client').length || 0;
-  
+
   // Calculate aggregated notification counts for section headers
   const crmBadgeCount = unreadClientNotificationsCount;
   const hrBadgeCount = unreadLeaveNotificationsCount;
   const projectsBadgeCount = unreadAssignmentNotificationsCount + unreadTaskNotificationsCount;
   const communicationsBadgeCount = unreadAnnouncementNotificationsCount + unreadNotificationsCount;
-  
+
   const location = useLocation();
   const [isOpen, setIsOpen] = useState(false);
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const [unviewedBroadcasts, setUnviewedBroadcasts] = useState(0);
-  
+
   // Dropdown states for each section
   const [openSections, setOpenSections] = useState({
     overview: true,
@@ -198,7 +198,7 @@ function Navbar() {
                   </div>
                 </div>
               )}
-              
+
               <div className="nav-section-items">
                 <Link
                   to={buildSemanticUrl(ROUTES.DASHBOARD.OVERVIEW)}
@@ -226,7 +226,7 @@ function Navbar() {
             {(hasPermission('leads', 'read') || hasPermission('clients', 'read') || hasPermission('deals', 'read') || hasPermission('pipeline', 'read')) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('crm')}
@@ -236,8 +236,8 @@ function Navbar() {
                       <span className="nav-section-label-text">CRM</span>
                     </div>
                     {crmBadgeCount > 0 && <span className="nav-section-badge">{crmBadgeCount}</span>}
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.crm ? 'open' : ''}`}
                     />
                   </button>
@@ -299,7 +299,7 @@ function Navbar() {
             {(hasPermission('employees', 'read') || hasPermission('attendance', 'read') || hasPermission('leaves', 'read') || hasPermission('biometric-logs', 'read')) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('hr')}
@@ -309,8 +309,8 @@ function Navbar() {
                       <span className="nav-section-label-text">HR</span>
                     </div>
                     {hrBadgeCount > 0 && <span className="nav-section-badge">{hrBadgeCount}</span>}
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.hr ? 'open' : ''}`}
                     />
                   </button>
@@ -372,7 +372,7 @@ function Navbar() {
             {hasPermission('recruitment', 'read') && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('recruitment')}
@@ -381,8 +381,8 @@ function Navbar() {
                       <Building2 size={16} />
                       <span className="nav-section-label-text">RECRUITMENT</span>
                     </div>
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.recruitment ? 'open' : ''}`}
                     />
                   </button>
@@ -411,7 +411,7 @@ function Navbar() {
             {(hasPermission('projects', 'read') || hasPermission('assignments', 'read') || hasPermission('goals', 'read')) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('projects')}
@@ -421,8 +421,8 @@ function Navbar() {
                       <span className="nav-section-label-text">PROJECTS</span>
                     </div>
                     {projectsBadgeCount > 0 && <span className="nav-section-badge">{projectsBadgeCount}</span>}
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.projects ? 'open' : ''}`}
                     />
                   </button>
@@ -475,7 +475,7 @@ function Navbar() {
             {(hasPermission('accounts', 'read') || hasPermission('payroll', 'read') || hasPermission('my-payslips', 'read')) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('finance')}
@@ -484,8 +484,8 @@ function Navbar() {
                       <Wallet size={16} />
                       <span className="nav-section-label-text">FINANCE</span>
                     </div>
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.finance ? 'open' : ''}`}
                     />
                   </button>
@@ -520,9 +520,9 @@ function Navbar() {
                         to={buildSemanticUrl(ROUTES.FINANCE.MY_PAYSLIPS)}
                         onClick={handleLinkClick}
                         className={`nav-item ${isRouteActive(ROUTES.FINANCE.MY_PAYSLIPS, ["/finance", "/my-payroll"])}`}
-                        title="Finance"
+                        title="Salary Slip"
                       >
-                        <Landmark size={18} /><span className="nav-label">Finance</span>
+                        <Landmark size={18} /><span className="nav-label">Salary Slip</span>
                       </Link>
                     )}
                   </div>
@@ -534,7 +534,7 @@ function Navbar() {
             {(hasPermission('vendor-management', 'read') || hasPermission('assets', 'read')) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('resources')}
@@ -543,8 +543,8 @@ function Navbar() {
                       <Store size={16} />
                       <span className="nav-section-label-text">RESOURCES</span>
                     </div>
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.resources ? 'open' : ''}`}
                     />
                   </button>
@@ -582,7 +582,7 @@ function Navbar() {
             {(hasPermission('documents', 'read') || hasPermission('my-documents', 'read') || hasPermission('proposals', 'read') || hasPermission('letters', 'read')) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('documents')}
@@ -591,8 +591,8 @@ function Navbar() {
                       <FolderOpen size={16} />
                       <span className="nav-section-label-text">DOCUMENTS</span>
                     </div>
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.documents ? 'open' : ''}`}
                     />
                   </button>
@@ -652,7 +652,7 @@ function Navbar() {
             {(hasPermission('broadcasts', 'read') || hasPermission('activities', 'read') || hasPermission('ai-chats', 'read')) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('communications')}
@@ -662,8 +662,8 @@ function Navbar() {
                       <span className="nav-section-label-text">COMMUNICATIONS</span>
                     </div>
                     {communicationsBadgeCount > 0 && <span className="nav-section-badge">{communicationsBadgeCount}</span>}
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.communications ? 'open' : ''}`}
                     />
                   </button>
@@ -725,7 +725,7 @@ function Navbar() {
             {(hasPermission('roles', 'read') || isAdmin) && (
               <div className="nav-section">
                 {showSectionHeaders && (
-                  <button 
+                  <button
                     type="button"
                     className="nav-section-header"
                     onClick={() => toggleSection('administration')}
@@ -734,8 +734,8 @@ function Navbar() {
                       <Shield size={16} />
                       <span className="nav-section-label-text">ADMINISTRATION</span>
                     </div>
-                    <ChevronRight 
-                      size={14} 
+                    <ChevronRight
+                      size={14}
                       className={`nav-section-arrow ${openSections.administration ? 'open' : ''}`}
                     />
                   </button>

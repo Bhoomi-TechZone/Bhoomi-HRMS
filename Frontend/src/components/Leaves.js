@@ -272,7 +272,7 @@ function Leaves() {
   const [hrmsSettings, setHrmsSettings] = useState(null);
   const [leaves, setLeaves] = useState([]);
   const [dropdownStatus, setDropdownStatus] = useState('All Statuses');
-  const [dateRange, setDateRange] = useState('');
+  const [dateFilter, setDateFilter] = useState({ from: '', to: '', preset: '' });
   const [openFilter, setOpenFilter] = useState(null);
   const [holidays, setHolidays] = useState([]);
   const [leaveBalance, setLeaveBalance] = useState({ monthlyQuota: 0, used: 0, remaining: 0 });
@@ -285,6 +285,8 @@ function Leaves() {
   const [selectedLeave, setSelectedLeave] = useState(null);
   const [openStatusDropdown, setOpenStatusDropdown] = useState(null);
   const [dropdownCoords, setDropdownCoords] = useState({ top: 0, left: 0 });
+  const [openActionMenu, setOpenActionMenu] = useState(null);
+  const [actionMenuCoords, setActionMenuCoords] = useState({ top: 0, bottom: 'auto', right: 16 });
   const [hoveredDesc, setHoveredDesc] = useState(null);
   const [descTooltipCoords, setDescTooltipCoords] = useState({ top: 'auto', bottom: 'auto', left: 0, showUpward: true });
   const [editingLeave, setEditingLeave] = useState(null);
@@ -296,6 +298,7 @@ function Leaves() {
   const [isAttachmentRemoved, setIsAttachmentRemoved] = useState(false);
   const [previewAttachmentUrl, setPreviewAttachmentUrl] = useState(null);
   const [previewAttachmentType, setPreviewAttachmentType] = useState(null);
+  const [previewAttachmentName, setPreviewAttachmentName] = useState('');
   const [formData, setFormData] = useState({
     leaveCategory: 'Casual Leave',
     leaveType: 'Personal',
@@ -351,6 +354,7 @@ function Leaves() {
   useEffect(() => {
     const handleClickOutside = () => {
       setOpenStatusDropdown(null);
+      setOpenActionMenu(null);
       setOpenFilter(null);
     };
     document.addEventListener('click', handleClickOutside);
@@ -380,6 +384,37 @@ function Leaves() {
   }, [leaves, location.search, location.pathname, navigate]);
 
   // Pagination calculations
+  const toLocalDateKey = useCallback((val) => {
+    if (!val) return '';
+    const d = new Date(val);
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }, []);
+
+  const resolvedDateBounds = useMemo(() => {
+    const now = new Date();
+    if (dateFilter.preset === 'Today') {
+      const todayKey = toLocalDateKey(now);
+      return { startDate: todayKey, endDate: todayKey };
+    }
+    if (dateFilter.preset === 'This Week') {
+      const weekAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+      return { startDate: toLocalDateKey(weekAgo), endDate: toLocalDateKey(now) };
+    }
+    if (dateFilter.preset === 'This Month') {
+      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+      return { startDate: toLocalDateKey(monthStart), endDate: toLocalDateKey(monthEnd) };
+    }
+    return {
+      startDate: dateFilter.from || '',
+      endDate: dateFilter.to || ''
+    };
+  }, [dateFilter, toLocalDateKey]);
+
   const filteredLeaves = useMemo(() => {
     let result = leaves;
 
@@ -426,29 +461,23 @@ function Leaves() {
       });
     }
 
-    // Filter by Date Range
-    if (dateRange && dateRange !== 'Any Date') {
-      const now = new Date();
+    // Filter by Between Date Range (leave period overlaps selected [startDate, endDate])
+    const { startDate, endDate } = resolvedDateBounds;
+    if (startDate || endDate) {
       result = result.filter(l => {
-        const leaveDate = new Date(l.createdAt || l.startDate);
-        
-        if (dateRange.includes('-')) {
-          // It's a specific date from input type=date (YYYY-MM-DD)
-          return leaveDate.toDateString() === new Date(dateRange).toDateString();
-        } else if (dateRange === 'Today') {
-          return leaveDate.toDateString() === now.toDateString();
-        } else if (dateRange === 'This Week') {
-          const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-          return leaveDate >= oneWeekAgo;
-        } else if (dateRange === 'This Month') {
-          return leaveDate.getMonth() === now.getMonth() && leaveDate.getFullYear() === now.getFullYear();
-        }
+        const leaveStartKey = toLocalDateKey(l.startDate || l.createdAt);
+        const leaveEndKey = toLocalDateKey(l.endDate || l.startDate || l.createdAt);
+        if (!leaveStartKey && !leaveEndKey) return false;
+        const effectiveStart = leaveStartKey || leaveEndKey;
+        const effectiveEnd = leaveEndKey || leaveStartKey;
+        if (startDate && effectiveEnd < startDate) return false;
+        if (endDate && effectiveStart > endDate) return false;
         return true;
       });
     }
 
     return result;
-  }, [leaves, filterStatus, dropdownStatus, searchQuery, dateRange]);
+  }, [leaves, filterStatus, dropdownStatus, searchQuery, resolvedDateBounds, toLocalDateKey]);
 
   const indexOfLastItem = currentPage * ITEMS_PER_PAGE;
   const indexOfFirstItem = indexOfLastItem - ITEMS_PER_PAGE;
@@ -592,6 +621,7 @@ function Leaves() {
         const res = await api.put(`/leaves/${editingLeave._id}`, data);
         if (res.data) {
           setLeaves(prev => prev.map(l => l._id === editingLeave._id ? res.data : l));
+          setSelectedLeave(prev => (prev && prev._id === editingLeave._id ? res.data : prev));
         }
         setEditingLeave(null);
       } else {
@@ -659,14 +689,43 @@ function Leaves() {
     }
   };
 
-  const handleDownloadAttachment = async (leave) => {
+  const handleOpenLeaveDetails = async (leave) => {
+    if (!leave) return;
+    setSelectedLeave(leave);
+    setShowDetailsModal(true);
+    setIsFlipped(false);
+    try {
+      const res = await api.get(`/leaves/${leave._id}/details`);
+      if (res?.data?._id) {
+        setSelectedLeave(prev => (prev && prev._id === leave._id ? res.data : prev));
+      }
+    } catch (err) {
+      // Keep initial list record if details fetch fails
+    }
+  };
+
+  const handleDownloadAttachment = async (leave, forceDownload = false) => {
     try {
       const response = await api.get(`/leaves/${leave._id}/attachment`, { responseType: 'blob' });
       const contentType = response.headers['content-type'] || 'application/octet-stream';
       const file = new Blob([response.data], { type: contentType });
       const url = window.URL.createObjectURL(file);
+      const fileName = leave.attachmentFileName || 'leave-attachment';
+
+      if (forceDownload) {
+        const link = document.createElement('a');
+        link.href = url;
+        link.setAttribute('download', fileName);
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.URL.revokeObjectURL(url);
+        return;
+      }
+
       setPreviewAttachmentUrl(url);
       setPreviewAttachmentType(contentType);
+      setPreviewAttachmentName(fileName);
     } catch (error) {
       if (error.response && error.response.data instanceof Blob) {
         const reader = new FileReader();
@@ -683,6 +742,15 @@ function Leaves() {
         alert(error.response?.data?.message || 'Error previewing attachment');
       }
     }
+  };
+
+  const closeAttachmentPreview = () => {
+    if (previewAttachmentUrl) {
+      window.URL.revokeObjectURL(previewAttachmentUrl);
+    }
+    setPreviewAttachmentUrl(null);
+    setPreviewAttachmentType(null);
+    setPreviewAttachmentName('');
   };
 
   const handleRespond = (leave) => {
@@ -782,16 +850,37 @@ function Leaves() {
     }
   };
 
+  const buildExportParams = () => {
+    const params = {};
+    const statusToSend = filterStatus
+      ? filterStatus.split(' ')[0].toLowerCase()
+      : (dropdownStatus !== 'All Statuses' ? dropdownStatus.toLowerCase() : '');
+    if (statusToSend) params.status = statusToSend;
+    if (searchQuery && searchQuery.trim()) params.search = searchQuery.trim();
+    if (resolvedDateBounds.startDate) params.startDate = resolvedDateBounds.startDate;
+    if (resolvedDateBounds.endDate) params.endDate = resolvedDateBounds.endDate;
+    return params;
+  };
+
+  const buildExportFilename = (ext) => {
+    const { startDate, endDate } = resolvedDateBounds;
+    if (startDate && endDate) return `leaves_${startDate}_to_${endDate}.${ext}`;
+    if (startDate) return `leaves_from_${startDate}.${ext}`;
+    if (endDate) return `leaves_until_${endDate}.${ext}`;
+    return `leaves.${ext}`;
+  };
+
   const handleExportExcel = async () => {
     try {
       const response = await api.get('/leaves/export/excel', {
+        params: buildExportParams(),
         responseType: 'blob'
       });
 
       const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
       const link = document.createElement('a');
       link.href = url;
-      link.setAttribute('download', 'leaves.xlsx');
+      link.setAttribute('download', buildExportFilename('xlsx'));
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -805,13 +894,14 @@ function Leaves() {
   const handleExportPDF = async () => {
     try {
       const response = await api.get('/leaves/export/pdf', {
+        params: buildExportParams(),
         responseType: 'blob'
       });
 
       const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }));
       const link = document.createElement('a');
       link.href = url;
-      link.setAttribute('download', 'leaves.pdf');
+      link.setAttribute('download', buildExportFilename('pdf'));
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -825,13 +915,14 @@ function Leaves() {
   const handleExportWord = async () => {
     try {
       const response = await api.get('/leaves/export/word', {
+        params: buildExportParams(),
         responseType: 'blob'
       });
 
       const url = window.URL.createObjectURL(new Blob([response.data]));
       const link = document.createElement('a');
       link.href = url;
-      link.setAttribute('download', 'leaves.docx');
+      link.setAttribute('download', buildExportFilename('docx'));
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -937,7 +1028,7 @@ function Leaves() {
         flexDirection: 'column',
         overflow: 'hidden',
         background: '#ffffff',
-        padding: '28px 24px',
+        padding: '18px 28px',
         boxSizing: 'border-box',
         fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', sans-serif"
       }}>
@@ -956,7 +1047,7 @@ function Leaves() {
 
         {/* Header Skeleton */}
         <div className="leaves-header" style={{
-          marginBottom: '28px',
+          marginBottom: '18px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -1366,17 +1457,17 @@ function Leaves() {
         }
       `}</style>
       <div className="leaves-page-wrap" style={{
-        height: '100vh',
+        height: 'calc(100vh - 30px)',
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
         background: '#ffffff',
-        padding: '28px 24px',
+        padding: '4px 12px 14px',
         boxSizing: 'border-box'
       }}>
         {/* Header */}
         <div className="leaves-header" style={{
-          marginBottom: '28px',
+          marginBottom: '18px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between'
@@ -1606,54 +1697,171 @@ function Leaves() {
                 onToggle={() => setOpenFilter(openFilter === 'status' ? null : 'status')}
                 onChange={(val) => { setDropdownStatus(val); setFilterStatus(''); }}
               />
-              <div style={{ position: 'relative' }}>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    const input = document.getElementById('dateFilterInput');
-                    if(input && input.showPicker) input.showPicker();
-                  }}
-                  style={{
-                    padding: '0 8px', 
-                    borderRadius: '5px', 
-                    border: '1px solid #cbd5e1', 
-                    fontSize: '11px', 
-                    color: '#334155', 
-                    background: 'white', 
-                    cursor: 'pointer', 
-                    fontFamily: 'inherit', 
-                    height: '24px', 
-                    display: 'flex', 
-                    alignItems: 'center', 
-                    justifyContent: 'space-between',
-                    gap: '6px',
-                    minWidth: '85px'
-                  }}
-                >
-                  <span>{dateRange ? new Date(dateRange).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Any Date'}</span>
-                  {dateRange ? (
-                    <span 
-                      onClick={(e) => { e.stopPropagation(); setDateRange(''); setCurrentPage(1); }}
-                      style={{ color: '#ef4444', display: 'flex', alignItems: 'center', padding: '2px' }}
-                    >
-                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                    </span>
-                  ) : (
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-                  )}
-                </button>
-                <input
-                  id="dateFilterInput"
-                  type="date"
-                  value={dateRange}
-                  onChange={(e) => { setDateRange(e.target.value); setCurrentPage(1); }}
-                  style={{
-                    position: 'absolute',
-                    visibility: 'hidden',
-                    top: '100%',
-                    left: 0
-                  }}
-                />
+              <div style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+                {(() => {
+                  const hasDateFilter = Boolean(dateFilter.preset || dateFilter.from || dateFilter.to);
+                  const fmtShort = (str) => new Date(`${str}T00:00:00`).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+                  let pillText = 'Any Date';
+                  if (dateFilter.preset) {
+                    pillText = dateFilter.preset;
+                  } else if (dateFilter.from && dateFilter.to) {
+                    pillText = `${fmtShort(dateFilter.from)} - ${fmtShort(dateFilter.to)}`;
+                  } else if (dateFilter.from) {
+                    pillText = `From ${fmtShort(dateFilter.from)}`;
+                  } else if (dateFilter.to) {
+                    pillText = `Until ${fmtShort(dateFilter.to)}`;
+                  }
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setOpenFilter(openFilter === 'date' ? null : 'date')}
+                        style={{
+                          padding: '0 8px',
+                          borderRadius: '5px',
+                          border: hasDateFilter ? '1px solid #3b775e' : '1px solid #cbd5e1',
+                          fontSize: '11px',
+                          color: hasDateFilter ? '#166534' : '#334155',
+                          background: hasDateFilter ? '#f0fdf4' : 'white',
+                          cursor: 'pointer',
+                          fontFamily: 'inherit',
+                          height: '24px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '6px',
+                          minWidth: '95px',
+                          fontWeight: hasDateFilter ? 600 : 400
+                        }}
+                      >
+                        <span>{pillText}</span>
+                        {hasDateFilter ? (
+                          <span
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDateFilter({ from: '', to: '', preset: '' });
+                              setCurrentPage(1);
+                            }}
+                            title="Clear date filter"
+                            style={{ color: '#ef4444', display: 'flex', alignItems: 'center', padding: '2px' }}
+                          >
+                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                          </span>
+                        ) : (
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                        )}
+                      </button>
+
+                      {openFilter === 'date' && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: 'calc(100% + 6px)',
+                            right: 0,
+                            background: '#ffffff',
+                            border: '1px solid #e2e8f0',
+                            borderRadius: '10px',
+                            boxShadow: '0 10px 25px rgba(15, 23, 42, 0.12)',
+                            padding: '12px',
+                            width: '260px',
+                            zIndex: 1000
+                          }}
+                        >
+                          <div style={{ fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '8px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                            Filter Between Dates
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '10px' }}>
+                            <div>
+                              <label style={{ display: 'block', fontSize: '10px', fontWeight: 600, color: '#64748b', marginBottom: '4px' }}>From Date</label>
+                              <input
+                                type="date"
+                                value={dateFilter.from}
+                                max={dateFilter.to || undefined}
+                                onChange={(e) => {
+                                  const nextFrom = e.target.value;
+                                  setDateFilter(prev => ({
+                                    from: nextFrom,
+                                    to: prev.to && nextFrom && prev.to < nextFrom ? nextFrom : prev.to,
+                                    preset: ''
+                                  }));
+                                  setCurrentPage(1);
+                                }}
+                                style={{ width: '100%', padding: '5px 6px', fontSize: '11px', border: '1px solid #cbd5e1', borderRadius: '6px', color: '#0f172a', boxSizing: 'border-box' }}
+                              />
+                            </div>
+                            <div>
+                              <label style={{ display: 'block', fontSize: '10px', fontWeight: 600, color: '#64748b', marginBottom: '4px' }}>To Date</label>
+                              <input
+                                type="date"
+                                value={dateFilter.to}
+                                min={dateFilter.from || undefined}
+                                onChange={(e) => {
+                                  const nextTo = e.target.value;
+                                  setDateFilter(prev => ({
+                                    from: prev.from && nextTo && prev.from > nextTo ? nextTo : prev.from,
+                                    to: nextTo,
+                                    preset: ''
+                                  }));
+                                  setCurrentPage(1);
+                                }}
+                                style={{ width: '100%', padding: '5px 6px', fontSize: '11px', border: '1px solid #cbd5e1', borderRadius: '6px', color: '#0f172a', boxSizing: 'border-box' }}
+                              />
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', marginBottom: '10px' }}>
+                            {['Today', 'This Week', 'This Month'].map((presetLabel) => {
+                              const active = dateFilter.preset === presetLabel;
+                              return (
+                                <button
+                                  key={presetLabel}
+                                  type="button"
+                                  onClick={() => {
+                                    setDateFilter({ from: '', to: '', preset: active ? '' : presetLabel });
+                                    setCurrentPage(1);
+                                    setOpenFilter(null);
+                                  }}
+                                  style={{
+                                    padding: '3px 8px',
+                                    fontSize: '11px',
+                                    borderRadius: '999px',
+                                    border: active ? '1px solid #3b775e' : '1px solid #e2e8f0',
+                                    background: active ? '#ecfdf5' : '#f8fafc',
+                                    color: active ? '#166534' : '#475569',
+                                    fontWeight: active ? 600 : 500,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  {presetLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #f1f5f9', paddingTop: '8px' }}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDateFilter({ from: '', to: '', preset: '' });
+                                setCurrentPage(1);
+                              }}
+                              style={{ background: 'none', border: 'none', fontSize: '11px', color: '#ef4444', cursor: 'pointer', fontWeight: 600, padding: '2px 4px' }}
+                            >
+                              Clear
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setOpenFilter(null)}
+                              style={{ background: '#3b775e', color: '#fff', border: 'none', borderRadius: '6px', padding: '4px 12px', fontSize: '11px', fontWeight: 600, cursor: 'pointer' }}
+                            >
+                              Apply
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
             
@@ -1917,7 +2125,7 @@ function Leaves() {
                       <td data-label="Description" style={{ padding: "12px 16px", minWidth: "180px" }}>
                         <div 
                           className="custom-tooltip-container"
-                          onClick={() => { setSelectedLeave(leave); setShowDetailsModal(true); }}
+                          onClick={() => handleOpenLeaveDetails(leave)}
                           onMouseEnter={(e) => {
                             const rect = e.currentTarget.getBoundingClientRect();
                             const spaceBelow = window.innerHeight - rect.bottom;
@@ -2140,58 +2348,161 @@ function Leaves() {
                           )}
                         </td>
                       )}
-                      <td data-label="Actions" style={{ padding: "12px 16px", minWidth: "120px" }}>
-                        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', justifyContent: 'flex-start' }}>
-                          {/* View Button */}
-                          <button
-                            className="ist-action-btn"
-                            title="View"
-                            onClick={() => { setSelectedLeave(leave); setShowDetailsModal(true); }}
-                            onMouseEnter={e => e.currentTarget.style.background = '#f0fdf4'}
-                            onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                          >
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
-                          </button>
+                      <td data-label="Actions" style={{ padding: "12px 16px", minWidth: "110px" }}>
+                        {(() => {
+                          const canShowEdit = (isOwnLeave || isHrOrAdmin) && (leave.status !== 'approved' || isHrOrAdmin);
+                          const canShowRespond = Boolean(canRespond && !isOwnLeave);
+                          const canShowDelete = Boolean(hasDeletePermission && (isRoleAdmin || isOwnLeave) && leave.status === 'pending');
+                          const hasMoreActions = canShowRespond || canShowDelete;
 
-                          {/* Respond Button: Only HR/Admin and not own leave */}
-                          {canRespond && !isOwnLeave && (
-                            <button
-                              className="ist-action-btn"
-                              title="Respond"
-                              onClick={() => handleRespond(leave)}
-                              onMouseEnter={e => e.currentTarget.style.background = '#fef3c7'}
-                              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                            >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#d97706" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
-                            </button>
-                          )}
+                          return (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'nowrap', justifyContent: 'flex-start' }}>
+                              {/* View Button */}
+                              <button
+                                className="ist-action-btn"
+                                title="View"
+                                onClick={() => handleOpenLeaveDetails(leave)}
+                                onMouseEnter={e => e.currentTarget.style.background = '#f0fdf4'}
+                                onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                              >
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
+                              </button>
 
-                          {/* Edit Button: Only own leave and only if NOT approved */}
-                          {(isOwnLeave || isHrOrAdmin) && (leave.status !== 'approved' || isHrOrAdmin) && (
-                            <button
-                              className="ist-action-btn"
-                              title="Edit"
-                              onClick={() => handleEditLeave(leave)}
-                              onMouseEnter={e => e.currentTarget.style.background = '#eff6ff'}
-                              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                            >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>
-                            </button>
-                          )}
+                              {/* Edit Button: Only own leave (non-approved) or HR/Admin */}
+                              {canShowEdit && (
+                                <button
+                                  className="ist-action-btn"
+                                  title="Edit"
+                                  onClick={() => handleEditLeave(leave)}
+                                  onMouseEnter={e => e.currentTarget.style.background = '#eff6ff'}
+                                  onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                                >
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>
+                                </button>
+                              )}
 
-                          {/* Delete Button */}
-                          {hasDeletePermission && (isRoleAdmin || isOwnLeave) && leave.status === 'pending' && (
-                            <button
-                              className="ist-action-btn"
-                              title="Delete"
-                              onClick={() => handleDeleteLeave(leave._id)}
-                              onMouseEnter={e => e.currentTarget.style.background = '#fff1f2'}
-                              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                            >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#e11d48" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></svg>
-                            </button>
-                          )}
-                        </div>
+                              {/* Three-Dot Menu for Remaining Actions */}
+                              {hasMoreActions && (
+                                <div style={{ position: 'relative', display: 'inline-flex' }}>
+                                  <button
+                                    type="button"
+                                    className="ist-action-btn"
+                                    title="More actions"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setOpenStatusDropdown(null);
+                                      setOpenFilter(null);
+                                      if (openActionMenu === leave._id) {
+                                        setOpenActionMenu(null);
+                                        return;
+                                      }
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      const spaceBelow = window.innerHeight - rect.bottom;
+                                      const showUpward = spaceBelow < 120;
+                                      setActionMenuCoords({
+                                        top: showUpward ? 'auto' : rect.bottom + 6,
+                                        bottom: showUpward ? window.innerHeight - rect.top + 6 : 'auto',
+                                        right: Math.max(12, window.innerWidth - rect.right)
+                                      });
+                                      setOpenActionMenu(leave._id);
+                                    }}
+                                    onMouseEnter={e => e.currentTarget.style.background = '#f1f5f9'}
+                                    onMouseLeave={e => e.currentTarget.style.background = openActionMenu === leave._id ? '#f1f5f9' : 'transparent'}
+                                    style={{ background: openActionMenu === leave._id ? '#f1f5f9' : 'transparent' }}
+                                  >
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#475569" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                      <circle cx="12" cy="5" r="1.5" fill="#475569" />
+                                      <circle cx="12" cy="12" r="1.5" fill="#475569" />
+                                      <circle cx="12" cy="19" r="1.5" fill="#475569" />
+                                    </svg>
+                                  </button>
+
+                                  {openActionMenu === leave._id && (
+                                    <div
+                                      onClick={(e) => e.stopPropagation()}
+                                      style={{
+                                        position: 'fixed',
+                                        top: actionMenuCoords.top !== 'auto' ? `${actionMenuCoords.top}px` : 'auto',
+                                        bottom: actionMenuCoords.bottom !== 'auto' ? `${actionMenuCoords.bottom}px` : 'auto',
+                                        right: `${actionMenuCoords.right}px`,
+                                        background: '#ffffff',
+                                        borderRadius: '10px',
+                                        padding: '5px',
+                                        minWidth: '138px',
+                                        boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.14), 0 4px 10px -4px rgba(15, 23, 42, 0.08)',
+                                        border: '1px solid #e2e8f0',
+                                        zIndex: 1000,
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        gap: '2px'
+                                      }}
+                                    >
+                                      {canShowRespond && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenActionMenu(null);
+                                            handleRespond(leave);
+                                          }}
+                                          onMouseEnter={e => e.currentTarget.style.background = '#fffbeb'}
+                                          onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                                          style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            gap: '8px',
+                                            width: '100%',
+                                            padding: '7px 10px',
+                                            border: 'none',
+                                            background: 'transparent',
+                                            borderRadius: '7px',
+                                            cursor: 'pointer',
+                                            fontSize: '12px',
+                                            fontWeight: 500,
+                                            color: '#b45309',
+                                            textAlign: 'left'
+                                          }}
+                                        >
+                                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#d97706" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
+                                          <span>Respond</span>
+                                        </button>
+                                      )}
+
+                                      {canShowDelete && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenActionMenu(null);
+                                            handleDeleteLeave(leave._id);
+                                          }}
+                                          onMouseEnter={e => e.currentTarget.style.background = '#fff1f2'}
+                                          onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                                          style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            gap: '8px',
+                                            width: '100%',
+                                            padding: '7px 10px',
+                                            border: 'none',
+                                            background: 'transparent',
+                                            borderRadius: '7px',
+                                            cursor: 'pointer',
+                                            fontSize: '12px',
+                                            fontWeight: 500,
+                                            color: '#e11d48',
+                                            textAlign: 'left'
+                                          }}
+                                        >
+                                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#e11d48" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></svg>
+                                          <span>Delete</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                     </tr>
                     );
@@ -3178,8 +3489,8 @@ function Leaves() {
         }}>
           <div onClick={(e) => e.stopPropagation()} style={{
             position: 'relative',
-            width: '100%',
-            maxWidth: '980px',
+            width: '94vw',
+            maxWidth: '1180px',
             transformStyle: 'preserve-3d',
             transition: 'transform 0.6s cubic-bezier(0.4, 0.2, 0.2, 1)',
             transform: isFlipped ? 'rotateY(180deg)' : 'rotateY(0deg)'
@@ -3393,40 +3704,64 @@ function Leaves() {
                         </div>
                       )
                     },
-                    ...(selectedLeave.attachmentFileName ? [{
+                    {
                       label: 'Attachment',
-                      value: (
-                        <button
-                          onClick={() => handleDownloadAttachment(selectedLeave)}
-                          style={{
-                            background: '#fff',
-                            border: '1px solid #cbd5e1',
-                            borderRadius: '7px',
-                            padding: '6px 14px',
-                            fontSize: '12px',
-                            color: '#3b775e',
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            fontFamily: 'Inter, -apple-system, sans-serif',
-                            transition: 'all 0.2s ease'
-                          }}
-                          onMouseEnter={(e) => {
-                            e.currentTarget.style.background = '#f0fdf4';
-                            e.currentTarget.style.borderColor = '#3b775e';
-                          }}
-                          onMouseLeave={(e) => {
-                            e.currentTarget.style.background = '#fff';
-                            e.currentTarget.style.borderColor = '#cbd5e1';
-                          }}
-                        >
-                          <FileTextIcon />
-                          <span>{selectedLeave.attachmentFileName}</span>
-                        </button>
+                      value: (selectedLeave.attachmentFileName || selectedLeave.attachmentFilePath || selectedLeave.r2Key) ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadAttachment(selectedLeave, false)}
+                            style={{
+                              background: '#ffffff',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: '8px',
+                              padding: '7px 14px',
+                              fontSize: '12.5px',
+                              color: '#166534',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '7px',
+                              fontFamily: 'Inter, -apple-system, sans-serif',
+                              transition: 'all 0.2s ease'
+                            }}
+                            onMouseEnter={(e) => {
+                              e.currentTarget.style.background = '#f0fdf4';
+                              e.currentTarget.style.borderColor = '#166534';
+                            }}
+                            onMouseLeave={(e) => {
+                              e.currentTarget.style.background = '#ffffff';
+                              e.currentTarget.style.borderColor = '#cbd5e1';
+                            }}
+                          >
+                            <FileTextIcon />
+                            <span>
+                              {selectedLeave.attachmentFileName || String(selectedLeave.attachmentFilePath || '').split('/').pop().split('?')[0] || 'View Attachment'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadAttachment(selectedLeave, true)}
+                            style={{
+                              background: '#f8fafc',
+                              border: '1px solid #e2e8f0',
+                              borderRadius: '8px',
+                              padding: '7px 12px',
+                              fontSize: '12px',
+                              color: '#334155',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              fontFamily: 'Inter, -apple-system, sans-serif'
+                            }}
+                          >
+                            Download
+                          </button>
+                        </div>
+                      ) : (
+                        <span style={{ fontSize: '12.5px', color: '#94a3b8' }}>No attachment uploaded</span>
                       )
-                    }] : []),
+                    },
                     ...(selectedLeave.approvedBy ? [{
                       label: selectedLeave.status === 'rejected' ? 'Rejected By' : 'Approved By',
                       topAlign: true,
@@ -3660,7 +3995,7 @@ function Leaves() {
 
       {/* File Preview Modal */}
       {previewAttachmentUrl && (
-        <div style={{
+        <div onClick={closeAttachmentPreview} style={{
           position: 'fixed',
           top: 0, left: 0, right: 0, bottom: 0,
           background: 'rgba(15, 23, 42, 0.4)',
@@ -3674,44 +4009,87 @@ function Leaves() {
           <div onClick={(e) => e.stopPropagation()} style={{
             background: 'white',
             borderRadius: '16px',
-            width: '100%',
-            maxWidth: '980px',
+            width: '94vw',
+            maxWidth: '1120px',
             boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04)',
             overflow: 'hidden',
             display: 'flex',
             flexDirection: 'column'
           }}>
             <div style={{
-              padding: '16px 20px',
+              padding: '16px 24px',
               borderBottom: '1px solid #f1f5f9',
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'space-between'
+              justifyContent: 'space-between',
+              gap: '12px'
             }}>
-              <h2 style={{ margin: 0, fontSize: '16px', fontWeight: '600', color: '#0f172a' }}>Attachment Preview</h2>
-              <button onClick={() => { setPreviewAttachmentUrl(null); setPreviewAttachmentType(null); }} style={{
-                background: 'transparent',
-                border: 'none',
-                fontSize: '24px',
-                color: '#94a3b8',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'color 0.2s',
-                width: '32px',
-                height: '32px',
-                borderRadius: '6px'
-              }}
-              onMouseEnter={(e) => { e.currentTarget.style.background = '#f1f5f9'; e.currentTarget.style.color = '#0f172a'; }}
-              onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = '#94a3b8'; }}
-              >&times;</button>
+              <h2 style={{ margin: 0, fontSize: '16px', fontWeight: '600', color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {previewAttachmentName || 'Attachment Preview'}
+              </h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                <a
+                  href={previewAttachmentUrl}
+                  download={previewAttachmentName || 'leave-attachment'}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: '7px',
+                    border: '1px solid #cbd5e1',
+                    background: '#f8fafc',
+                    color: '#0f172a',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    textDecoration: 'none'
+                  }}
+                >
+                  Download
+                </a>
+                <button onClick={closeAttachmentPreview} style={{
+                  background: 'transparent',
+                  border: 'none',
+                  fontSize: '24px',
+                  color: '#94a3b8',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  transition: 'color 0.2s',
+                  width: '32px',
+                  height: '32px',
+                  borderRadius: '6px'
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = '#f1f5f9'; e.currentTarget.style.color = '#0f172a'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = '#94a3b8'; }}
+                >&times;</button>
+              </div>
             </div>
-            <div style={{ padding: '20px', display: 'flex', justifyContent: 'center', background: '#f8fafc', maxHeight: '70vh', overflow: 'auto' }}>
+            <div style={{ padding: '20px', display: 'flex', justifyContent: 'center', alignItems: 'center', background: '#f8fafc', minHeight: '280px', maxHeight: '72vh', overflow: 'auto' }}>
               {previewAttachmentType && previewAttachmentType.startsWith('image/') ? (
-                <img src={previewAttachmentUrl} alt="Attachment Preview" style={{ maxWidth: '100%', borderRadius: '8px' }} />
+                <img src={previewAttachmentUrl} alt={previewAttachmentName || 'Attachment Preview'} style={{ maxWidth: '100%', maxHeight: '66vh', borderRadius: '8px' }} />
+              ) : (previewAttachmentType && (previewAttachmentType.includes('pdf') || previewAttachmentType.startsWith('text/'))) ? (
+                <iframe src={previewAttachmentUrl} title={previewAttachmentName || 'Attachment Preview'} style={{ width: '100%', height: '65vh', border: 'none', borderRadius: '8px' }} />
               ) : (
-                <iframe src={previewAttachmentUrl} title="Attachment Preview" style={{ width: '100%', height: '60vh', border: 'none', borderRadius: '8px' }} />
+                <div style={{ textAlign: 'center', padding: '24px' }}>
+                  <p style={{ margin: '0 0 12px', fontSize: '14px', color: '#475569' }}>
+                    Inline preview is not supported for this file format ({previewAttachmentName || 'document'}).
+                  </p>
+                  <a
+                    href={previewAttachmentUrl}
+                    download={previewAttachmentName || 'leave-attachment'}
+                    style={{
+                      display: 'inline-block',
+                      padding: '9px 18px',
+                      borderRadius: '8px',
+                      background: '#166534',
+                      color: '#ffffff',
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      textDecoration: 'none'
+                    }}
+                  >
+                    Download Attachment
+                  </a>
+                </div>
               )}
             </div>
           </div>

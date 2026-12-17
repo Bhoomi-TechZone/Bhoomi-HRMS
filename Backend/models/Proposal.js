@@ -105,6 +105,15 @@ const proposalSchema = new mongoose.Schema({
         type: Number,
         default: 0
     },
+    roundingMode: {
+        type: String,
+        enum: ['none', 'nearest', 'up'],
+        default: 'none'
+    },
+    roundOff: {
+        type: Number,
+        default: 0
+    },
     total: {
         type: Number,
         required: true

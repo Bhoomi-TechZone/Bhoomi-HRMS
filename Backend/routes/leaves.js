@@ -15,21 +15,69 @@ const { sendNotification } = require('../utils/socketNotifier');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const {
+  uploadToR2,
+  deleteFromR2,
+  getBufferFromR2,
+  extractKeyFromUrl,
+  resolveDocumentMimeType,
+} = require('../utils/cloudflareStorage');
 
-// Configure multer for leave attachments
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const uploadPath = path.join(__dirname, '../uploads/leave-attachments');
-    if (!fs.existsSync(uploadPath)) {
-      fs.mkdirSync(uploadPath, { recursive: true });
-    }
-    cb(null, uploadPath);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + '-' + file.originalname);
+const isR2Configured = () => Boolean(
+  process.env.CLOUDFLARE_R2_ENDPOINT &&
+  process.env.CLOUDFLARE_R2_ACCESS_KEY_ID &&
+  process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY &&
+  process.env.CLOUDFLARE_R2_BUCKET_NAME
+);
+
+// Configure multer memory storage for Cloudflare R2 leave attachments
+const storage = multer.memoryStorage();
+
+async function storeLeaveAttachment(file) {
+  if (!file) return null;
+  const resolvedMime = resolveDocumentMimeType(file.mimetype, file.originalname);
+  if (isR2Configured()) {
+    const uploaded = await uploadToR2(file.buffer, 'leave-attachments', file.originalname, resolvedMime);
+    return {
+      attachmentFileName: file.originalname,
+      attachmentFilePath: uploaded.url,
+      r2Key: uploaded.key,
+    };
   }
-});
+  const uploadPath = path.join(__dirname, '../uploads/leave-attachments');
+  if (!fs.existsSync(uploadPath)) {
+    fs.mkdirSync(uploadPath, { recursive: true });
+  }
+  const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+  const localFilePath = path.join(uploadPath, `${uniqueSuffix}-${file.originalname}`);
+  fs.writeFileSync(localFilePath, file.buffer);
+  return {
+    attachmentFileName: file.originalname,
+    attachmentFilePath: localFilePath,
+    r2Key: null,
+  };
+}
+
+async function deleteLeaveAttachment(leave) {
+  if (!leave) return;
+  let r2Key = leave.r2Key || '';
+  if (!r2Key && leave.attachmentFilePath && /^https?:\/\//i.test(String(leave.attachmentFilePath))) {
+    r2Key = extractKeyFromUrl(leave.attachmentFilePath) || '';
+  }
+  const bucketName = process.env.CLOUDFLARE_R2_BUCKET_NAME;
+  if (r2Key && bucketName && r2Key.startsWith(`${bucketName}/`)) {
+    r2Key = r2Key.slice(bucketName.length + 1);
+  }
+  if (r2Key && isR2Configured()) {
+    await deleteFromR2(r2Key);
+  } else if (leave.attachmentFilePath && fs.existsSync(leave.attachmentFilePath)) {
+    try {
+      fs.unlinkSync(leave.attachmentFilePath);
+    } catch (e) {
+      // Ignore unlink errors for legacy paths
+    }
+  }
+}
 
 const upload = multer({ 
   storage,
@@ -266,7 +314,7 @@ router.get('/', auth, async (req, res) => {
 
     if (!usePagination) {
       // OPTIMIZED: Use cache for legacy mode (15 second cache per user)
-      const cacheKey = `leaves:all:${employeeId || req.user._id}`;
+      const cacheKey = `leaves:all:v2:${employeeId || req.user._id}`;
       const cached = dashboardCache.get(cacheKey);
       
       if (cached) {
@@ -278,8 +326,8 @@ router.get('/', auth, async (req, res) => {
       const startTime = Date.now();
       const leaves = await Leave.find(query)
         .select(selectFields)
-        .populate('employee', 'firstName lastName employeeId department designation')
-        .populate('approvedBy', 'firstName lastName')
+        .populate('employee', 'firstName lastName employeeId department designation profileImage')
+        .populate('approvedBy', 'firstName lastName profileImage')
         .sort({ createdAt: -1 })
         .lean();
 
@@ -413,22 +461,104 @@ router.delete('/holidays/:id', auth, checkPermission('leaves', 'delete'), async 
   }
 });
 
+// Format a Date into YYYY-MM-DD in the caller's timezone for accurate date-range filtering
+const toDateKeyInTimezone = (dateVal, timeZone = 'Asia/Kolkata') => {
+  if (!dateVal) return '';
+  const dt = new Date(dateVal);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(dt);
+  } catch (_) {
+    return dt.toISOString().slice(0, 10);
+  }
+};
+
+// Shared scoped & filtered query builder for Excel, PDF, and Word exports
+const getFilteredLeavesForExport = async (req) => {
+  const { query } = await getScopedLeaveQuery(req.user._id || req.user.userId, req.query.employeeId);
+  const statusParam = String(req.query.status || '').trim().toLowerCase();
+  if (['pending', 'approved', 'rejected'].includes(statusParam)) {
+    query.status = statusParam;
+  }
+
+  let leaves = await Leave.find(query)
+    .populate('employee', 'firstName lastName employeeId email')
+    .populate('approvedBy', 'firstName lastName')
+    .sort({ createdAt: -1 })
+    .lean();
+
+  const tz = req.headers['x-timezone'] || 'Asia/Kolkata';
+  const startDate = String(req.query.startDate || '').trim();
+  const endDate = String(req.query.endDate || '').trim();
+
+  if (startDate || endDate) {
+    leaves = leaves.filter((leave) => {
+      const leaveStartKey = toDateKeyInTimezone(leave.startDate || leave.createdAt, tz);
+      const leaveEndKey = toDateKeyInTimezone(leave.endDate || leave.startDate || leave.createdAt, tz);
+      if (!leaveStartKey && !leaveEndKey) return false;
+      const effectiveStart = leaveStartKey || leaveEndKey;
+      const effectiveEnd = leaveEndKey || leaveStartKey;
+      if (startDate && effectiveEnd < startDate) return false;
+      if (endDate && effectiveStart > endDate) return false;
+      return true;
+    });
+  }
+
+  const search = String(req.query.search || '').trim().toLowerCase();
+  if (search) {
+    leaves = leaves.filter((l) => {
+      const emp = typeof l.employee === 'object' && l.employee !== null ? l.employee : {};
+      const empDirectName = typeof l.employee === 'string' ? l.employee.toLowerCase() : '';
+      const empFirstName = (emp.firstName || '').toLowerCase();
+      const empLastName = (emp.lastName || '').toLowerCase();
+      const empFullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim().toLowerCase();
+      const empId = (emp.employeeId || emp.empId || '').toLowerCase();
+      const empEmail = (emp.email || '').toLowerCase();
+      const leaveCat = (l.leaveCategory || '').toLowerCase();
+      const leaveTyp = (l.leaveType || '').toLowerCase();
+      const duration = (l.durationType || '').toLowerCase();
+      const reason = (l.reason || '').toLowerCase();
+      const desc = (l.description || '').toLowerCase();
+      const status = (l.status || '').toLowerCase();
+
+      return (
+        empFullName.includes(search) ||
+        empDirectName.includes(search) ||
+        empFirstName.includes(search) ||
+        empLastName.includes(search) ||
+        empId.includes(search) ||
+        empEmail.includes(search) ||
+        leaveCat.includes(search) ||
+        leaveTyp.includes(search) ||
+        duration.includes(search) ||
+        reason.includes(search) ||
+        desc.includes(search) ||
+        status.includes(search)
+      );
+    });
+  }
+
+  return { leaves, statusParam, startDate, endDate, search };
+};
+
 // Export Leaves to Excel
 router.get('/export/excel', auth, async (req, res) => {
   try {
-    const { query } = await getScopedLeaveQuery(req.user._id || req.user.userId, req.query.employeeId);
-
-    const leaves = await Leave.find(query)
-      .populate('employee', 'firstName lastName employeeId')
-      .populate('approvedBy', 'firstName lastName')
-      .sort({ createdAt: -1 });
+    const { leaves } = await getFilteredLeavesForExport(req);
 
     const data = leaves.map(leave => ({
       'Employee ID': leave.employee?.employeeId || 'N/A',
       'Employee Name': leave.employee ? `${leave.employee.firstName} ${leave.employee.lastName}` : 'N/A',
+      'Category': leave.leaveCategory || 'N/A',
       'Leave Type': leave.leaveType,
-      'Start Date': new Date(leave.startDate).toLocaleDateString(),
-      'End Date': new Date(leave.endDate).toLocaleDateString(),
+      'Duration': leave.durationType || 'Full Day',
+      'Start Date': new Date(leave.startDate).toLocaleDateString('en-IN'),
+      'End Date': new Date(leave.endDate).toLocaleDateString('en-IN'),
       'Reason': leave.reason,
       'Status': leave.status,
       'Applied On': leave.createdAt ? new Date(leave.createdAt).toLocaleString('en-US', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true }) + ' IST' : 'N/A',
@@ -437,7 +567,9 @@ router.get('/export/excel', auth, async (req, res) => {
     }));
 
     const wb = xlsx.utils.book_new();
-    const ws = xlsx.utils.json_to_sheet(data);
+    const ws = xlsx.utils.json_to_sheet(
+      data.length > 0 ? data : [{ Message: 'No leave records match the selected filters' }]
+    );
     xlsx.utils.book_append_sheet(wb, ws, 'Leaves');
 
     const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
@@ -454,12 +586,7 @@ router.get('/export/excel', auth, async (req, res) => {
 // Export Leaves to PDF
 router.get('/export/pdf', auth, async (req, res) => {
   try {
-    const { query } = await getScopedLeaveQuery(req.user._id || req.user.userId, req.query.employeeId);
-
-    const leaves = await Leave.find(query)
-      .populate('employee', 'firstName lastName employeeId')
-      .populate('approvedBy', 'firstName lastName')
-      .sort({ createdAt: -1 });
+    const { leaves, statusParam, startDate, endDate, search } = await getFilteredLeavesForExport(req);
 
     const doc = new PDFDocument({ margin: 50 });
 
@@ -469,34 +596,48 @@ router.get('/export/pdf', auth, async (req, res) => {
     doc.pipe(res);
 
     doc.fontSize(20).text('Leave Records', { align: 'center' });
-    doc.moveDown();
-    doc.fontSize(10).text(`Generated on: ${new Date().toLocaleDateString()}`, { align: 'center' });
-    doc.moveDown(2);
+    doc.moveDown(0.5);
+    doc.fontSize(10).text(`Generated on: ${new Date().toLocaleDateString('en-IN')}`, { align: 'center' });
 
-    leaves.forEach((leave, index) => {
-      if (index > 0) doc.moveDown();
+    const filterParts = [];
+    if (statusParam) filterParts.push(`Status: ${statusParam.toUpperCase()}`);
+    if (startDate && endDate) filterParts.push(`Period: ${startDate} to ${endDate}`);
+    else if (startDate) filterParts.push(`From: ${startDate}`);
+    else if (endDate) filterParts.push(`Until: ${endDate}`);
+    if (search) filterParts.push(`Search: "${search}"`);
+    filterParts.push(`Total Records: ${leaves.length}`);
+    doc.moveDown(0.3);
+    doc.fontSize(9).fillColor('#555').text(filterParts.join('  |  '), { align: 'center' });
+    doc.fillColor('#000').moveDown(1.5);
 
-      doc.fontSize(12).fillColor('#333').text(`Leave #${index + 1}`, { underline: true });
-      doc.moveDown(0.5);
+    if (leaves.length === 0) {
+      doc.fontSize(11).fillColor('#666').text('No leave records match the selected filters.', { align: 'center' });
+    } else {
+      leaves.forEach((leave, index) => {
+        if (index > 0) doc.moveDown();
 
-      doc.fontSize(10).fillColor('#000');
-      doc.text(`Employee: ${leave.employee ? `${leave.employee.firstName} ${leave.employee.lastName}` : 'N/A'}`);
-      doc.text(`Leave Type: ${leave.leaveType}`);
-      doc.text(`Period: ${new Date(leave.startDate).toLocaleDateString()} - ${new Date(leave.endDate).toLocaleDateString()}`);
-      doc.text(`Reason: ${leave.reason}`);
-      doc.text(`Status: ${leave.status.toUpperCase()}`);
-      if (leave.approvedBy) {
-        doc.text(`Approved By: ${leave.approvedBy.firstName} ${leave.approvedBy.lastName}`);
-      }
-      if (leave.adminResponse) {
-        doc.text(`Admin Response: ${leave.adminResponse}`);
-      }
-      doc.text(`Applied On: ${leave.createdAt ? new Date(leave.createdAt).toLocaleString('en-US', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true }) + ' IST' : 'N/A'}`);
+        doc.fontSize(12).fillColor('#333').text(`Leave #${index + 1}`, { underline: true });
+        doc.moveDown(0.5);
 
-      if (index < leaves.length - 1) {
-        doc.moveDown().strokeColor('#ccc').lineWidth(0.5).moveTo(50, doc.y).lineTo(550, doc.y).stroke();
-      }
-    });
+        doc.fontSize(10).fillColor('#000');
+        doc.text(`Employee: ${leave.employee ? `${leave.employee.firstName} ${leave.employee.lastName} (${leave.employee.employeeId || 'N/A'})` : 'N/A'}`);
+        doc.text(`Category / Type: ${leave.leaveCategory || 'N/A'} - ${leave.leaveType} (${leave.durationType || 'Full Day'})`);
+        doc.text(`Period: ${new Date(leave.startDate).toLocaleDateString('en-IN')} - ${new Date(leave.endDate).toLocaleDateString('en-IN')}`);
+        doc.text(`Reason: ${leave.reason}`);
+        doc.text(`Status: ${leave.status.toUpperCase()}`);
+        if (leave.approvedBy) {
+          doc.text(`Approved By: ${leave.approvedBy.firstName} ${leave.approvedBy.lastName}`);
+        }
+        if (leave.adminResponse) {
+          doc.text(`Admin Response: ${leave.adminResponse}`);
+        }
+        doc.text(`Applied On: ${leave.createdAt ? new Date(leave.createdAt).toLocaleString('en-US', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true }) + ' IST' : 'N/A'}`);
+
+        if (index < leaves.length - 1) {
+          doc.moveDown().strokeColor('#ccc').lineWidth(0.5).moveTo(50, doc.y).lineTo(550, doc.y).stroke();
+        }
+      });
+    }
 
     doc.end();
   } catch (error) {
@@ -508,12 +649,7 @@ router.get('/export/pdf', auth, async (req, res) => {
 // Export Leaves to Word
 router.get('/export/word', auth, async (req, res) => {
   try {
-    const { query } = await getScopedLeaveQuery(req.user._id || req.user.userId, req.query.employeeId);
-
-    const leaves = await Leave.find(query)
-      .populate('employee', 'firstName lastName employeeId')
-      .populate('approvedBy', 'firstName lastName')
-      .sort({ createdAt: -1 });
+    const { leaves } = await getFilteredLeavesForExport(req);
 
     const tableRows = [
       new TableRow({
@@ -606,15 +742,19 @@ router.post('/', auth, checkPermission('leaves', 'create'), handleUploadAttachme
       employee: req.user._id
     };
 
-    // Add file information if uploaded
+    // Add file information if uploaded (Cloudflare R2)
     if (req.file) {
-      leaveData.attachmentFileName = req.file.originalname;
-      leaveData.attachmentFilePath = req.file.path;
+      const storedAttachment = await storeLeaveAttachment(req.file);
+      if (storedAttachment) {
+        leaveData.attachmentFileName = storedAttachment.attachmentFileName;
+        leaveData.attachmentFilePath = storedAttachment.attachmentFilePath;
+        leaveData.r2Key = storedAttachment.r2Key;
+      }
     }
 
     const leave = await Leave.create(leaveData);
 
-    await leave.populate('employee', 'firstName lastName employeeId');
+    await leave.populate('employee', 'firstName lastName employeeId department designation profileImage');
 
     // Notify appropriate roles based on applicant's department
     try {
@@ -740,17 +880,22 @@ router.put('/:id', auth, handleUploadAttachment, async (req, res) => {
       if (description !== undefined) updateData.description = description;
 
       if (req.file) {
-        updateData.attachmentFileName = req.file.originalname;
-        updateData.attachmentFilePath = req.file.path;
-        if (existingLeave.attachmentFilePath && existingLeave.attachmentFilePath !== req.file.path && fs.existsSync(existingLeave.attachmentFilePath)) {
-          try { fs.unlinkSync(existingLeave.attachmentFilePath); } catch (e) {}
+        const storedAttachment = await storeLeaveAttachment(req.file);
+        if (storedAttachment) {
+          updateData.attachmentFileName = storedAttachment.attachmentFileName;
+          updateData.attachmentFilePath = storedAttachment.attachmentFilePath;
+          updateData.r2Key = storedAttachment.r2Key;
         }
+        await deleteLeaveAttachment(existingLeave).catch((err) =>
+          console.warn('[Leaves API] Failed deleting previous leave attachment:', err.message)
+        );
       } else if (req.body.removeAttachment === 'true' || req.body.removeAttachment === true) {
         updateData.attachmentFileName = '';
         updateData.attachmentFilePath = '';
-        if (existingLeave.attachmentFilePath && fs.existsSync(existingLeave.attachmentFilePath)) {
-          try { fs.unlinkSync(existingLeave.attachmentFilePath); } catch (e) {}
-        }
+        updateData.r2Key = null;
+        await deleteLeaveAttachment(existingLeave).catch((err) =>
+          console.warn('[Leaves API] Failed deleting removed leave attachment:', err.message)
+        );
       }
 
       // If re-editing a rejected leave, reset status to pending
@@ -760,8 +905,8 @@ router.put('/:id', auth, handleUploadAttachment, async (req, res) => {
       }
 
       const leave = await Leave.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true })
-        .populate('employee', 'firstName lastName employeeId department designation')
-        .populate('approvedBy', 'firstName lastName');
+        .populate('employee', 'firstName lastName employeeId department designation profileImage')
+        .populate('approvedBy', 'firstName lastName profileImage');
 
       // OPTIMIZED: Invalidate cache on update
       dashboardCache.invalidatePattern('leaves:*');
@@ -913,7 +1058,11 @@ router.delete('/:id', auth, checkPermission('leaves', 'delete'), async (req, res
       return res.status(400).json({ message: `Cannot delete a leave that is already ${leave.status}` });
     }
 
+    await deleteLeaveAttachment(leave).catch((err) =>
+      console.warn('[Leaves API] Failed deleting leave attachment on delete:', err.message)
+    );
     await Leave.findByIdAndDelete(req.params.id);
+    dashboardCache.invalidatePattern('leaves:*');
     res.json({ message: 'Leave deleted successfully' });
   } catch (error) {
     console.error('Error deleting leave:', error);
@@ -921,7 +1070,7 @@ router.delete('/:id', auth, checkPermission('leaves', 'delete'), async (req, res
   }
 });
 
-// Download leave attachment
+// Download leave attachment (Cloudflare R2 first, legacy local fallback)
 router.get('/:id/attachment', auth, async (req, res) => {
   try {
     const leave = await Leave.findById(req.params.id);
@@ -930,30 +1079,56 @@ router.get('/:id/attachment', auth, async (req, res) => {
       return res.status(404).json({ message: 'Leave not found' });
     }
 
-    if (!leave.attachmentFilePath) {
+    if (!leave.attachmentFilePath && !leave.r2Key) {
       return res.status(404).json({ message: 'No attachment found for this leave' });
+    }
+
+    const filename = leave.attachmentFileName || path.basename(String(leave.attachmentFilePath || 'attachment').split('?')[0]);
+    const mimeType = resolveDocumentMimeType('', filename);
+
+    let r2Key = leave.r2Key || '';
+    if (!r2Key && leave.attachmentFilePath && /^https?:\/\//i.test(String(leave.attachmentFilePath))) {
+      r2Key = extractKeyFromUrl(leave.attachmentFilePath) || '';
+    }
+    const bucketName = process.env.CLOUDFLARE_R2_BUCKET_NAME;
+    if (r2Key && bucketName && r2Key.startsWith(`${bucketName}/`)) {
+      r2Key = r2Key.slice(bucketName.length + 1);
+    }
+
+    if (r2Key && isR2Configured()) {
+      try {
+        const buffer = await getBufferFromR2(r2Key);
+        const safeName = String(filename || 'attachment').replace(/[\r\n"]/g, '_');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Content-Disposition', `inline; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+        res.setHeader('Content-Length', buffer.length);
+        return res.send(buffer);
+      } catch (r2Err) {
+        console.warn('[Leaves API] R2 attachment read failed, trying local fallback:', r2Err.message);
+      }
     }
 
     let downloadPath = leave.attachmentFilePath;
 
-    // Check if stored path exists
-    if (!fs.existsSync(downloadPath)) {
-      // Fallback: Check in local uploads folder by filename
-      const filename = path.basename(leave.attachmentFilePath);
-      const localPath = path.join(__dirname, '../uploads/leave-attachments', filename);
-      if (fs.existsSync(localPath)) {
+    // Check if stored path exists on local disk (legacy fallback)
+    if (!downloadPath || !fs.existsSync(downloadPath)) {
+      const baseName = path.basename(String(leave.attachmentFilePath || ''));
+      const localPath = path.join(__dirname, '../uploads/leave-attachments', baseName);
+      if (baseName && fs.existsSync(localPath)) {
         downloadPath = localPath;
-      } else {
-        // Second fallback: Check by original file name
+      } else if (leave.attachmentFileName) {
         const localPathAlt = path.join(__dirname, '../uploads/leave-attachments', leave.attachmentFileName);
         if (fs.existsSync(localPathAlt)) {
           downloadPath = localPathAlt;
         } else {
-          return res.status(404).json({ message: 'Attachment file not found on disk' });
+          return res.status(404).json({ message: 'Attachment file not found' });
         }
+      } else {
+        return res.status(404).json({ message: 'Attachment file not found' });
       }
     }
 
+    res.setHeader('Content-Type', mimeType);
     res.sendFile(downloadPath);
   } catch (error) {
     console.error('Error downloading attachment:', error);
