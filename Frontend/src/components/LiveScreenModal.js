@@ -12,6 +12,7 @@ const LiveScreenModal = ({ employeeId, employeeName, onClose }) => {
   const containerRef = useRef(null);
   const peerConnectionRef = useRef(null);
   const socketRef = useRef(null);
+  const streamActiveRef = useRef(false);
 
   const [sessionId, setSessionId] = useState(null);
 
@@ -57,19 +58,21 @@ const LiveScreenModal = ({ employeeId, employeeName, onClose }) => {
 
     if (token) {
       const apiUrl = process.env.REACT_APP_API_URL;
-      const defaultSocketUrl = apiUrl.replace('/api', '');
+      const defaultSocketUrl = apiUrl ? apiUrl.replace('/api', '') : window.location.origin;
       socket = io(process.env.REACT_APP_SOCKET_URL || defaultSocketUrl, {
         auth: { token },
         path: '/socket.io',
         transports: ['websocket'],   // Skip polling → avoids "WebSocket closed before connection" error
         upgrade: false,              // Already on WebSocket, no upgrade needed
-        reconnectionAttempts: 3,
+        reconnectionAttempts: 10,
+        reconnectionDelay: 2000,
         timeout: 10000
       });
       socketRef.current = socket;
 
       // 1. Wait for socket to connect, THEN initiate Request via API
       const initiateRequest = () => {
+        if (currentSessionId) return;
         console.log('[MONITORING] Socket connected, requesting live stream...');
         api.post('/monitoring/request', { employeeId })
           .then(res => {
@@ -94,6 +97,8 @@ const LiveScreenModal = ({ employeeId, employeeName, onClose }) => {
       socket.on('monitoring:error', (data) => {
         if (data.sessionId !== currentSessionId) return;
         setLoading(false);
+        streamActiveRef.current = false;
+        setStreamActive(false);
         let msg = data.message || 'An error occurred with the monitoring session.';
         if (msg.includes('RTCPeerConnection') || msg.includes('addTrack') || msg.includes('signalingState') || msg.includes('closed')) {
           msg = 'Live stream connection timed out. Please try again.';
@@ -104,71 +109,119 @@ const LiveScreenModal = ({ employeeId, employeeName, onClose }) => {
       socket.on('monitoring:stopped', (data) => {
         if (data.sessionId !== currentSessionId) return;
         setLoading(false);
+        streamActiveRef.current = false;
         setStreamActive(false);
         setError('The monitoring session was stopped.');
       });
+
+      const closeActivePeerConnection = () => {
+        const oldPc = peerConnectionRef.current;
+        if (oldPc) {
+          oldPc.onicecandidate = null;
+          oldPc.ontrack = null;
+          oldPc.onconnectionstatechange = null;
+          oldPc.oniceconnectionstatechange = null;
+          try {
+            oldPc.close();
+          } catch (_) { }
+          peerConnectionRef.current = null;
+        }
+      };
+
+      const buildIceServers = () => {
+        const turnHost = process.env.REACT_APP_TURN_HOST || '187.127.186.224';
+        const turnPort = process.env.REACT_APP_TURN_PORT || '3478';
+        const turnUsername = process.env.REACT_APP_TURN_USERNAME || 'hrmsuser';
+        const turnCredential = process.env.REACT_APP_TURN_CREDENTIAL || 'hrms@secure2026';
+
+        const servers = [
+          { urls: process.env.REACT_APP_STUN_SERVER_URL || 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+          {
+            urls: process.env.REACT_APP_TURN_SERVER_URL || `turn:${turnHost}:${turnPort}`,
+            username: turnUsername,
+            credential: turnCredential
+          },
+          {
+            urls: process.env.REACT_APP_TURN_SERVER_URL_TCP || `turn:${turnHost}:${turnPort}?transport=tcp`,
+            username: turnUsername,
+            credential: turnCredential
+          }
+        ];
+
+        if (process.env.REACT_APP_TURNS_SERVER_URL) {
+          servers.push({
+            urls: process.env.REACT_APP_TURNS_SERVER_URL,
+            username: turnUsername,
+            credential: turnCredential
+          });
+        }
+        return servers;
+      };
 
       socket.on('webrtc:offer', async (data) => {
         if (data.sessionId !== currentSessionId) return;
         console.log('[WEBRTC] Offer received');
 
+        // Close any prior PeerConnection cleanly (supports agent ICE/TURN relay retries)
+        closeActivePeerConnection();
+
         const peerConnection = new RTCPeerConnection({
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun2.l.google.com:19302' },
-            {
-              urls: 'turn:openrelay.metered.ca:80',
-              username: 'openrelayproject',
-              credential: 'openrelayproject'
-            },
-            {
-              urls: 'turn:openrelay.metered.ca:443',
-              username: 'openrelayproject',
-              credential: 'openrelayproject'
-            },
-            {
-              urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-              username: 'openrelayproject',
-              credential: 'openrelayproject'
-            }
-          ],
-          iceCandidatePoolSize: 10
+          iceServers: buildIceServers(),
+          iceCandidatePoolSize: 10,
+          bundlePolicy: 'max-bundle',
+          rtcpMuxPolicy: 'require'
         });
         peerConnectionRef.current = peerConnection;
 
         peerConnection.onicecandidate = (event) => {
+          if (peerConnectionRef.current !== peerConnection) return;
           if (event.candidate) {
+            if (event.candidate.type === 'relay') {
+              console.log('[WEBRTC] TURN relay candidate gathered:', event.candidate.candidate);
+            }
+            const serializedCandidate = typeof event.candidate.toJSON === 'function'
+              ? event.candidate.toJSON()
+              : event.candidate;
             socket.emit('webrtc:ice-candidate', {
               sessionId: currentSessionId,
-              candidate: event.candidate
+              candidate: serializedCandidate
             });
           }
         };
 
         peerConnection.ontrack = (event) => {
+          if (peerConnectionRef.current !== peerConnection) return;
           console.log('[WEBRTC] Remote stream received');
           if (videoRef.current && event.streams[0]) {
             videoRef.current.srcObject = event.streams[0];
+            streamActiveRef.current = true;
             setStreamActive(true);
+            setError(null);
             setLoading(false);
           }
         };
 
         peerConnection.onconnectionstatechange = () => {
+          if (peerConnectionRef.current !== peerConnection) return;
           const state = peerConnection.connectionState;
           console.log('[WEBRTC] Connection state:', state);
           if (state === 'connected') {
-            // Clear any previous transient error
             setError(null);
+            streamActiveRef.current = true;
             setStreamActive(true);
+            setLoading(false);
           } else if (state === 'failed' || state === 'closed') {
-            // These are truly fatal — give up
+            streamActiveRef.current = false;
             setStreamActive(false);
+            setLoading(false);
             setError('WebRTC disconnected');
           }
-          // 'disconnected' is transient — browser will try to recover automatically
-          // 'connecting' and 'new' are normal startup states — ignore
+        };
+
+        peerConnection.oniceconnectionstatechange = () => {
+          if (peerConnectionRef.current !== peerConnection) return;
+          console.log('[WEBRTC] ICE connection state:', peerConnection.iceConnectionState);
         };
 
         try {
@@ -198,7 +251,7 @@ const LiveScreenModal = ({ employeeId, employeeName, onClose }) => {
           console.log('[WEBRTC] Answer created and sent');
         } catch (err) {
           console.error('[WEBRTC] Error handling offer:', err);
-          if (!streamActive) {
+          if (!streamActiveRef.current) {
             setError('Failed to establish connection.');
             setLoading(false);
           }

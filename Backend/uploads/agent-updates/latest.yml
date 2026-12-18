@@ -1,8 +1,8 @@
-﻿version: 1.2.1
+version: 1.2.8
 files:
-  - url: Bhoomi HRMS Agent Setup 1.2.1.exe
-    sha512: SIm9APgIAg2O7RSby+XcUTdhCjizdST45Qgv3NBg3+tsCiHg+4bQeLMEFzr/Zx/xbOOtdZ2i88DTtxmEBIjX1g==
-    size: 104106662
-path: Bhoomi HRMS Agent Setup 1.2.1.exe
-sha512: SIm9APgIAg2O7RSby+XcUTdhCjizdST45Qgv3NBg3+tsCiHg+4bQeLMEFzr/Zx/xbOOtdZ2i88DTtxmEBIjX1g==
-releaseDate: '2026-08-13T08:29:37.909Z'
+  - url: Bhoomi HRMS Agent Setup 1.2.8.exe
+    sha512: i0AHsBVMtOYg9oAXA5SNoGjWSSRV6bJc2j4GXFyt9bYO9kA+6r/h17xg/mxuwqYZPIBvatRTgNygHioJ2zvWdQ==
+    size: 95607535
+path: Bhoomi HRMS Agent Setup 1.2.8.exe
+sha512: i0AHsBVMtOYg9oAXA5SNoGjWSSRV6bJc2j4GXFyt9bYO9kA+6r/h17xg/mxuwqYZPIBvatRTgNygHioJ2zvWdQ==
+releaseDate: '2026-12-18T11:09:13.122Z'

@@ -85,11 +85,18 @@ io.on('connection', (socket) => {
       employeeName: `${socket.user.firstName} ${socket.user.lastName}`.trim(),
       status: 'tracking'
     });
-    // Update AgentStatus to online
+    // Update AgentStatus to online (preserve or set agent version when provided by desktop agent)
     const AgentStatus = require("./models/AgentStatus");
+    const socketAgentVersion = String(
+      socket.handshake.auth?.version || socket.handshake.headers?.['x-agent-version'] || ''
+    ).trim().replace(/^v/i, '');
+    const onlineSet = { isOnline: true, lastSeen: new Date() };
+    if (socketAgentVersion) {
+      onlineSet.version = socketAgentVersion;
+    }
     AgentStatus.findOneAndUpdate(
       { employeeId },
-      { isOnline: true, lastSeen: new Date() },
+      { $set: onlineSet },
       { upsert: true }
     ).catch(err => console.error('[Socket.IO] AgentStatus online update error:', err.message));
   }
@@ -192,6 +199,14 @@ app.use(express.json({
   }
 }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// Prevent stale caching of desktop agent update manifests (latest.yml)
+app.use('/uploads/agent-updates', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
 
 // Serve static files from uploads folder
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));

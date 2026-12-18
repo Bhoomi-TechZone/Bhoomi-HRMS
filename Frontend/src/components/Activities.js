@@ -261,6 +261,7 @@ function Activities() {
   const [showUniqueAppsModal, setShowUniqueAppsModal] = useState(false);
   const [expandedApp, setExpandedApp] = useState(null);
   const [showActiveTimeModal, setShowActiveTimeModal] = useState(false);
+  const [activitiesError, setActivitiesError] = useState('');
 
   // Access Policy Modal States
   const [showPolicyModal, setShowPolicyModal] = useState(false);
@@ -326,6 +327,7 @@ function Activities() {
   const fetchActivities = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     else setRefreshing(true);
+    setActivitiesError('');
 
     try {
       const endpoint = isPrivileged ? '/activity/admin' : '/activity/me';
@@ -339,17 +341,9 @@ function Activities() {
       setLastUpdated(new Date());
     } catch (err) {
       console.error('Error fetching activities:', err);
-      // Fallback mock data
-      setActivities([
-        { _id: 'mock1', employeeId: 'EMP184', employeeName: 'Boby Singh', role: 'Sales', appName: 'Google Chrome', startTime: new Date().toISOString(), durationSeconds: 640, idleSeconds: 90 },
-        { _id: 'mock2', employeeId: 'EMP185', employeeName: 'Rahul Verma', role: 'Developer', appName: 'Visual Studio Code', startTime: new Date().toISOString(), durationSeconds: 1200, idleSeconds: 30 },
-        { _id: 'mock3', employeeId: 'EMP190', employeeName: 'Amit Kumar', role: 'Marketing', appName: 'Microsoft Teams', startTime: new Date(Date.now() - 3600000).toISOString(), durationSeconds: 400, idleSeconds: 220 },
-      ]);
-      setLiveTracking([
-        { employeeId: 'EMP184', status: 'tracking' },
-        { employeeId: 'EMP185', status: 'tracking' }
-      ]);
-      setLastUpdated(new Date());
+      setActivities([]);
+      setLiveTracking([]);
+      setActivitiesError(err.response?.data?.message || 'Unable to fetch real-time activity logs.');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -395,12 +389,15 @@ function Activities() {
       path: '/socket.io',
       transports: ['websocket'],
       upgrade: false,
-      reconnectionAttempts: 5,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 2000,
+      reconnectionDelayMax: 30000,
       timeout: 10000
     });
 
     socket.on('connect', () => {
       console.log('[Activities Socket] Socket connection established successfully.');
+      fetchActivities(true);
     });
 
     socket.on('employee-connected', (data) => {
@@ -460,7 +457,7 @@ function Activities() {
       console.log('[Activities Socket] Cleaning up socket connection...');
       socket.disconnect();
     };
-  }, [isPrivileged]);
+  }, [isPrivileged, fetchActivities]);
 
   // Handle modal tracking click
   const handleTrackActivityClick = async (empId, name) => {
@@ -478,8 +475,7 @@ function Activities() {
       setTimelineActivities(currentShiftTimeline);
     } catch (err) {
       console.error('Failed to fetch detailed employee history:', err);
-      const fallback = activities.filter(act => act.employeeId === empId);
-      setTimelineActivities(fallback);
+      setTimelineActivities([]);
     } finally {
       setTimelineLoading(false);
     }
@@ -592,20 +588,66 @@ function Activities() {
     return Array.from(empMap.values()).sort((a, b) => b.activeSeconds - a.activeSeconds);
   }, [activities]);
 
-  // Sparkline data generators
+  // Sparkline data derived strictly from real activity timestamps across 6 intervals
   const sparklineData = useMemo(() => {
-    const generateSpark = (factor) => {
-      const pts = [2, 4, 3, 5, 4, 6];
-      return pts.map(p => Math.round(p * factor));
-    };
+    const bucketCount = 6;
+    const emptySeries = [0, 0, 0, 0, 0, 0];
+    if (!activities || activities.length === 0) {
+      return {
+        total: emptySeries,
+        active: emptySeries,
+        idle: emptySeries,
+        apps: emptySeries,
+      };
+    }
+
+    const timestamps = activities
+      .map(a => new Date(a.startTime).getTime())
+      .filter(t => Number.isFinite(t));
+
+    if (timestamps.length === 0) {
+      return {
+        total: emptySeries,
+        active: emptySeries,
+        idle: emptySeries,
+        apps: emptySeries,
+      };
+    }
+
+    const minTs = Math.min(...timestamps);
+    const maxTs = Math.max(...timestamps);
+    const span = Math.max(60 * 1000, maxTs - minTs);
+    const bucketSize = span / bucketCount;
+
+    const buckets = Array.from({ length: bucketCount }, () => ({
+      employees: new Set(),
+      activeSeconds: 0,
+      idleSeconds: 0,
+      apps: new Set(),
+    }));
+
+    activities.forEach(act => {
+      const ts = new Date(act.startTime).getTime();
+      if (!Number.isFinite(ts)) return;
+      const rawIdx = Math.floor((ts - minTs) / bucketSize);
+      const idx = Math.max(0, Math.min(bucketCount - 1, rawIdx));
+      const b = buckets[idx];
+      if (act.employeeId) b.employees.add(act.employeeId);
+      if (act.appName === 'System Idle (No Activity)') {
+        b.idleSeconds += act.durationSeconds || 0;
+      } else {
+        b.activeSeconds += act.durationSeconds || 0;
+        if (act.appName) b.apps.add(act.appName);
+      }
+    });
 
     return {
-      total: generateSpark(activities.length || 1),
-      active: generateSpark(metrics.totalActive ? Math.round(metrics.totalActive / 1000) : 1),
-      idle: generateSpark(metrics.totalIdle ? Math.round(metrics.totalIdle / 100) : 0.5),
-      apps: generateSpark(metrics.uniqueAppsCount || 1)
+      total: buckets.map(b => b.employees.size),
+      active: buckets.map(b => Math.round(b.activeSeconds)),
+      idle: buckets.map(b => Math.round(b.idleSeconds)),
+      apps: buckets.map(b => b.apps.size),
     };
-  }, [activities, metrics]);
+  }, [activities]);
 
   // Sparkline renderer
   const Sparkline = ({ data, color }) => {
@@ -1307,7 +1349,9 @@ function Activities() {
                   <td colSpan="9" style={{ textAlign: 'center', padding: '60px 0' }}>
                     <div className="is-empty-state">
                       <span style={{ fontSize: '32px', marginBottom: '8px' }}>📋</span>
-                      <p style={{ color: '#64748b', fontSize: '13px' }}>No activities logs found matching criteria.</p>
+                      <p style={{ color: activitiesError ? '#dc2626' : '#64748b', fontSize: '13px' }}>
+                        {activitiesError || 'No activity logs found matching criteria.'}
+                      </p>
                     </div>
                   </td>
                 </tr>
