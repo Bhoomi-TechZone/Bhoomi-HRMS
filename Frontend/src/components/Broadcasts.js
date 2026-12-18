@@ -511,21 +511,36 @@ function Broadcasts() {
     setShowModal(true);
   };
 
-  const buildAnnouncementFormData = () => {
-    const fd = new FormData();
-    fd.append('title', formData.title.trim());
-    fd.append('message', formData.message.trim());
-    fd.append('priority', formData.priority);
-    fd.append('category', formData.category || 'General');
-    fd.append('targetRoles', JSON.stringify(['ALL']));
-    fd.append('targetDepartments', JSON.stringify(['ALL']));
-    fd.append('sendInAppNotification', String(Boolean(formData.sendInAppNotification)));
-    fd.append('sendEmailNotification', String(Boolean(formData.sendEmailNotification)));
-    fd.append('allowComments', String(Boolean(formData.allowComments)));
-    if (formData.attachmentFile) {
-      fd.append('attachment', formData.attachmentFile);
+  const buildAnnouncementPayload = () => {
+    const basePayload = {
+      title: formData.title.trim(),
+      message: formData.message.trim(),
+      priority: formData.priority,
+      category: formData.category || 'General',
+      targetRoles: ['ALL'],
+      targetDepartments: ['ALL'],
+      sendInAppNotification: Boolean(formData.sendInAppNotification),
+      sendEmailNotification: Boolean(formData.sendEmailNotification),
+      allowComments: Boolean(formData.allowComments),
+      ...(formData.removeAttachment ? { removeAttachment: true } : {}),
+    };
+
+    if (!formData.attachmentFile) {
+      return basePayload;
     }
-    if (formData.removeAttachment) {
+
+    const fd = new FormData();
+    fd.append('title', basePayload.title);
+    fd.append('message', basePayload.message);
+    fd.append('priority', basePayload.priority);
+    fd.append('category', basePayload.category);
+    fd.append('targetRoles', JSON.stringify(basePayload.targetRoles));
+    fd.append('targetDepartments', JSON.stringify(basePayload.targetDepartments));
+    fd.append('sendInAppNotification', String(basePayload.sendInAppNotification));
+    fd.append('sendEmailNotification', String(basePayload.sendEmailNotification));
+    fd.append('allowComments', String(basePayload.allowComments));
+    fd.append('attachment', formData.attachmentFile);
+    if (basePayload.removeAttachment) {
       fd.append('removeAttachment', 'true');
     }
     return fd;
@@ -543,7 +558,7 @@ function Broadcasts() {
     }
     setSubmitting(true);
     try {
-      const payload = buildAnnouncementFormData();
+      const payload = buildAnnouncementPayload();
       await api.post('/broadcasts', payload);
       setShowModal(false);
       setFormData(INITIAL_ANNOUNCEMENT_FORM);
@@ -587,7 +602,7 @@ function Broadcasts() {
     }
     setSubmitting(true);
     try {
-      const payload = buildAnnouncementFormData();
+      const payload = buildAnnouncementPayload();
       await api.put(`/broadcasts/${editingBroadcast._id}`, payload);
       setShowEditModal(false);
       setEditingBroadcast(null);
