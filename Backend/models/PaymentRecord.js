@@ -74,6 +74,22 @@ const paymentRecordSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  attachmentUrl: {
+    type: String,
+    default: ''
+  },
+  attachmentR2Key: {
+    type: String,
+    default: ''
+  },
+  attachmentMimeType: {
+    type: String,
+    default: ''
+  },
+  attachmentSize: {
+    type: Number,
+    default: 0
+  },
   notes: {
     type: String,
     default: ''

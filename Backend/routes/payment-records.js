@@ -1,5 +1,9 @@
 const express = require('express');
 const mongoose = require('mongoose');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
 const Project = require('../models/Project');
 const router = express.Router();
 const PaymentRecord = require('../models/PaymentRecord');
@@ -8,6 +12,128 @@ const User = require('../models/User');
 const auth = require('../middleware/auth');
 const { sendCrmNotification } = require('../utils/crmNotifier');
 const { getModuleViewScope, getTeamUserIds } = require('../utils/roleAccess');
+const {
+  uploadToR2,
+  deleteFromR2,
+  getBufferFromR2,
+  extractKeyFromUrl,
+  resolveDocumentMimeType,
+} = require('../utils/cloudflareStorage');
+
+const ALLOWED_PAYMENT_RECEIPT_EXTS = new Set([
+  '.jpg', '.jpeg', '.png', '.webp', '.gif',
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx'
+]);
+const ALLOWED_PAYMENT_RECEIPT_MIMES = new Set([
+  'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif',
+  'application/pdf', 'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/octet-stream'
+]);
+
+const isR2Configured = () => Boolean(
+  process.env.CLOUDFLARE_R2_ENDPOINT &&
+  process.env.CLOUDFLARE_R2_ACCESS_KEY_ID &&
+  process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY &&
+  process.env.CLOUDFLARE_R2_BUCKET_NAME
+);
+
+const paymentAttachmentUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(String(file.originalname || '')).toLowerCase();
+    const mime = String(file.mimetype || '').toLowerCase().trim();
+    if (ALLOWED_PAYMENT_RECEIPT_EXTS.has(ext) || (mime && mime !== 'application/octet-stream' && ALLOWED_PAYMENT_RECEIPT_MIMES.has(mime))) {
+      return cb(null, true);
+    }
+    return cb(new Error('Unsupported receipt format. Allowed: JPG, JPEG, PNG, WEBP, GIF, PDF, DOC, DOCX, XLS, XLSX.'));
+  }
+});
+
+const handlePaymentAttachmentUpload = (req, res, next) => {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  if (!contentType.includes('multipart/form-data')) {
+    return next();
+  }
+  paymentAttachmentUpload.single('attachment')(req, res, (err) => {
+    if (err) {
+      if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(400).json({ message: 'Payment receipt file size exceeds the 10MB limit.' });
+        }
+        return res.status(400).json({ message: `Upload error: ${err.message}` });
+      }
+      return res.status(400).json({ message: err.message || 'Error uploading payment receipt' });
+    }
+    next();
+  });
+};
+
+function resolvePaymentAttachmentR2Key(record) {
+  if (!record) return '';
+  let r2Key = record.attachmentR2Key || '';
+  const storedUrl = record.attachmentUrl || record.attachmentPath || '';
+  if (!r2Key && storedUrl && /^https?:\/\//i.test(String(storedUrl))) {
+    r2Key = extractKeyFromUrl(storedUrl) || '';
+  }
+  const bucketName = process.env.CLOUDFLARE_R2_BUCKET_NAME;
+  if (r2Key && bucketName && r2Key.startsWith(`${bucketName}/`)) {
+    r2Key = r2Key.slice(bucketName.length + 1);
+  }
+  return r2Key;
+}
+
+async function storePaymentAttachment(file) {
+  if (!file) return null;
+  const resolvedMime = resolveDocumentMimeType(file.mimetype, file.originalname);
+  if (isR2Configured()) {
+    const uploaded = await uploadToR2(file.buffer, 'payment-receipts', file.originalname, resolvedMime);
+    return {
+      attachmentName: file.originalname,
+      attachmentPath: uploaded.url,
+      attachmentUrl: uploaded.url,
+      attachmentR2Key: uploaded.key,
+      attachmentMimeType: resolvedMime,
+      attachmentSize: file.size || 0,
+    };
+  }
+  const uploadDir = path.resolve(__dirname, '../uploads/payment-receipts');
+  fs.mkdirSync(uploadDir, { recursive: true });
+  const ext = path.extname(file.originalname || '');
+  const base = path.basename(file.originalname || 'receipt', ext).replace(/[^a-zA-Z0-9_-]/g, '-');
+  const localName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${base}${ext}`;
+  fs.writeFileSync(path.join(uploadDir, localName), file.buffer);
+  const localUrl = `/uploads/payment-receipts/${localName}`;
+  return {
+    attachmentName: file.originalname,
+    attachmentPath: localUrl,
+    attachmentUrl: localUrl,
+    attachmentR2Key: '',
+    attachmentMimeType: resolvedMime,
+    attachmentSize: file.size || 0,
+  };
+}
+
+async function deletePaymentAttachment(record) {
+  if (!record) return;
+  const r2Key = resolvePaymentAttachmentR2Key(record);
+  if (r2Key && isR2Configured()) {
+    await deleteFromR2(r2Key);
+    return;
+  }
+  const storedPath = String(record.attachmentPath || record.attachmentUrl || '');
+  if (storedPath.startsWith('/uploads/payment-receipts/')) {
+    const localPath = path.resolve(__dirname, '..', storedPath.replace(/^\/+/, ''));
+    if (fs.existsSync(localPath)) {
+      fs.unlinkSync(localPath);
+    }
+  } else if (storedPath && fs.existsSync(storedPath)) {
+    fs.unlinkSync(storedPath);
+  }
+}
 
 // Robust helper to sync Project paidAmount and paymentStatus from PaymentRecord collection
 async function syncProjectPaymentStatusAndPaidAmount(projectId, fallbackProjectName, fallbackClientName) {
@@ -471,7 +597,7 @@ router.get('/accounts-overview', auth, async (req, res) => {
 });
 
 // Create a new payment record
-router.post('/', auth, async (req, res) => {
+router.post('/', auth, handlePaymentAttachmentUpload, async (req, res) => {
   try {
     const {
       projectId,
@@ -489,6 +615,7 @@ router.post('/', auth, async (req, res) => {
       recordedOnTime,
       recordedOn,
       attachmentName,
+      attachmentUrl,
       notes,
       addedBy
     } = req.body;
@@ -500,6 +627,19 @@ router.post('/', auth, async (req, res) => {
     const authorName = req.user
       ? `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email
       : (addedBy || 'Admin System');
+
+    let attachmentFields = {
+      attachmentName: attachmentName || '',
+      attachmentPath: attachmentUrl || '',
+      attachmentUrl: attachmentUrl || '',
+      attachmentR2Key: '',
+      attachmentMimeType: '',
+      attachmentSize: 0,
+    };
+
+    if (req.file) {
+      attachmentFields = await storePaymentAttachment(req.file);
+    }
 
     const newRecord = new PaymentRecord({
       projectId: projectId || null,
@@ -516,7 +656,7 @@ router.post('/', auth, async (req, res) => {
       recordedOnDate: recordedOnDate || defaultRecordedDate,
       recordedOnTime: recordedOnTime || defaultRecordedTime,
       recordedOn: recordedOn || `${recordedOnDate || defaultRecordedDate}, ${recordedOnTime || defaultRecordedTime}`,
-      attachmentName: attachmentName || '',
+      ...attachmentFields,
       notes: notes || '',
       addedBy: addedBy || authorName,
       createdBy: req.user?._id || null
@@ -536,11 +676,12 @@ router.post('/', auth, async (req, res) => {
         deal = await Deal.findById(dealId);
         if (deal) {
           const authorName = req.user ? `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() : 'Admin System';
+          const effectiveAttachmentName = attachmentFields.attachmentName;
           const newActivity = {
             id: `pay-act-${newRecord._id}`,
             type: 'payment',
             title: 'Payment Recorded',
-            content: `Recorded payment of ${paidAmount} via ${paymentMode || 'Bank Transfer'}. Status: ${paymentStatus || 'Paid'}.${attachmentName ? ` (Attachment: ${attachmentName})` : ''}`,
+            content: `Recorded payment of ${paidAmount} via ${paymentMode || 'Bank Transfer'}. Status: ${paymentStatus || 'Paid'}.${effectiveAttachmentName ? ` (Attachment: ${effectiveAttachmentName})` : ''}`,
             author: authorName,
             time: (recordedOnTime || defaultRecordedTime).toUpperCase(),
             date: paymentDate || defaultRecordedDate,
@@ -588,8 +729,75 @@ router.post('/', auth, async (req, res) => {
   }
 });
 
-// Update a payment record (e.g. status change, amount change, mode change)
-router.put('/:id', auth, async (req, res) => {
+// Stream payment receipt attachment (Cloudflare R2 first, local fallback)
+router.get('/:id/attachment', auth, async (req, res) => {
+  try {
+    const record = await PaymentRecord.findById(req.params.id).lean();
+    if (!record) {
+      return res.status(404).json({ message: 'Payment record not found' });
+    }
+
+    const storedPath = record.attachmentUrl || record.attachmentPath || '';
+    if (!storedPath && !record.attachmentR2Key) {
+      return res.status(404).json({ message: 'No receipt attachment found for this payment record' });
+    }
+
+    const filename = record.attachmentName || path.basename(String(storedPath || 'receipt').split('?')[0]) || 'payment-receipt';
+    const mimeType = resolveDocumentMimeType(record.attachmentMimeType || '', filename);
+    const safeName = String(filename).replace(/[\r\n"]/g, '_');
+    const disposition = String(req.query.download || '') === '1' ? 'attachment' : 'inline';
+
+    // Handle legacy base64 data URI if any exist
+    if (/^data:/i.test(storedPath)) {
+      const match = storedPath.match(/^data:([^;]+);base64,(.+)$/);
+      if (match) {
+        const buffer = Buffer.from(match[2], 'base64');
+        res.setHeader('Content-Type', match[1] || mimeType);
+        res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+        res.setHeader('Content-Length', buffer.length);
+        return res.send(buffer);
+      }
+    }
+
+    const r2Key = resolvePaymentAttachmentR2Key(record);
+    if (r2Key && isR2Configured()) {
+      try {
+        const buffer = await getBufferFromR2(r2Key);
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+        res.setHeader('Content-Length', buffer.length);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        return res.send(buffer);
+      } catch (r2Err) {
+        console.warn('[PaymentRecords API] R2 receipt read failed, trying local fallback:', r2Err.message);
+      }
+    }
+
+    let localFilePath = '';
+    if (storedPath.startsWith('/uploads/payment-receipts/')) {
+      localFilePath = path.resolve(__dirname, '..', storedPath.replace(/^\/+/, ''));
+    } else if (storedPath && fs.existsSync(storedPath)) {
+      localFilePath = storedPath;
+    }
+
+    if (!localFilePath || !fs.existsSync(localFilePath)) {
+      return res.status(404).json({ message: 'Receipt attachment file not found' });
+    }
+
+    const stat = fs.statSync(localFilePath);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return fs.createReadStream(localFilePath).pipe(res);
+  } catch (error) {
+    console.error('Error streaming payment receipt attachment:', error);
+    res.status(500).json({ message: 'Error loading payment receipt attachment' });
+  }
+});
+
+// Update a payment record (e.g. status change, amount change, mode change, receipt attachment)
+router.put('/:id', auth, handlePaymentAttachmentUpload, async (req, res) => {
   try {
     const record = await PaymentRecord.findById(req.params.id);
     if (!record) {
@@ -605,6 +813,7 @@ router.put('/:id', auth, async (req, res) => {
       paymentStatus,
       paymentDate,
       attachmentName,
+      removeAttachment,
       notes
     } = req.body;
 
@@ -615,8 +824,28 @@ router.put('/:id', auth, async (req, res) => {
     if (paymentMode) record.paymentMode = paymentMode;
     if (paymentStatus) record.paymentStatus = paymentStatus;
     if (paymentDate) record.paymentDate = paymentDate;
-    if (attachmentName !== undefined) record.attachmentName = attachmentName;
     if (notes !== undefined) record.notes = notes;
+
+    if (req.file) {
+      const prevSnapshot = record.toObject();
+      const uploaded = await storePaymentAttachment(req.file);
+      Object.assign(record, uploaded);
+      await deletePaymentAttachment(prevSnapshot).catch((err) =>
+        console.warn('[PaymentRecords API] Failed removing old payment receipt on update:', err.message)
+      );
+    } else if (String(removeAttachment || '').toLowerCase() === 'true') {
+      await deletePaymentAttachment(record).catch((err) =>
+        console.warn('[PaymentRecords API] Failed removing payment receipt:', err.message)
+      );
+      record.attachmentName = '';
+      record.attachmentPath = '';
+      record.attachmentUrl = '';
+      record.attachmentR2Key = '';
+      record.attachmentMimeType = '';
+      record.attachmentSize = 0;
+    } else if (attachmentName !== undefined) {
+      record.attachmentName = attachmentName;
+    }
 
     await record.save();
 
@@ -666,6 +895,9 @@ router.delete('/:id', auth, async (req, res) => {
       return res.status(404).json({ message: 'Payment record not found' });
     }
 
+    await deletePaymentAttachment(record).catch((err) =>
+      console.warn('[PaymentRecords API] Failed removing payment receipt on delete:', err.message)
+    );
     await PaymentRecord.findByIdAndDelete(req.params.id);
 
     // Sync paid amount on Project if associated with a project

@@ -1,6 +1,11 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import api from '../api/axios';
 import './Pipeline.css';
+
+const ALLOWED_RECEIPT_EXTENSIONS = new Set([
+  'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'doc', 'docx', 'xls', 'xlsx'
+]);
+const MAX_RECEIPT_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 
 const parseAmount = (val) => {
   if (typeof val === 'number') return val;
@@ -9,6 +14,36 @@ const parseAmount = (val) => {
   const num = parseFloat(cleaned);
   return isNaN(num) ? 0 : num;
 };
+
+const formatFileSize = (bytes) => {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+};
+
+const inferMimeFromName = (name = '', fallbackMime = '') => {
+  if (fallbackMime && fallbackMime !== 'application/octet-stream') return fallbackMime;
+  const ext = String(name).split('.').pop()?.toLowerCase() || '';
+  const map = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  };
+  return map[ext] || fallbackMime || 'application/octet-stream';
+};
+
+const hasRecordAttachment = (rec) => Boolean(
+  rec && (rec.attachmentName || rec.attachmentUrl || rec.attachmentPath || rec.attachmentR2Key)
+);
 
 export default function ProjectPaymentHistoryModal({
   isOpen,
@@ -28,6 +63,17 @@ export default function ProjectPaymentHistoryModal({
   const [paymentMode, setPaymentMode] = useState('Bank Transfer');
   const [paymentStatus, setPaymentStatus] = useState('Paid');
   const [notes, setNotes] = useState('');
+  const [attachmentFile, setAttachmentFile] = useState(null);
+  const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState('');
+  const [attachmentError, setAttachmentError] = useState('');
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [uploadingRowId, setUploadingRowId] = useState(null);
+  const [previewState, setPreviewState] = useState(null);
+
+  const fileInputRef = useRef(null);
+  const rowUploadInputRef = useRef(null);
+  const pendingRowUploadIdRef = useRef(null);
+  const previewBlobUrlRef = useRef('');
 
   const projId = project?._id || project?.id;
   const projectName = project?.projectName || project?.name || 'Project';
@@ -68,6 +114,28 @@ export default function ProjectPaymentHistoryModal({
     }
   }, [projId]);
 
+  const clearSelectedAttachment = useCallback(() => {
+    setAttachmentFile(null);
+    setAttachmentError('');
+    setAttachmentPreviewUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) {
+        try { URL.revokeObjectURL(prev); } catch (_) {}
+      }
+      return '';
+    });
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }, []);
+
+  const closePreviewModal = useCallback(() => {
+    if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
+      try { URL.revokeObjectURL(previewBlobUrlRef.current); } catch (_) {}
+    }
+    previewBlobUrlRef.current = '';
+    setPreviewState(null);
+  }, []);
+
   useEffect(() => {
     if (isOpen && projId) {
       fetchRecords();
@@ -77,8 +145,189 @@ export default function ProjectPaymentHistoryModal({
       setPaymentDate(new Date().toISOString().split('T')[0]);
       setPaymentMode('Bank Transfer');
       setPaymentStatus('Paid');
+      clearSelectedAttachment();
+      closePreviewModal();
     }
-  }, [isOpen, projId, fetchRecords]);
+  }, [isOpen, projId, fetchRecords, clearSelectedAttachment, closePreviewModal]);
+
+  useEffect(() => {
+    return () => {
+      if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
+        try { URL.revokeObjectURL(previewBlobUrlRef.current); } catch (_) {}
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewState) return undefined;
+    const onKeyDown = (evt) => {
+      if (evt.key === 'Escape') {
+        closePreviewModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewState, closePreviewModal]);
+
+  const validateAndSelectReceipt = (file) => {
+    if (!file) {
+      clearSelectedAttachment();
+      return;
+    }
+    const ext = String(file.name || '').split('.').pop()?.toLowerCase() || '';
+    if (!ALLOWED_RECEIPT_EXTENSIONS.has(ext)) {
+      setAttachmentError(`Unsupported file (.${ext || 'unknown'}). Allowed: JPG, JPEG, PNG, WEBP, GIF, PDF, DOC, DOCX, XLS, XLSX.`);
+      return;
+    }
+    if (file.size > MAX_RECEIPT_SIZE_BYTES) {
+      setAttachmentError(`File is too large (${formatFileSize(file.size)}). Maximum allowed size is 10 MB.`);
+      return;
+    }
+    setAttachmentError('');
+    setAttachmentFile(file);
+    setAttachmentPreviewUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) {
+        try { URL.revokeObjectURL(prev); } catch (_) {}
+      }
+      if (file.type?.startsWith('image/') || file.type === 'application/pdf' || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf'].includes(ext)) {
+        return URL.createObjectURL(file);
+      }
+      return '';
+    });
+  };
+
+  const handleOpenPreview = async (rec) => {
+    if (!rec) return;
+    if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
+      try { URL.revokeObjectURL(previewBlobUrlRef.current); } catch (_) {}
+      previewBlobUrlRef.current = '';
+    }
+
+    const fileName = rec.attachmentName || 'Payment Receipt';
+    const fallbackMime = inferMimeFromName(fileName, rec.attachmentMimeType || '');
+
+    setPreviewState({
+      record: rec,
+      url: '',
+      mimeType: fallbackMime,
+      fileName,
+      loading: true,
+      error: '',
+      zoom: 1,
+      rotation: 0,
+    });
+
+    try {
+      if (rec._id && (rec.attachmentR2Key || rec.attachmentPath || rec.attachmentUrl)) {
+        const response = await api.get(`/payment-records/${rec._id}/attachment`, {
+          responseType: 'blob'
+        });
+        const contentType = response.headers['content-type'] || fallbackMime;
+        const blob = new Blob([response.data], { type: contentType });
+        const objectUrl = URL.createObjectURL(blob);
+        previewBlobUrlRef.current = objectUrl;
+        setPreviewState((prev) => prev ? ({
+          ...prev,
+          url: objectUrl,
+          mimeType: contentType,
+          loading: false,
+          error: ''
+        }) : null);
+        return;
+      }
+
+      const directUrl = rec.attachmentUrl || rec.attachmentPath || '';
+      if (directUrl) {
+        setPreviewState((prev) => prev ? ({
+          ...prev,
+          url: directUrl,
+          mimeType: fallbackMime,
+          loading: false,
+          error: ''
+        }) : null);
+        return;
+      }
+
+      setPreviewState((prev) => prev ? ({
+        ...prev,
+        loading: false,
+        error: 'Receipt file is unavailable for this payment record.'
+      }) : null);
+    } catch (err) {
+      console.error('Error loading payment receipt preview:', err);
+      setPreviewState((prev) => prev ? ({
+        ...prev,
+        loading: false,
+        error: 'Failed to load payment receipt preview. You can try again or verify storage access.'
+      }) : null);
+    }
+  };
+
+  const handleOpenLocalFormFilePreview = () => {
+    if (!attachmentFile || !attachmentPreviewUrl) return;
+    if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
+      try { URL.revokeObjectURL(previewBlobUrlRef.current); } catch (_) {}
+      previewBlobUrlRef.current = '';
+    }
+    setPreviewState({
+      record: {
+        paymentDate,
+        paidAmount: amount ? `₹ ${parseAmount(amount).toLocaleString('en-IN')}` : '',
+        paymentMode,
+        attachmentSize: attachmentFile.size,
+      },
+      url: attachmentPreviewUrl,
+      mimeType: inferMimeFromName(attachmentFile.name, attachmentFile.type),
+      fileName: attachmentFile.name,
+      loading: false,
+      error: '',
+      zoom: 1,
+      rotation: 0,
+      isLocalDraft: true,
+    });
+  };
+
+  const handleTriggerRowReceiptUpload = (recId) => {
+    pendingRowUploadIdRef.current = recId;
+    if (rowUploadInputRef.current) {
+      rowUploadInputRef.current.value = '';
+      rowUploadInputRef.current.click();
+    }
+  };
+
+  const handleRowReceiptFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    const recId = pendingRowUploadIdRef.current;
+    pendingRowUploadIdRef.current = null;
+    e.target.value = '';
+    if (!file || !recId) return;
+
+    const ext = String(file.name || '').split('.').pop()?.toLowerCase() || '';
+    if (!ALLOWED_RECEIPT_EXTENSIONS.has(ext)) {
+      alert(`Unsupported file (.${ext || 'unknown'}). Allowed formats: JPG, JPEG, PNG, WEBP, GIF, PDF, DOC, DOCX, XLS, XLSX.`);
+      return;
+    }
+    if (file.size > MAX_RECEIPT_SIZE_BYTES) {
+      alert(`File size (${formatFileSize(file.size)}) exceeds the 10 MB limit.`);
+      return;
+    }
+
+    try {
+      setUploadingRowId(recId);
+      const formData = new FormData();
+      formData.append('attachment', file);
+      await api.put(`/payment-records/${recId}`, formData);
+      await fetchRecords();
+      if (onPaymentUpdated) {
+        onPaymentUpdated();
+      }
+    } catch (err) {
+      console.error('Error uploading receipt to payment record:', err);
+      alert(err?.response?.data?.message || 'Failed to upload payment receipt. Please try again.');
+    } finally {
+      setUploadingRowId(null);
+    }
+  };
 
   if (!isOpen || !project) return null;
 
@@ -107,23 +356,28 @@ export default function ProjectPaymentHistoryModal({
         ? new Date(paymentDate).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-')
         : defaultRecordedDate;
 
-      const payload = {
-        projectId: projId,
-        clientName: clientName,
-        clientEmail: clientEmail,
-        projectName: projectName,
-        paidAmount: `₹ ${numAmount.toLocaleString('en-IN')}`,
-        paymentMode: paymentMode || 'Bank Transfer',
-        paymentStatus: paymentStatus || 'Paid',
-        paymentDate: formattedPaidDate,
-        recordedOnDate: defaultRecordedDate,
-        recordedOnTime: defaultRecordedTime,
-        recordedOn: `${defaultRecordedDate}, ${defaultRecordedTime}`,
-        notes: notes || '',
-        addedBy: currentUser ? `${currentUser.firstName || ''} ${currentUser.lastName || ''}`.trim() || currentUser.name || currentUser.email : ''
-      };
+      const formData = new FormData();
+      formData.append('projectId', projId || '');
+      formData.append('clientName', clientName || '');
+      formData.append('clientEmail', clientEmail || '');
+      formData.append('projectName', projectName || '');
+      formData.append('paidAmount', `₹ ${numAmount.toLocaleString('en-IN')}`);
+      formData.append('paymentMode', paymentMode || 'Bank Transfer');
+      formData.append('paymentStatus', paymentStatus || 'Paid');
+      formData.append('paymentDate', formattedPaidDate);
+      formData.append('recordedOnDate', defaultRecordedDate);
+      formData.append('recordedOnTime', defaultRecordedTime);
+      formData.append('recordedOn', `${defaultRecordedDate}, ${defaultRecordedTime}`);
+      formData.append('notes', notes || '');
+      formData.append(
+        'addedBy',
+        currentUser ? `${currentUser.firstName || ''} ${currentUser.lastName || ''}`.trim() || currentUser.name || currentUser.email : ''
+      );
+      if (attachmentFile) {
+        formData.append('attachment', attachmentFile);
+      }
 
-      await api.post('/payment-records', payload);
+      await api.post('/payment-records', formData);
 
       // Proactively update project paidAmount & paymentStatus in DB
       const targetProjId = project?._id || project?.id;
@@ -145,6 +399,7 @@ export default function ProjectPaymentHistoryModal({
       // Reset form
       setAmount('');
       setNotes('');
+      clearSelectedAttachment();
       setShowAddForm(false);
 
       // Refresh records and parent list
@@ -236,7 +491,7 @@ export default function ProjectPaymentHistoryModal({
       className="pipeline-milestone-modal-overlay"
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
-      <div className="pipeline-milestone-modal-card" style={{ maxWidth: '980px' }}>
+      <div className="pipeline-milestone-modal-card" style={{ maxWidth: '1040px' }}>
         {/* Header */}
         <div className="pipeline-milestone-modal-header">
           <div className="pipeline-milestone-modal-header-left">
@@ -512,10 +767,206 @@ export default function ProjectPaymentHistoryModal({
                   />
                 </div>
 
+                {/* Payment Receipt Attachment Upload */}
+                <div style={{ marginTop: '12px' }}>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>
+                    Payment Receipt / Attachment (Optional)
+                  </label>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,.doc,.docx,.xls,.xlsx"
+                    onChange={(e) => validateAndSelectReceipt(e.target.files?.[0])}
+                    style={{ display: 'none' }}
+                  />
+
+                  {!attachmentFile ? (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => fileInputRef.current?.click()}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          fileInputRef.current?.click();
+                        }
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setIsDraggingFile(true);
+                      }}
+                      onDragLeave={() => setIsDraggingFile(false)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setIsDraggingFile(false);
+                        const dropped = e.dataTransfer?.files?.[0];
+                        if (dropped) validateAndSelectReceipt(dropped);
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        padding: '10px 14px',
+                        borderRadius: '9px',
+                        border: `1.5px dashed ${isDraggingFile ? '#16a34a' : '#cbd5e1'}`,
+                        background: isDraggingFile ? '#f0fdf4' : '#ffffff',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease',
+                        flexWrap: 'wrap'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                        <div style={{
+                          width: '34px',
+                          height: '34px',
+                          borderRadius: '8px',
+                          background: '#f1f5f9',
+                          color: '#16a34a',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0
+                        }}>
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                            <polyline points="17 8 12 3 7 8" />
+                            <line x1="12" y1="3" x2="12" y2="15" />
+                          </svg>
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: '12px', fontWeight: 600, color: '#334155' }}>
+                            Upload payment receipt image or document
+                          </div>
+                          <div style={{ fontSize: '10.5px', color: '#64748b', marginTop: '1px' }}>
+                            Drag & drop or click to browse • JPG, PNG, WEBP, GIF, PDF (max 10 MB)
+                          </div>
+                        </div>
+                      </div>
+                      <span style={{
+                        padding: '5px 12px',
+                        borderRadius: '6px',
+                        background: '#ecfdf5',
+                        color: '#15803d',
+                        border: '1px solid #bbf7d0',
+                        fontSize: '11.5px',
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap'
+                      }}>
+                        Choose File
+                      </span>
+                    </div>
+                  ) : (
+                    <div style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                      padding: '8px 12px',
+                      borderRadius: '9px',
+                      border: '1px solid #bbf7d0',
+                      background: '#f0fdf4'
+                    }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                        {attachmentFile.type?.startsWith('image/') && attachmentPreviewUrl ? (
+                          <img
+                            src={attachmentPreviewUrl}
+                            alt={attachmentFile.name}
+                            onClick={handleOpenLocalFormFilePreview}
+                            title="Click to preview receipt"
+                            style={{
+                              width: '40px',
+                              height: '40px',
+                              objectFit: 'cover',
+                              borderRadius: '7px',
+                              border: '1px solid #cbd5e1',
+                              cursor: 'pointer',
+                              flexShrink: 0,
+                              background: '#fff'
+                            }}
+                          />
+                        ) : (
+                          <div style={{
+                            width: '40px',
+                            height: '40px',
+                            borderRadius: '7px',
+                            background: '#dcfce7',
+                            color: '#15803d',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0
+                          }}>
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                              <polyline points="14 2 14 8 20 8" />
+                            </svg>
+                          </div>
+                        )}
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: '12px', fontWeight: 600, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {attachmentFile.name}
+                          </div>
+                          <div style={{ fontSize: '10.5px', color: '#15803d', fontWeight: 500 }}>
+                            {formatFileSize(attachmentFile.size)} • Ready to upload to Cloudflare R2
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                        {attachmentPreviewUrl && (
+                          <button
+                            type="button"
+                            onClick={handleOpenLocalFormFilePreview}
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: '6px',
+                              border: '1px solid #bfdbfe',
+                              background: '#eff6ff',
+                              color: '#1d4ed8',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            Preview
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={clearSelectedAttachment}
+                          title="Remove selected file"
+                          style={{
+                            padding: '4px 8px',
+                            borderRadius: '6px',
+                            border: '1px solid #fecaca',
+                            background: '#fff',
+                            color: '#dc2626',
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {attachmentError && (
+                    <div style={{ marginTop: '5px', fontSize: '11px', color: '#dc2626', fontWeight: 500 }}>
+                      {attachmentError}
+                    </div>
+                  )}
+                </div>
+
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '14px' }}>
                   <button
                     type="button"
-                    onClick={() => setShowAddForm(false)}
+                    onClick={() => {
+                      clearSelectedAttachment();
+                      setShowAddForm(false);
+                    }}
                     style={{ padding: '7px 14px', borderRadius: '7px', border: '1px solid #cbd5e1', background: '#fff', color: '#475569', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
                   >
                     Cancel
@@ -564,6 +1015,7 @@ export default function ProjectPaymentHistoryModal({
                     <th>Amount Paid</th>
                     <th>Payment Mode</th>
                     <th>Status</th>
+                    <th>Receipt</th>
                     <th>Notes / Ref</th>
                     <th>Recorded By</th>
                     <th style={{ textAlign: 'center', width: '50px' }}>Action</th>
@@ -620,7 +1072,70 @@ export default function ProjectPaymentHistoryModal({
                           );
                         })()}
                       </td>
-                      <td style={{ color: '#475569', maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <td>
+                        {hasRecordAttachment(rec) ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenPreview(rec)}
+                            title={rec.attachmentName || 'View Payment Receipt'}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                              padding: '3.5px 10px',
+                              borderRadius: '6px',
+                              background: '#eff6ff',
+                              color: '#1d4ed8',
+                              border: '1px solid #bfdbfe',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap'
+                            }}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                              <circle cx="12" cy="12" r="3" />
+                            </svg>
+                            <span>View Receipt</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={uploadingRowId === rec._id}
+                            onClick={() => handleTriggerRowReceiptUpload(rec._id)}
+                            title="Attach payment receipt to this installment"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '3px 9px',
+                              borderRadius: '6px',
+                              background: '#f8fafc',
+                              color: '#475569',
+                              border: '1px dashed #cbd5e1',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: uploadingRowId === rec._id ? 'not-allowed' : 'pointer',
+                              whiteSpace: 'nowrap'
+                            }}
+                          >
+                            {uploadingRowId === rec._id ? (
+                              <span>Uploading...</span>
+                            ) : (
+                              <>
+                                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                  <polyline points="17 8 12 3 7 8" />
+                                  <line x1="12" y1="3" x2="12" y2="15" />
+                                </svg>
+                                <span>Attach</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </td>
+                      <td style={{ color: '#475569', maxWidth: '190px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {rec.notes || '—'}
                       </td>
                       <td style={{ fontSize: '11px', whiteSpace: 'nowrap' }}>
@@ -705,6 +1220,343 @@ export default function ProjectPaymentHistoryModal({
           </button>
         </div>
       </div>
+      {/* Hidden input for uploading receipt to an existing payment row */}
+      <input
+        ref={rowUploadInputRef}
+        type="file"
+        accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,.doc,.docx,.xls,.xlsx"
+        onChange={handleRowReceiptFileChange}
+        style={{ display: 'none' }}
+      />
+
+      {/* Professional Receipt Preview Lightbox Modal */}
+      {previewState && (
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) closePreviewModal(); }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.72)',
+            backdropFilter: 'blur(4px)',
+            WebkitBackdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 10050,
+            padding: '20px'
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '880px',
+              maxHeight: '90vh',
+              background: '#ffffff',
+              borderRadius: '14px',
+              boxShadow: '0 24px 60px rgba(15, 23, 42, 0.35)',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              border: '1px solid #e2e8f0'
+            }}
+          >
+            {/* Preview Header */}
+            <div style={{
+              padding: '14px 20px',
+              borderBottom: '1px solid #e2e8f0',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              background: '#f8fafc',
+              flexWrap: 'wrap'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                <div style={{
+                  width: '36px',
+                  height: '36px',
+                  borderRadius: '9px',
+                  background: '#eff6ff',
+                  color: '#1d4ed8',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0
+                }}>
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                    <circle cx="8.5" cy="8.5" r="1.5" />
+                    <polyline points="21 15 16 10 5 21" />
+                  </svg>
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {previewState.fileName || 'Payment Receipt'}
+                  </div>
+                  <div style={{ fontSize: '11.5px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '2px' }}>
+                    {previewState.record?.paidAmount && (
+                      <span style={{ color: '#15803d', fontWeight: 600 }}>
+                        {String(previewState.record.paidAmount).startsWith('₹')
+                          ? previewState.record.paidAmount
+                          : `₹ ${parseAmount(previewState.record.paidAmount).toLocaleString('en-IN')}`}
+                      </span>
+                    )}
+                    {previewState.record?.paymentDate && (
+                      <span>• {previewState.record.paymentDate}</span>
+                    )}
+                    {previewState.record?.paymentMode && (
+                      <span>• {previewState.record.paymentMode}</span>
+                    )}
+                    {previewState.record?.attachmentSize > 0 && (
+                      <span>• {formatFileSize(previewState.record.attachmentSize)}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Toolbar Actions */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0, flexWrap: 'wrap' }}>
+                {previewState.url && previewState.mimeType?.startsWith('image/') && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewState((p) => p ? ({ ...p, zoom: Math.max(0.5, +(p.zoom - 0.25).toFixed(2)) }) : null)}
+                      title="Zoom Out"
+                      style={{
+                        padding: '5px 9px',
+                        borderRadius: '7px',
+                        border: '1px solid #cbd5e1',
+                        background: '#ffffff',
+                        color: '#334155',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      −
+                    </button>
+                    <span style={{ fontSize: '11.5px', fontWeight: 600, color: '#475569', minWidth: '42px', textAlign: 'center' }}>
+                      {Math.round((previewState.zoom || 1) * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewState((p) => p ? ({ ...p, zoom: Math.min(3, +(p.zoom + 0.25).toFixed(2)) }) : null)}
+                      title="Zoom In"
+                      style={{
+                        padding: '5px 9px',
+                        borderRadius: '7px',
+                        border: '1px solid #cbd5e1',
+                        background: '#ffffff',
+                        color: '#334155',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewState((p) => p ? ({ ...p, rotation: (p.rotation + 90) % 360 }) : null)}
+                      title="Rotate 90°"
+                      style={{
+                        padding: '5px 10px',
+                        borderRadius: '7px',
+                        border: '1px solid #cbd5e1',
+                        background: '#ffffff',
+                        color: '#334155',
+                        fontSize: '11.5px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px'
+                      }}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="23 4 23 10 17 10" />
+                        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                      </svg>
+                      Rotate
+                    </button>
+                    {(previewState.zoom !== 1 || previewState.rotation !== 0) && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewState((p) => p ? ({ ...p, zoom: 1, rotation: 0 }) : null)}
+                        style={{
+                          padding: '5px 9px',
+                          borderRadius: '7px',
+                          border: '1px solid #cbd5e1',
+                          background: '#ffffff',
+                          color: '#475569',
+                          fontSize: '11.5px',
+                          fontWeight: 600,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {previewState.url && (
+                  <a
+                    href={previewState.url}
+                    download={previewState.fileName || 'payment-receipt'}
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: '7px',
+                      background: '#16a34a',
+                      color: '#ffffff',
+                      fontSize: '11.5px',
+                      fontWeight: 600,
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px'
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
+                    Download
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={closePreviewModal}
+                  title="Close preview"
+                  style={{
+                    width: '30px',
+                    height: '30px',
+                    borderRadius: '7px',
+                    border: '1px solid #cbd5e1',
+                    background: '#ffffff',
+                    color: '#475569',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            {/* Preview Body */}
+            <div style={{
+              flex: 1,
+              minHeight: '340px',
+              maxHeight: '72vh',
+              overflow: 'auto',
+              background: '#0f172a',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: '24px'
+            }}>
+              {previewState.loading ? (
+                <div style={{ color: '#e2e8f0', fontSize: '13px', textAlign: 'center' }}>
+                  <div style={{
+                    width: '32px',
+                    height: '32px',
+                    borderRadius: '50%',
+                    border: '3px solid rgba(255,255,255,0.2)',
+                    borderTopColor: '#22c55e',
+                    margin: '0 auto 10px',
+                    animation: 'spin 0.8s linear infinite'
+                  }} />
+                  Loading payment receipt...
+                </div>
+              ) : previewState.error ? (
+                <div style={{
+                  background: '#ffffff',
+                  padding: '22px 28px',
+                  borderRadius: '10px',
+                  maxWidth: '420px',
+                  textAlign: 'center',
+                  color: '#dc2626',
+                  fontSize: '13px',
+                  fontWeight: 500
+                }}>
+                  {previewState.error}
+                </div>
+              ) : previewState.mimeType?.startsWith('image/') ? (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '8px' }}>
+                  <img
+                    src={previewState.url}
+                    alt={previewState.fileName || 'Payment Receipt'}
+                    style={{
+                      maxWidth: previewState.zoom === 1 ? '100%' : 'none',
+                      maxHeight: previewState.zoom === 1 ? '64vh' : 'none',
+                      borderRadius: '8px',
+                      boxShadow: '0 12px 36px rgba(0,0,0,0.45)',
+                      background: '#ffffff',
+                      transform: `scale(${previewState.zoom || 1}) rotate(${previewState.rotation || 0}deg)`,
+                      transformOrigin: 'center center',
+                      transition: 'transform 0.18s ease'
+                    }}
+                  />
+                </div>
+              ) : previewState.mimeType?.includes('pdf') ? (
+                <iframe
+                  src={previewState.url}
+                  title={previewState.fileName || 'Payment Receipt PDF'}
+                  style={{
+                    width: '100%',
+                    height: '66vh',
+                    border: 'none',
+                    borderRadius: '8px',
+                    background: '#ffffff'
+                  }}
+                />
+              ) : (
+                <div style={{
+                  background: '#ffffff',
+                  padding: '28px 34px',
+                  borderRadius: '12px',
+                  textAlign: 'center',
+                  maxWidth: '420px'
+                }}>
+                  <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', marginBottom: '6px' }}>
+                    {previewState.fileName}
+                  </div>
+                  <div style={{ fontSize: '12.5px', color: '#64748b', marginBottom: '16px' }}>
+                    Inline preview is not available for this document format. Please download it to view.
+                  </div>
+                  <a
+                    href={previewState.url}
+                    download={previewState.fileName || 'payment-receipt'}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      padding: '9px 18px',
+                      borderRadius: '8px',
+                      background: '#16a34a',
+                      color: '#ffffff',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      textDecoration: 'none'
+                    }}
+                  >
+                    Download Receipt
+                  </a>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
