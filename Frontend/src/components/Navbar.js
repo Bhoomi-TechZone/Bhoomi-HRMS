@@ -756,6 +756,17 @@ function Navbar() {
 
                     {isAdmin && (
                       <Link
+                        to={buildSemanticUrl(ROUTES.SYSTEM.BRANCHES)}
+                        onClick={handleLinkClick}
+                        className={`nav-item ${isRouteActive(ROUTES.SYSTEM.BRANCHES, ["/branches"])}`}
+                        title="Branch"
+                      >
+                        <Building2 size={18} /><span className="nav-label">Branch</span>
+                      </Link>
+                    )}
+
+                    {isAdmin && (
+                      <Link
                         to={buildSemanticUrl(ROUTES.SYSTEM.SETTINGS)}
                         onClick={handleLinkClick}
                         className={`nav-item ${isRouteActive(ROUTES.SYSTEM.SETTINGS, ["/settings"])}`}

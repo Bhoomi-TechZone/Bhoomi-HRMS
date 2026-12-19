@@ -111,6 +111,7 @@ export const ROUTES = {
   // System & Account
   SYSTEM: {
     SETTINGS: '/settings/system/general',
+    BRANCHES: '/administration/branches/overview',
     PROFILE: '/profile/account/overview',
     NOTIFICATIONS: '/notifications/inbox/overview',
   },
@@ -150,6 +151,7 @@ export const NAV_ROUTE_QUERIES = {
   [ROUTES.OPERATIONS.ACTIVITIES]: { ref: 'sidebar', tab: 'timeline', filter: 'all' },
   [ROUTES.OPERATIONS.VENDOR_MANAGEMENT]: { ref: 'sidebar', tab: 'all' },
   [ROUTES.SYSTEM.SETTINGS]: { ref: 'sidebar', tab: 'company' },
+  [ROUTES.SYSTEM.BRANCHES]: { ref: 'sidebar', tab: 'branches' },
   [ROUTES.SYSTEM.PROFILE]: { ref: 'sidebar', tab: 'account' },
   [ROUTES.SYSTEM.NOTIFICATIONS]: { ref: 'sidebar', tab: 'inbox', filter: 'unread' },
   [ROUTES.RECRUITMENT.DASHBOARD]: { ref: 'sidebar', tab: 'overview', period: 'month' },

@@ -2,9 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import api from '../api/axios';
 import './Settings.css';
-import { Building2, UserCircle, Save, CheckCircle2, AlertCircle, Clock, Shield, ShieldAlert, Coffee, Utensils, Info } from 'lucide-react';
+import { Building2, UserCircle, Save, CheckCircle2, AlertCircle, Clock, Shield, ShieldAlert, Coffee, Utensils, Info, GitBranch } from 'lucide-react';
 import AccessPolicies from './AccessPolicies';
 import PolicyViolations from './PolicyViolations';
+import BranchManagement from './BranchManagement';
 import { useContextualQueryState } from '../utils/routeUtils';
 import { getShiftBreakAllocation, calculateBreakWindowDuration, getRequiredWorkingInfo } from '../utils/breakUtils';
 
@@ -37,6 +38,8 @@ function Settings() {
                 return <AccessPolicies />;
             case 'policy-violations':
                 return <PolicyViolations />;
+            case 'branch':
+                return <BranchManagement embedded />;
             default:
                 return <CompanySettings />;
         }
@@ -89,6 +92,14 @@ function Settings() {
                     >
                         <ShieldAlert size={18} />
                         <span>Policy Violations</span>
+                    </button>
+
+                    <button
+                        className={`settings-tab ${activeTab === 'branch' ? 'active' : ''}`}
+                        onClick={() => setActiveTab('branch')}
+                    >
+                        <GitBranch size={18} />
+                        <span>Branch</span>
                     </button>
                 </nav>
             </div>

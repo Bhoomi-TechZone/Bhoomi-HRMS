@@ -382,6 +382,7 @@ app.use("/api/biometric", require("./routes/biometric"));
 app.use("/api/events", require("./routes/events"));
 app.use("/api/holidays", require("./routes/holidays"));
 app.use("/api/settings", require("./routes/settings"));
+app.use("/api/branches", require("./routes/branches"));
 
 /* ================= ERROR HANDLER ================= */
 

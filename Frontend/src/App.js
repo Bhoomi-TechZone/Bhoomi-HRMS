@@ -48,6 +48,7 @@ import Proposals from "./components/Proposals";
 import Templates from "./components/Templates";
 import Letters from "./components/Letters";
 import Settings from "./components/Settings";
+import BranchManagement from "./components/BranchManagement";
 import MyLeads from "./components/MyLeads";
 import MarketingLeads from "./components/MarketingLeads";
 import Activities from "./components/Activities";
@@ -541,6 +542,14 @@ function AppContent() {
           }
         />
         <Route
+          path="/administration/branches/overview"
+          element={
+            <PermissionRoute adminOnly>
+              <BranchManagement />
+            </PermissionRoute>
+          }
+        />
+        <Route
           path="/profile/account/overview"
           element={
             <PrivateRoute>
@@ -610,6 +619,7 @@ function AppContent() {
         <Route path="/letters" element={<Navigate to={ROUTES.DOCUMENTS.LETTERS} replace />} />
 
         <Route path="/settings" element={<Navigate to={ROUTES.SYSTEM.SETTINGS} replace />} />
+        <Route path="/branches" element={<Navigate to={ROUTES.SYSTEM.BRANCHES} replace />} />
         <Route path="/profile" element={<Navigate to={ROUTES.SYSTEM.PROFILE} replace />} />
         <Route path="/notifications" element={<Navigate to={ROUTES.SYSTEM.NOTIFICATIONS} replace />} />
 
