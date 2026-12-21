@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Bhoomi HRMS - System Update</title>
+  <title>Bhoomi HRMS - Under Maintenance</title>
   <link rel="icon" type="image/webp" href="/favicon.webp" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     * {
       box-sizing: border-box;
@@ -18,8 +18,9 @@
       width: 100%;
       height: 100%;
       background-color: #ffffff;
-      color: #1c2936;
-      font-family: 'Montserrat', system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #0f172a;
+      font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
       overflow: hidden;
     }
     .update-screen {
@@ -30,16 +31,17 @@
       align-items: center;
       justify-content: center;
       padding: 24px;
+      text-align: center;
     }
 
     /* 3 Meshed Interlocking Animated Gears */
     .gears-container {
-      width: 200px;
-      height: 150px;
+      width: 180px;
+      height: 136px;
       display: flex;
       align-items: center;
       justify-content: center;
-      margin-bottom: 24px;
+      margin-bottom: 20px;
     }
     .gears-svg {
       width: 100%;
@@ -69,27 +71,48 @@
       to { transform: rotate(-360deg); }
     }
 
-    /* Minimalist Typography */
-    .update-title {
-      font-size: 38px;
-      font-weight: 300;
-      color: #1c2936;
-      letter-spacing: 0.5px;
-      margin-bottom: 34px;
-      user-select: none;
-      text-align: center;
+    /* Professional Typography */
+    .maintenance-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 9999px;
+      background: #f1f5f9;
+      color: #334155;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      margin-bottom: 12px;
+    }
+    .maintenance-title {
+      font-size: 26px;
+      font-weight: 700;
+      color: #0f172a;
+      letter-spacing: -0.025em;
+      margin-bottom: 10px;
+      line-height: 1.25;
+    }
+    .maintenance-desc {
+      max-width: 470px;
+      font-size: 15px;
+      font-weight: 400;
+      color: #475569;
+      line-height: 1.65;
+      margin-bottom: 28px;
     }
 
     /* Capsule Progress Bar */
     .capsule-wrapper {
       width: 100%;
-      max-width: 580px;
+      max-width: 440px;
       padding: 0 16px;
     }
     .capsule-bar {
       width: 100%;
-      height: 42px;
-      border: 2.2px solid #1c2936;
+      height: 18px;
+      border: 2px solid #1c2936;
       border-radius: 9999px;
       background: #ffffff;
       padding: 0;
@@ -121,18 +144,20 @@
     }
 
     @media (max-width: 640px) {
-      .update-title {
-        font-size: 30px;
-        margin-bottom: 24px;
+      .maintenance-title {
+        font-size: 22px;
+      }
+      .maintenance-desc {
+        font-size: 14px;
+        margin-bottom: 22px;
       }
       .capsule-bar {
-        height: 34px;
-        border-width: 2px;
+        height: 15px;
       }
       .gears-container {
-        width: 160px;
-        height: 120px;
-        margin-bottom: 16px;
+        width: 150px;
+        height: 112px;
+        margin-bottom: 14px;
       }
     }
   </style>
@@ -175,12 +200,16 @@
       </svg>
     </div>
 
-    <!-- Title matching user image -->
-    <h1 class="update-title">update...</h1>
+    <span class="maintenance-badge">Scheduled Maintenance</span>
+    <h1 class="maintenance-title">Site Under Maintenance</h1>
+    <p class="maintenance-desc">
+      This site is currently under maintenance. Please try again after some time.
+      We are working to complete the update as quickly as possible.
+    </p>
 
-    <!-- Capsule Loading Bar matching user image -->
+    <!-- Capsule Loading Bar -->
     <div class="capsule-wrapper">
-      <div class="capsule-bar" role="progressbar" aria-label="System update in progress">
+      <div class="capsule-bar" role="progressbar" aria-label="Site maintenance in progress">
         <div class="capsule-fill"></div>
       </div>
     </div>
@@ -196,8 +225,8 @@
         const res = await fetch('/?_ping=' + Date.now(), { cache: 'no-store' });
         if (res.ok) {
           const html = await res.text();
-          // When the real React app index.html is deployed, root is present and update... screen is gone
-          if (html.includes('id="root"') && !html.includes('update...')) {
+          // When the real React app index.html is deployed, root is present and maintenance screen is gone
+          if (html.includes('id="root"') && !html.includes('class="update-screen"')) {
             window.location.reload();
           }
         }

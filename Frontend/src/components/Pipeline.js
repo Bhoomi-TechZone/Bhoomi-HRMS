@@ -2729,6 +2729,48 @@ function MemberDropdown({ options, value, onChange, placeholder = '-- No Member 
 }
 
 
+const KANBAN_INITIAL_CARDS_PER_COL = 25;
+const KANBAN_CARDS_BATCH = 30;
+const TABLE_INITIAL_ROWS = 50;
+const TABLE_ROWS_BATCH = 50;
+const dealsSwrCache = new Map();
+
+function getDealsCacheKey(user, modeKey) {
+    const uid = String(user?._id || user?.id || 'anon');
+    return `crm_deals_swr_v1_${uid}_${modeKey || 'new'}`;
+}
+
+function readDealsSwrCache(cacheKey) {
+    if (!cacheKey) return null;
+    const mem = dealsSwrCache.get(cacheKey);
+    if (Array.isArray(mem) && mem.length > 0) return mem;
+    try {
+        const raw = sessionStorage.getItem(cacheKey);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+                dealsSwrCache.set(cacheKey, parsed);
+                return parsed;
+            }
+        }
+    } catch (e) { }
+    return null;
+}
+
+function writeDealsSwrCache(cacheKey, dealsList) {
+    if (!cacheKey || !Array.isArray(dealsList)) return;
+    // Strip heavy activities before saving to sessionStorage so quota stays tiny & fast
+    const compact = dealsList.map(d => {
+        if (!d || typeof d !== 'object') return d;
+        const { activities, description, requirements, notes, milestoneStatuses, lostReason, ...rest } = d;
+        return rest;
+    });
+    dealsSwrCache.set(cacheKey, compact);
+    try {
+        sessionStorage.setItem(cacheKey, JSON.stringify(compact));
+    } catch (e) { }
+}
+
 function Pipeline() {
     const { user, hasPermission, setActiveToast } = useAuth();
 
@@ -2811,21 +2853,28 @@ function Pipeline() {
         try {
             localStorage.setItem('admin_crm_data_view_mode', clean);
         } catch (e) { }
-        if (isAdmin) {
-            api.get('/deals', { params: { dataViewMode: clean } })
-                .then(res => {
-                    if (Array.isArray(res.data)) {
-                        setDeals(res.data);
-                    }
-                })
-                .catch(err => console.warn('Deals mode switch load:', err.message));
-        }
-    }, [isAdmin]);
+    }, []);
 
-    const [deals, setDeals] = useState([]);
+    const [deals, setDeals] = useState(() => {
+        try {
+            const savedUser = JSON.parse(localStorage.getItem('user') || '{}');
+            const roleStr = String(savedUser?.role?.name || savedUser?.role || '').toLowerCase();
+            const isAdm = roleStr.includes('admin') || roleStr.includes('director');
+            const savedMode = (localStorage.getItem('admin_crm_data_view_mode') || 'new').toLowerCase();
+            const modeKey = isAdm ? savedMode : 'user';
+            const cached = readDealsSwrCache(getDealsCacheKey(savedUser, modeKey));
+            return Array.isArray(cached) ? cached : [];
+        } catch (e) {
+            return [];
+        }
+    });
     const [contacts, setContacts] = useState([]);
     const [employees, setEmployees] = useState([]);
     const [employeesLoaded, setEmployeesLoaded] = useState(false);
+    const loadedDealsModeRef = useRef(null);
+    const dealsActivitiesLoadedModeRef = useRef(null);
+    const [columnVisibleLimits, setColumnVisibleLimits] = useState({});
+    const [tableVisibleLimit, setTableVisibleLimit] = useState(TABLE_INITIAL_ROWS);
 
     // Compute pipeline view scope ('public' | 'team' | 'private')
     const pipelineViewScope = useMemo(() => {
@@ -3073,7 +3122,7 @@ function Pipeline() {
         return true;
     }, [isAdmin, adminDataViewMode, RETIRED_LEGACY_TEMPLATES, deals, contacts, getItemCreationDate]);
 
-    const [isLoading, setIsLoading] = useState(true);
+    const [isLoading, setIsLoading] = useState(() => deals.length === 0);
     const [pipelines, setPipelines] = useState(() => {
         try {
             const deleted = JSON.parse(localStorage.getItem('crm_deleted_pipelines') || '[]');
@@ -3238,6 +3287,11 @@ function Pipeline() {
     const refreshCurrentTabData = useCallback(() => {
         if (activeTab) {
             console.log(`[Pipeline] Manually refreshing ${activeTab} data...`);
+            if (activeTab === 'deals') {
+                loadedDealsModeRef.current = null;
+                dealsActivitiesLoadedModeRef.current = null;
+                dealsSwrCache.clear();
+            }
             setLoadedTabs(prev => {
                 const newSet = new Set(prev);
                 newSet.delete(activeTab);
@@ -4226,15 +4280,109 @@ function Pipeline() {
 
         const loadTabData = async () => {
             if (!activeTab) return;
-            
-            // Skip loading if tab data is already loaded (unless it's deals and admin mode changed)
-            const shouldReload = activeTab === 'deals' && isAdmin;
-            if (loadedTabs.has(activeTab) && !shouldReload) {
+
+            const modeKey = isAdmin ? adminDataViewMode : 'user';
+            const dealsCacheKey = getDealsCacheKey(user, modeKey);
+
+            // Skip blocking reload if this tab is already loaded for the current mode
+            const dealsModeChanged = activeTab === 'deals' && loadedDealsModeRef.current !== modeKey;
+            if (loadedTabs.has(activeTab) && !dealsModeChanged) {
                 console.log(`[Pipeline] ${activeTab} data already loaded, skipping`);
                 return;
             }
-            
-            // Set loading state for this specific tab
+
+            if (activeTab === 'deals') {
+                const cachedDeals = readDealsSwrCache(dealsCacheKey);
+                const hasInstantData = Array.isArray(cachedDeals) && cachedDeals.length > 0;
+
+                if (hasInstantData) {
+                    setDeals(cachedDeals);
+                    setIsLoading(false);
+                } else {
+                    setTabLoadingStates(prev => ({ ...prev, deals: true }));
+                    setIsLoading(true);
+                }
+
+                const startTime = Date.now();
+                const dealsParams = isAdmin ? { dataViewMode: adminDataViewMode } : {};
+                let latestDeals = hasInstantData ? cachedDeals : [];
+
+                // Fire summary deals, pipeline configs, and activities independently so board paints immediately
+                const dealsPromise = api.get('/deals', { params: { ...dealsParams, summary: 1 } })
+                    .then(res => {
+                        if (!isMounted) return;
+                        const loadedDeals = Array.isArray(res?.data) ? res.data : [];
+                        latestDeals = loadedDeals;
+
+                        // Preserve any activities already hydrated for matching deal IDs
+                        setDeals(prev => {
+                            const existingActMap = new Map();
+                            if (Array.isArray(prev)) {
+                                prev.forEach(d => {
+                                    if (d?._id && Array.isArray(d.activities) && d.activities.length > 0) {
+                                        existingActMap.set(String(d._id), d.activities);
+                                    }
+                                });
+                            }
+                            if (existingActMap.size === 0) return loadedDeals;
+                            return loadedDeals.map(d => {
+                                const acts = existingActMap.get(String(d._id));
+                                return acts ? { ...d, activities: acts } : d;
+                            });
+                        });
+
+                        writeDealsSwrCache(dealsCacheKey, loadedDeals);
+                        loadedDealsModeRef.current = modeKey;
+                        setLoadedTabs(prev => new Set([...prev, 'deals']));
+                        setIsLoading(false);
+                        setTabLoadingStates(prev => ({ ...prev, deals: false }));
+                        console.log(`[Pipeline] Deals summary loaded (${loadedDeals.length}) in ${Date.now() - startTime}ms`);
+                    })
+                    .catch(err => {
+                        console.warn('[Pipeline] Deals load failed:', err?.message);
+                        if (isMounted) {
+                            if (!hasInstantData) setDeals([]);
+                            setIsLoading(false);
+                            setTabLoadingStates(prev => ({ ...prev, deals: false }));
+                        }
+                    });
+
+                const configPromise = api.get('/pipeline-configs')
+                    .then(res => {
+                        if (isMounted && res?.data) {
+                            applyPipelineConfig(res.data, latestDeals);
+                        }
+                    })
+                    .catch(err => console.warn('[Pipeline] Config load warning:', err?.message));
+
+                // Hydrate follow-ups & activities silently in the background once summary deals return
+                dealsPromise.then(() => {
+                    if (!isMounted || dealsActivitiesLoadedModeRef.current === modeKey) return;
+                    api.get('/deals/activities-summary', { params: dealsParams })
+                        .then(actRes => {
+                            if (!isMounted || !Array.isArray(actRes?.data)) return;
+                            const actMap = new Map();
+                            actRes.data.forEach(item => {
+                                if (item?._id && Array.isArray(item.activities)) {
+                                    actMap.set(String(item._id), item.activities);
+                                }
+                            });
+                            dealsActivitiesLoadedModeRef.current = modeKey;
+                            if (actMap.size > 0) {
+                                setDeals(prev => prev.map(d => {
+                                    const acts = actMap.get(String(d._id));
+                                    return acts ? { ...d, activities: acts } : d;
+                                }));
+                            }
+                        })
+                        .catch(() => {});
+                });
+
+                await Promise.allSettled([dealsPromise, configPromise]);
+                return;
+            }
+
+            // Set loading state for other tabs
             setTabLoadingStates(prev => ({ ...prev, [activeTab]: true }));
             setIsLoading(true);
             console.log(`[Pipeline] Loading data for tab: ${activeTab}`);
@@ -4242,34 +4390,6 @@ function Pipeline() {
 
             try {
                 switch(activeTab) {
-                    case 'deals': {
-                        // Load deals + pipeline configs (employees loaded separately when needed)
-                        const dealsParams = isAdmin ? { dataViewMode: adminDataViewMode } : {};
-                        const [dealsResult, configResult] = await Promise.allSettled([
-                            api.get('/deals', { params: dealsParams }),
-                            api.get('/pipeline-configs')
-                        ]);
-
-                        if (isMounted) {
-                            let loadedDeals = [];
-                            if (dealsResult.status === 'fulfilled' && Array.isArray(dealsResult.value?.data)) {
-                                loadedDeals = dealsResult.value.data;
-                                setDeals(loadedDeals);
-                            } else {
-                                console.warn('[Pipeline] Deals load failed:', dealsResult.reason?.message);
-                                setDeals([]);
-                            }
-
-                            if (configResult.status === 'fulfilled' && configResult.value?.data) {
-                                applyPipelineConfig(configResult.value.data, loadedDeals);
-                            }
-
-                            // Mark tab as loaded
-                            setLoadedTabs(prev => new Set([...prev, 'deals']));
-                            console.log(`[Pipeline] Deals tab loaded in ${Date.now() - startTime}ms`);
-                        }
-                        break;
-                    }
 
                     case 'contacts': {
                         // Load contacts + pipeline configs
@@ -4356,16 +4476,50 @@ function Pipeline() {
                     }
 
                     case 'reminders': {
-                        // Reminders use tasks data - load if not already loaded
-                        if (!loadedTabs.has('tasks') && tasks.length === 0) {
-                            const tasksResult = await api.get('/pipeline-tasks');
-                            if (isMounted && Array.isArray(tasksResult?.data)) {
-                                setTasks(tasksResult.data);
-                                setLoadedTabs(prev => new Set([...prev, 'tasks']));
-                            }
+                        // Reminders use tasks + deal activities data - hydrate if not yet loaded
+                        const tasksPromise = (!loadedTabs.has('tasks') && tasks.length === 0)
+                            ? api.get('/pipeline-tasks').then(res => {
+                                if (isMounted && Array.isArray(res?.data)) {
+                                    setTasks(res.data);
+                                    setLoadedTabs(prev => new Set([...prev, 'tasks']));
+                                }
+                            })
+                            : Promise.resolve();
+
+                        const dealsParams = isAdmin ? { dataViewMode: adminDataViewMode } : {};
+                        const dealsNeedActs = deals.length === 0 || dealsActivitiesLoadedModeRef.current !== modeKey;
+                        const dealsActsPromise = dealsNeedActs
+                            ? (deals.length === 0
+                                ? api.get('/deals', { params: dealsParams }).then(res => {
+                                    if (isMounted && Array.isArray(res?.data)) {
+                                        setDeals(res.data);
+                                        loadedDealsModeRef.current = modeKey;
+                                        dealsActivitiesLoadedModeRef.current = modeKey;
+                                    }
+                                })
+                                : api.get('/deals/activities-summary', { params: dealsParams }).then(actRes => {
+                                    if (!isMounted || !Array.isArray(actRes?.data)) return;
+                                    const actMap = new Map();
+                                    actRes.data.forEach(item => {
+                                        if (item?._id && Array.isArray(item.activities)) {
+                                            actMap.set(String(item._id), item.activities);
+                                        }
+                                    });
+                                    dealsActivitiesLoadedModeRef.current = modeKey;
+                                    if (actMap.size > 0) {
+                                        setDeals(prev => prev.map(d => {
+                                            const acts = actMap.get(String(d._id));
+                                            return acts ? { ...d, activities: acts } : d;
+                                        }));
+                                    }
+                                }))
+                            : Promise.resolve();
+
+                        await Promise.allSettled([tasksPromise, dealsActsPromise]);
+                        if (isMounted) {
+                            setLoadedTabs(prev => new Set([...prev, 'reminders']));
+                            console.log(`[Pipeline] Reminders tab ready in ${Date.now() - startTime}ms`);
                         }
-                        setLoadedTabs(prev => new Set([...prev, 'reminders']));
-                        console.log(`[Pipeline] Reminders tab ready in ${Date.now() - startTime}ms`);
                         break;
                     }
 
@@ -6512,6 +6666,67 @@ function Pipeline() {
         return [];
     }, [hoveredDeal, hoveredContact, tasks]);
 
+    // O(1) Contact index for fast phone & origin lookup across hundreds of deals
+    const contactsLookup = useMemo(() => {
+        const byId = new Map();
+        const byEmail = new Map();
+        const byName = new Map();
+        const byPhone = new Map();
+        if (Array.isArray(contacts)) {
+            contacts.forEach(c => {
+                if (!c) return;
+                if (c._id) byId.set(String(c._id), c);
+                const cEmail = (c.email || '').trim().toLowerCase();
+                if (cEmail && !byEmail.has(cEmail)) byEmail.set(cEmail, c);
+                const cFullName = `${c.firstName || ''} ${c.lastName || ''}`.trim().toLowerCase();
+                if (cFullName && !byName.has(cFullName)) byName.set(cFullName, c);
+                const digits = (c.phone || '').replace(/\D/g, '');
+                if (digits.length >= 7) {
+                    const tail = digits.slice(-10);
+                    if (!byPhone.has(tail)) byPhone.set(tail, c);
+                }
+            });
+        }
+        return { byId, byEmail, byName, byPhone };
+    }, [contacts]);
+
+    const findContactForDealFast = useCallback((deal) => {
+        if (!deal || contactsLookup.byId.size === 0) return null;
+        if (deal.contactId && contactsLookup.byId.has(String(deal.contactId))) {
+            return contactsLookup.byId.get(String(deal.contactId));
+        }
+        if (deal.associatedContactId && contactsLookup.byId.has(String(deal.associatedContactId))) {
+            return contactsLookup.byId.get(String(deal.associatedContactId));
+        }
+        const targetEmail = (deal.associatedContact || deal.email || '').trim().toLowerCase();
+        if (targetEmail && contactsLookup.byEmail.has(targetEmail)) {
+            return contactsLookup.byEmail.get(targetEmail);
+        }
+        const targetAssoc = (deal.associatedContact || '').trim().toLowerCase();
+        if (targetAssoc && contactsLookup.byEmail.has(targetAssoc)) {
+            return contactsLookup.byEmail.get(targetAssoc);
+        }
+        const targetName = (deal.clientName || '').trim().toLowerCase();
+        if (targetName && contactsLookup.byName.has(targetName)) {
+            return contactsLookup.byName.get(targetName);
+        }
+        if (targetAssoc && contactsLookup.byName.has(targetAssoc)) {
+            return contactsLookup.byName.get(targetAssoc);
+        }
+        const targetDealName = (deal.dealName || '').trim().toLowerCase();
+        if (targetDealName && contactsLookup.byName.has(targetDealName)) {
+            return contactsLookup.byName.get(targetDealName);
+        }
+        const digits = (deal.phone || '').replace(/\D/g, '');
+        if (digits.length >= 7) {
+            const tail = digits.slice(-10);
+            if (contactsLookup.byPhone.has(tail)) {
+                return contactsLookup.byPhone.get(tail);
+            }
+        }
+        return null;
+    }, [contactsLookup]);
+
     // Helper to extract the phone number for a deal from direct fields, relations, or associated CRM contacts
     const getDealContactPhone = useCallback((deal) => {
         if (!deal) return '';
@@ -6531,24 +6746,8 @@ function Pipeline() {
             if (mp && String(mp).trim()) return String(mp).trim();
         }
 
-        // 3. Matched contact in contacts list
-        const targetEmail = (deal.associatedContact || deal.email || '').trim().toLowerCase();
-        const targetName = (deal.clientName || deal.dealName || '').trim().toLowerCase();
-        const targetAssoc = (deal.associatedContact || '').trim().toLowerCase();
-
-        const matchedContact = (contacts || []).find(c => {
-            if (!c) return false;
-            if (deal.contactId && String(c._id) === String(deal.contactId)) return true;
-            if (deal.associatedContactId && String(c._id) === String(deal.associatedContactId)) return true;
-            const cEmail = (c.email || '').trim().toLowerCase();
-            if (targetEmail && cEmail && cEmail === targetEmail) return true;
-            if (targetAssoc && cEmail && cEmail === targetAssoc) return true;
-            const cFullName = `${c.firstName || ''} ${c.lastName || ''}`.trim().toLowerCase();
-            if (targetName && cFullName && cFullName === targetName) return true;
-            if (targetAssoc && cFullName && cFullName === targetAssoc) return true;
-            return false;
-        });
-
+        // 3. O(1) lookup in contactsLookup
+        const matchedContact = findContactForDealFast(deal);
         if (matchedContact && matchedContact.phone && String(matchedContact.phone).trim()) {
             const cCode = matchedContact.countryCode ? `${matchedContact.countryCode} ` : '';
             const rawP = String(matchedContact.phone).trim();
@@ -6556,7 +6755,7 @@ function Pipeline() {
         }
 
         return '';
-    }, [contacts]);
+    }, [findContactForDealFast]);
 
     const matchedContactForDeal = useMemo(() => {
         if (!detailedDeal) return null;
@@ -6655,30 +6854,12 @@ function Pipeline() {
     const getDealContactOrigin = useCallback((deal) => {
         if (!deal) return null;
         if (deal.origin) return deal.origin;
-        const targetEmail = (deal.associatedContact || deal.email || '').trim().toLowerCase();
-        const targetPhone = (deal.phone || '').replace(/\D/g, '');
-        const targetName = (deal.clientName || '').trim().toLowerCase();
-        const targetAssoc = (deal.associatedContact || '').trim().toLowerCase();
-
-        const matchedContact = (contacts || []).find(c => {
-            if (!c) return false;
-            if (deal.contactId && c._id === deal.contactId) return true;
-            const cEmail = (c.email || '').trim().toLowerCase();
-            if (targetEmail && cEmail && cEmail === targetEmail) return true;
-            if (targetAssoc && cEmail && cEmail === targetAssoc) return true;
-            const cFullName = `${c.firstName || ''} ${c.lastName || ''}`.trim().toLowerCase();
-            if (targetName && cFullName && cFullName === targetName) return true;
-            if (targetAssoc && cFullName && cFullName === targetAssoc) return true;
-            const cPhone = (c.phone || '').replace(/\D/g, '');
-            if (targetPhone && cPhone && targetPhone.length >= 7 && (targetPhone.includes(cPhone) || cPhone.includes(targetPhone))) return true;
-            return false;
-        });
-
+        const matchedContact = findContactForDealFast(deal);
         if (matchedContact) {
             return matchedContact.origin || 'Domestic';
         }
         return null;
-    }, [contacts]);
+    }, [findContactForDealFast]);
 
     // Professional Skeleton Shimmer Helpers
     const renderKanbanSkeleton = (colCount = 4, isContact = false) => (
@@ -15670,12 +15851,20 @@ function Pipeline() {
                                                             }
                                                         }}
                                                         onScroll={e => {
-                                                            dealsKanbanScrollRef.current.stages[pipeline.name] = e.currentTarget.scrollTop;
+                                                            const el = e.currentTarget;
+                                                            dealsKanbanScrollRef.current.stages[pipeline.name] = el.scrollTop;
+                                                            const colLim = columnVisibleLimits[pipeline.name] || KANBAN_INITIAL_CARDS_PER_COL;
+                                                            if (pipelineDeals.length > colLim && (el.scrollHeight - el.scrollTop - el.clientHeight) < 220) {
+                                                                setColumnVisibleLimits(prev => ({
+                                                                    ...prev,
+                                                                    [pipeline.name]: (prev[pipeline.name] || KANBAN_INITIAL_CARDS_PER_COL) + KANBAN_CARDS_BATCH
+                                                                }));
+                                                            }
                                                         }}
                                                         onDragOver={e => handleDragOver(e, colKey)}
                                                         onDrop={e => handleDrop(e, pipeline.name)}
                                                     >
-                                                        {pipelineDeals.map(deal => {
+                                                        {pipelineDeals.slice(0, columnVisibleLimits[pipeline.name] || KANBAN_INITIAL_CARDS_PER_COL).map(deal => {
                                                             const isSelected = selectedKanbanDealIds.includes(deal._id);
                                                             return (
                                                                 <div
@@ -15973,6 +16162,35 @@ function Pipeline() {
                                                                 </div>
                                                             );
                                                         })}
+                                                        {(() => {
+                                                            const shownCount = Math.min(pipelineDeals.length, columnVisibleLimits[pipeline.name] || KANBAN_INITIAL_CARDS_PER_COL);
+                                                            const remainingCount = pipelineDeals.length - shownCount;
+                                                            if (remainingCount <= 0) return null;
+                                                            return (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setColumnVisibleLimits(prev => ({
+                                                                        ...prev,
+                                                                        [pipeline.name]: (prev[pipeline.name] || KANBAN_INITIAL_CARDS_PER_COL) + KANBAN_CARDS_BATCH
+                                                                    }))}
+                                                                    style={{
+                                                                        width: '100%',
+                                                                        padding: '8px 12px',
+                                                                        marginTop: '4px',
+                                                                        borderRadius: '8px',
+                                                                        border: '1px dashed #cbd5e1',
+                                                                        background: '#f8fafc',
+                                                                        color: '#0284c7',
+                                                                        fontSize: '12px',
+                                                                        fontWeight: 600,
+                                                                        cursor: 'pointer',
+                                                                        textAlign: 'center'
+                                                                    }}
+                                                                >
+                                                                    Show {Math.min(KANBAN_CARDS_BATCH, remainingCount)} more ({remainingCount} remaining)
+                                                                </button>
+                                                            );
+                                                        })()}
                                                     </div>
 
                                                     {/* Column Footer with Approx. Amount in INR converted via Frankfurter v2 */}
@@ -16034,7 +16252,7 @@ function Pipeline() {
                                                     </tr>
                                                 </thead>
                                                 <tbody>
-                                                    {filteredDeals.map(deal => (
+                                                    {filteredDeals.slice(0, tableVisibleLimit).map(deal => (
                                                         <tr key={deal._id}>
                                                             <td>
                                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -16113,6 +16331,26 @@ function Pipeline() {
                                                     ))}
                                                 </tbody>
                                             </table>
+                                            {filteredDeals.length > tableVisibleLimit && (
+                                                <div style={{ padding: '12px 16px', borderTop: '1px solid #f1f5f9', display: 'flex', justifyContent: 'center' }}>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setTableVisibleLimit(prev => prev + TABLE_ROWS_BATCH)}
+                                                        style={{
+                                                            padding: '7px 16px',
+                                                            borderRadius: '8px',
+                                                            border: '1px solid #cbd5e1',
+                                                            background: '#f8fafc',
+                                                            color: '#0284c7',
+                                                            fontSize: '12px',
+                                                            fontWeight: 600,
+                                                            cursor: 'pointer'
+                                                        }}
+                                                    >
+                                                        Show {Math.min(TABLE_ROWS_BATCH, filteredDeals.length - tableVisibleLimit)} more ({filteredDeals.length - tableVisibleLimit} remaining)
+                                                    </button>
+                                                </div>
+                                            )}
                                         </div>
                                     </div>
                                 )

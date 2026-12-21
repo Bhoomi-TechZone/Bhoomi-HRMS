@@ -216,6 +216,16 @@ function Attendance() {
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
   const isAdmin = user?.role?.name === 'Admin' || user?.role?.name === 'HR';
   const isStrictAdmin = user?.role?.name === 'Admin' || user?.role?.name === 'HR';
+  const canFilterByBranch = ['Admin', 'HR', 'HR Manager', 'Manager', 'Director'].includes(user?.role?.name);
+  const [branches, setBranches] = useState([]);
+  const [selectedBranch, setSelectedBranch] = useState('');
+  const selectedBranchRef = useRef('');
+  const selectedBranchLabel = useMemo(() => {
+    if (!selectedBranch) return '';
+    if (selectedBranch === 'unassigned') return 'Unassigned Branch';
+    const matched = branches.find(b => b._id === selectedBranch);
+    return matched ? (matched.branchCode ? `${matched.branchName} (${matched.branchCode})` : matched.branchName) : '';
+  }, [branches, selectedBranch]);
   const [showAttendanceConfigModal, setShowAttendanceConfigModal] = useState(false);
   const [attendanceConfig, setAttendanceConfig] = useState({
     markLateAfter: 0.25,
@@ -410,6 +420,30 @@ function Attendance() {
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
+  const fetchBranches = useCallback(async () => {
+    if (!canFilterByBranch) return;
+    try {
+      const response = await api.get('/branches');
+      setBranches(Array.isArray(response.data) ? response.data : []);
+    } catch (error) {
+      console.error('Error fetching branches in Attendance page:', error);
+    }
+  }, [canFilterByBranch]);
+
+  useEffect(() => {
+    fetchBranches();
+    const handleBranchesUpdated = () => fetchBranches();
+    const handleStorage = (evt) => {
+      if (evt.key === 'branchesUpdatedAt') fetchBranches();
+    };
+    window.addEventListener('branches:updated', handleBranchesUpdated);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('branches:updated', handleBranchesUpdated);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [fetchBranches]);
+
   const fetchAttendance = useCallback(async (filters = {}, showLoading = true) => {
     if (!canReadAttendance) {
       setLoading(false);
@@ -422,6 +456,11 @@ function Attendance() {
       const params = new URLSearchParams();
       params.append('page', String(filters.page || 1));
       params.append('limit', String(itemsPerPage));
+
+      const branchVal = filters.branch !== undefined ? filters.branch : selectedBranchRef.current;
+      if (branchVal) {
+        params.append('branch', branchVal);
+      }
 
       if (filters.search && String(filters.search).trim()) {
         params.append('search', String(filters.search).trim());
@@ -458,6 +497,33 @@ function Attendance() {
     }
   }, [canReadAttendance, itemsPerPage]);
 
+  const fetchTodayStats = useCallback(async (branchOverride) => {
+    if (!canReadAttendance) return;
+    const branchVal = branchOverride !== undefined ? branchOverride : selectedBranchRef.current;
+    try {
+      const res = await api.get('/attendance/today-stats', {
+        params: branchVal ? { branch: branchVal } : {}
+      });
+      setTodayStats(res.data);
+      setStatsType(res.data.type || 'today');
+    } catch (err) {
+      console.error('Error fetching today stats:', err);
+    }
+  }, [canReadAttendance]);
+
+  const fetchSparklineStats = useCallback(async (branchOverride) => {
+    if (!canReadAttendance) return;
+    const branchVal = branchOverride !== undefined ? branchOverride : selectedBranchRef.current;
+    try {
+      const res = await api.get('/attendance/sparkline-stats', {
+        params: branchVal ? { branch: branchVal } : {}
+      });
+      setSparklineMonths(res.data?.months || []);
+    } catch (err) {
+      console.error('Error fetching sparkline data:', err);
+    }
+  }, [canReadAttendance]);
+
   useEffect(() => {
     fetchAttendance({ page: 1 });
   }, [fetchAttendance]);
@@ -476,29 +542,20 @@ function Attendance() {
         endDate: appliedEndDate,
         month: appliedMonth,
         year: appliedYear,
-        search: searchQuery
+        search: searchQuery,
+        branch: selectedBranchRef.current
       });
     }, 300);
     return () => clearTimeout(timer);
   }, [searchQuery]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!canReadAttendance) return;
-    api.get('/attendance/today-stats')
-      .then(res => {
-        setTodayStats(res.data);
-        // Store the type to determine labels
-        setStatsType(res.data.type || 'today');
-      })
-      .catch(err => console.error('Error fetching today stats:', err));
-  }, [canReadAttendance]);
+    fetchTodayStats();
+  }, [fetchTodayStats]);
 
   useEffect(() => {
-    if (!canReadAttendance) return;
-    api.get('/attendance/sparkline-stats')
-      .then(res => setSparklineMonths(res.data?.months || []))
-      .catch(err => console.error('Error fetching sparkline data:', err));
-  }, [isAdmin, canReadAttendance]);
+    fetchSparklineStats();
+  }, [isAdmin, fetchSparklineStats]);
 
 
 
@@ -614,7 +671,12 @@ function Attendance() {
     setShowTodayModal(true);
     setLoadingTodayList(true);
     try {
-      const res = await api.get(`/attendance/today-list?type=${type}`);
+      const res = await api.get('/attendance/today-list', {
+        params: {
+          type,
+          ...(selectedBranchRef.current ? { branch: selectedBranchRef.current } : {})
+        }
+      });
       setTodayEmployeeList(res.data);
     } catch (err) {
       console.error('Error fetching today employee list:', err);
@@ -668,9 +730,27 @@ function Attendance() {
       endDate: appliedEndDate,
       month: appliedMonth,
       year: appliedYear,
-      search: searchQuery
+      search: searchQuery,
+      branch: selectedBranchRef.current
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleBranchChange = (nextBranch) => {
+    setSelectedBranch(nextBranch);
+    selectedBranchRef.current = nextBranch;
+    setCurrentPage(1);
+    fetchAttendance({
+      page: 1,
+      startDate: appliedStartDate,
+      endDate: appliedEndDate,
+      month: appliedMonth,
+      year: appliedYear,
+      search: searchQuery,
+      branch: nextBranch
+    });
+    fetchTodayStats(nextBranch);
+    fetchSparklineStats(nextBranch);
   };
 
   const handleFilter = () => {
@@ -680,14 +760,14 @@ function Attendance() {
       setAppliedMonth('');
       setAppliedYear('');
       setCurrentPage(1);
-      fetchAttendance({ page: 1, startDate, endDate, search: searchQuery });
+      fetchAttendance({ page: 1, startDate, endDate, search: searchQuery, branch: selectedBranchRef.current });
     } else if (!startDate && !endDate) {
       setAppliedStartDate('');
       setAppliedEndDate('');
       setAppliedMonth(selectedMonth);
       setAppliedYear(selectedYear);
       setCurrentPage(1);
-      fetchAttendance({ page: 1, month: selectedMonth, year: selectedYear, search: searchQuery });
+      fetchAttendance({ page: 1, month: selectedMonth, year: selectedYear, search: searchQuery, branch: selectedBranchRef.current });
     } else {
       alert('Please select both start date and end date');
     }
@@ -701,10 +781,14 @@ function Attendance() {
     setAppliedMonth('');
     setAppliedYear('');
     setSearchQuery('');
+    setSelectedBranch('');
+    selectedBranchRef.current = '';
     setSelectedMonth(new Date().getMonth() + 1);
     setSelectedYear(new Date().getFullYear());
     setCurrentPage(1);
-    fetchAttendance({ page: 1 });
+    fetchAttendance({ page: 1, branch: '' });
+    fetchTodayStats('');
+    fetchSparklineStats('');
   };
 
   // Run the missed-checkout cron immediately (Admin only)
@@ -734,8 +818,12 @@ function Attendance() {
         message: message,
       });
 
-      // Refresh attendance list so changes show immediately
-      await fetchAttendance({ page: currentPage, startDate: appliedStartDate, endDate: appliedEndDate, month: appliedMonth || selectedMonth, year: appliedYear || selectedYear, search: searchQuery }, false);
+      // Refresh attendance list & card stats so changes show immediately
+      await Promise.all([
+        fetchAttendance({ page: currentPage, startDate: appliedStartDate, endDate: appliedEndDate, month: appliedMonth || selectedMonth, year: appliedYear || selectedYear, search: searchQuery, branch: selectedBranchRef.current }, false),
+        fetchTodayStats(selectedBranchRef.current),
+        fetchSparklineStats(selectedBranchRef.current)
+      ]);
     } catch (err) {
       setCronResult({
         success: false,
@@ -751,6 +839,10 @@ function Attendance() {
   const handleExportExcel = async () => {
     try {
       const params = new URLSearchParams();
+
+      if (selectedBranchRef.current) {
+        params.append('branch', selectedBranchRef.current);
+      }
 
       if (appliedStartDate && appliedEndDate) {
         params.append('startDate', appliedStartDate);
@@ -774,16 +866,19 @@ function Attendance() {
       link.href = window.URL.createObjectURL(blob);
 
       // Generate filename based on filter
+      const branchSlug = selectedBranchLabel ? `${selectedBranchLabel.replace(/[^a-zA-Z0-9_-]/g, '_')}_` : '';
       let filename;
       if (appliedStartDate && appliedEndDate) {
-        filename = `Attendance_${appliedStartDate}_to_${appliedEndDate}.xlsx`;
+        filename = `${branchSlug}Attendance_${appliedStartDate}_to_${appliedEndDate}.xlsx`;
       } else {
         const monthNames = ['January', 'February', 'March', 'April', 'May', 'June',
           'July', 'August', 'September', 'October', 'November', 'December'];
         const month = appliedMonth || selectedMonth;
         const year = appliedYear || selectedYear;
         const monthName = monthNames[month - 1];
-        filename = `All_Employees_Attendance_${monthName}_${year}.xlsx`;
+        filename = branchSlug
+          ? `${branchSlug}Attendance_${monthName}_${year}.xlsx`
+          : `All_Employees_Attendance_${monthName}_${year}.xlsx`;
       }
 
       link.download = filename;
@@ -924,6 +1019,22 @@ function Attendance() {
     }
 
     return location.address || `${location.latitude.toFixed(4)}, ${location.longitude.toFixed(4)}`;
+  };
+
+  const getLocationMapUrl = (location) => {
+    if (!location) return null;
+    const lat = Number(location.latitude);
+    const lng = Number(location.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
+      return `https://www.google.com/maps?q=${encodeURIComponent(lat)},${encodeURIComponent(lng)}`;
+    }
+    const addrMatch = typeof location.address === 'string'
+      ? location.address.match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/)
+      : null;
+    if (addrMatch) {
+      return `https://www.google.com/maps?q=${encodeURIComponent(addrMatch[1])},${encodeURIComponent(addrMatch[2])}`;
+    }
+    return null;
   };
 
   const formatCurrency = (amount) => {
@@ -2378,6 +2489,42 @@ function Attendance() {
                   }}
                 />
               </div>
+              {canFilterByBranch && (
+                <div style={{ marginBottom: 0, flex: '1 1 170px', minWidth: '160px' }}>
+                  <label style={{
+                    display: 'block',
+                    fontSize: '11.5px',
+                    color: '#64748b',
+                    fontWeight: 600,
+                    marginBottom: '6px'
+                  }}>
+                    Branch
+                  </label>
+                  <select
+                    value={selectedBranch}
+                    onChange={(e) => handleBranchChange(e.target.value)}
+                    style={{
+                      width: '100%',
+                      padding: '8px 12px',
+                      border: selectedBranch ? '1px solid #16a34a' : '1px solid #e2e8f0',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                      color: '#0f172a',
+                      background: selectedBranch ? '#f0fdf4' : '#ffffff',
+                      fontFamily: "'Inter', 'Poppins', 'Segoe UI', sans-serif",
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <option value="">All Branches</option>
+                    <option value="unassigned">Unassigned Branch</option>
+                    {branches.map(branch => (
+                      <option key={branch._id} value={branch._id}>
+                        {branch.branchCode ? `${branch.branchName} (${branch.branchCode})` : branch.branchName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               {isAdmin && (
                 <>
                   <div style={{ marginBottom: 0, flex: '1 1 120px', minWidth: '120px' }}>
@@ -2695,8 +2842,21 @@ function Attendance() {
               >
                 {/* Title row */}
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px', padding: '0 2px' }}>
-                  <div style={{ fontSize: '12px', fontWeight: 700, color: '#0f172a' }}>
-                    {isPresent ? 'Present Today' : 'Absent Today'}
+                  <div style={{ fontSize: '12px', fontWeight: 700, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <span>{isPresent ? 'Present Today' : 'Absent Today'}</span>
+                    {selectedBranchLabel && (
+                      <span style={{
+                        padding: '2px 8px',
+                        borderRadius: '999px',
+                        fontSize: '10.5px',
+                        fontWeight: 600,
+                        background: '#f0fdf4',
+                        color: '#15803d',
+                        border: '1px solid #bbf7d0'
+                      }}>
+                        {selectedBranchLabel}
+                      </span>
+                    )}
                   </div>
                   <button
                     onClick={() => { setShowTodayModal(false); setTodayModalSearch(''); }}
@@ -2740,6 +2900,20 @@ function Attendance() {
                             <td style={{ ...tdStyle, fontWeight: 600, color: '#475569', whiteSpace: 'nowrap' }}>{emp.employeeId || '—'}</td>
                             <td style={{ ...tdStyle, fontWeight: 600, color: '#0f172a', whiteSpace: 'nowrap' }}>
                               {emp.firstName} {emp.lastName}
+                              {emp.branch?.branchName && (
+                                <span style={{
+                                  marginLeft: '6px',
+                                  padding: '1px 6px',
+                                  borderRadius: '999px',
+                                  fontSize: '10px',
+                                  fontWeight: 600,
+                                  background: '#f0fdf4',
+                                  color: '#15803d',
+                                  border: '1px solid #dcfce7'
+                                }}>
+                                  {emp.branch.branchName}
+                                </span>
+                              )}
                               {isPresent && emp.loginTime && (
                                 <div style={{ fontSize: '10px', fontWeight: 400, color: '#10b981', marginTop: '1px' }}>
                                   ✓ {new Date(emp.loginTime).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true })}
@@ -2795,8 +2969,21 @@ function Attendance() {
               alignItems: "center",
             }}
           >
-            <div style={{ fontSize: "12px", color: "#94a3b8", fontWeight: 600 }}>
-              Showing {attendance.length} of {totalRecords} {totalRecords === 1 ? 'record' : 'records'}
+            <div style={{ fontSize: "12px", color: "#94a3b8", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              <span>Showing {attendance.length} of {totalRecords} {totalRecords === 1 ? 'record' : 'records'}</span>
+              {selectedBranchLabel && (
+                <span style={{
+                  padding: '2px 9px',
+                  borderRadius: '999px',
+                  fontSize: '11px',
+                  fontWeight: 600,
+                  background: '#f0fdf4',
+                  color: '#15803d',
+                  border: '1px solid #bbf7d0'
+                }}>
+                  {selectedBranchLabel}
+                </span>
+              )}
             </div>
 
             <div style={{ position: "relative", display: "inline-block" }}>
@@ -3411,8 +3598,22 @@ function Attendance() {
                           }}>
                             {record.employee?.firstName} {record.employee?.lastName}
                           </div>
-                          <div style={{ fontSize: "11px", color: "#94a3b8" }}>
-                            ({record.employee?.employeeId})
+                          <div style={{ fontSize: "11px", color: "#94a3b8", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                            <span>({record.employee?.employeeId})</span>
+                            {record.employee?.branch?.branchName && (
+                              <span style={{
+                                padding: "1px 6px",
+                                borderRadius: "999px",
+                                fontSize: "10px",
+                                fontWeight: 600,
+                                background: "#f0fdf4",
+                                color: "#15803d",
+                                border: "1px solid #dcfce7",
+                                whiteSpace: "nowrap"
+                              }}>
+                                {record.employee.branch.branchName}
+                              </span>
+                            )}
                           </div>
                         </td>
                       )}
@@ -3598,13 +3799,52 @@ function Attendance() {
                           );
                         })()}
                       </td>
-                      <td style={{
-                        padding: "11px 14px",
-                        fontSize: "12px",
-                        color: getLocationLabel(record.location, record.employee) === 'Office' ? "#10b981" : "#64748b",
-                        fontWeight: getLocationLabel(record.location, record.employee) === 'Office' ? 600 : 500,
-                      }}>
-                        {getLocationLabel(record.location, record.employee)}
+                      <td style={{ padding: "11px 14px", fontSize: "12px" }}>
+                        {(() => {
+                          const locLabel = getLocationLabel(record.location, record.employee);
+                          const mapUrl = getLocationMapUrl(record.location);
+                          const isOffice = locLabel === 'Office';
+
+                          if (!mapUrl || locLabel === 'N/A') {
+                            return (
+                              <span style={{ color: '#94a3b8', fontWeight: 500 }}>
+                                {locLabel}
+                              </span>
+                            );
+                          }
+
+                          const coordsTitle =
+                            Number.isFinite(Number(record.location?.latitude)) &&
+                            Number.isFinite(Number(record.location?.longitude))
+                              ? `${Number(record.location.latitude).toFixed(6)}, ${Number(record.location.longitude).toFixed(6)}`
+                              : locLabel;
+
+                          return (
+                            <a
+                              href={mapUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              title={`View location on map (${coordsTitle})`}
+                              style={{
+                                color: isOffice ? '#10b981' : '#64748b',
+                                fontWeight: isOffice ? 600 : 500,
+                                textDecoration: 'none',
+                                cursor: 'pointer',
+                                transition: 'color 0.15s ease',
+                                display: 'inline-block',
+                              }}
+                              onMouseEnter={(e) => {
+                                e.currentTarget.style.color = isOffice ? '#047857' : '#0284c7';
+                              }}
+                              onMouseLeave={(e) => {
+                                e.currentTarget.style.color = isOffice ? '#10b981' : '#64748b';
+                              }}
+                            >
+                              {locLabel}
+                            </a>
+                          );
+                        })()}
                       </td>
                       <td style={{ padding: "11px 14px" }}>
                         <span

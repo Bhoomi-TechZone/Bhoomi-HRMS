@@ -170,7 +170,123 @@ function filterActivitiesForUser(activities, user, hasFullAccess, viewScope = 'p
   });
 }
 
-// Get all deals (with optional filtering and role isolation)
+// Build shared MongoDB query and role isolation context for Deals endpoints
+async function buildDealsAccessQuery(req, user) {
+  const { hasFullAccess, isAdmin } = checkAccess(user);
+  const query = {};
+  const dataViewMode = (req.query.dataViewMode || '').toLowerCase().trim();
+
+  if (!isAdmin) {
+    query.createdAt = { $gte: DATA_CUTOFF_DATE };
+  } else if (dataViewMode === 'new') {
+    query.createdAt = { $gte: DATA_CUTOFF_DATE };
+  } else if (dataViewMode === 'old') {
+    query.createdAt = { $lt: DATA_CUTOFF_DATE };
+  }
+
+  const viewScope = getModuleViewScope(user, 'pipeline');
+  let teamUserIds = null;
+
+  if (!isAdmin) {
+    if (viewScope === 'private') {
+      const userFullName = `${user.firstName || ''} ${user.lastName || ''}`.trim();
+      const userEmail = (user.email || '').toLowerCase().trim();
+      const userOfficialEmail = (user.officialEmail || '').toLowerCase().trim();
+
+      const orConditions = [
+        { assignedTo: user._id },
+        { createdBy: user._id }
+      ];
+      if (userFullName) {
+        orConditions.push({ salesOwner: { $regex: new RegExp(`^${userFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
+        orConditions.push({ addedBy: { $regex: new RegExp(`^${userFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
+      }
+      if (userEmail) {
+        orConditions.push({ email: userEmail });
+      }
+      if (userOfficialEmail) {
+        orConditions.push({ email: userOfficialEmail });
+      }
+
+      query.$or = orConditions;
+    } else if (viewScope === 'team') {
+      teamUserIds = await getTeamUserIds(user._id);
+      const teamUsers = await User.find({ _id: { $in: teamUserIds } }).select('firstName lastName email officialEmail').lean();
+      const teamFullNames = teamUsers.map(u => `${u.firstName || ''} ${u.lastName || ''}`.trim()).filter(Boolean);
+      const teamEmails = teamUsers.map(u => (u.email || '').toLowerCase().trim()).filter(Boolean);
+      const teamOfficialEmails = teamUsers.map(u => (u.officialEmail || '').toLowerCase().trim()).filter(Boolean);
+
+      const orConditions = [
+        { assignedTo: { $in: teamUserIds } },
+        { createdBy: { $in: teamUserIds } }
+      ];
+      if (teamFullNames.length > 0) {
+        teamFullNames.forEach(fn => {
+          orConditions.push({ salesOwner: { $regex: new RegExp(`^${fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
+          orConditions.push({ addedBy: { $regex: new RegExp(`^${fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
+        });
+      }
+      if (teamEmails.length > 0) {
+        orConditions.push({ email: { $in: teamEmails } });
+      }
+      if (teamOfficialEmails.length > 0) {
+        orConditions.push({ email: { $in: teamOfficialEmails } });
+      }
+
+      query.$or = orConditions;
+    }
+  }
+
+  if (req.query.pipeline) {
+    query.pipeline = req.query.pipeline;
+  }
+  if (req.query.stage && req.query.stage !== 'all') {
+    query.stage = req.query.stage;
+  }
+  if (req.query.source && req.query.source !== 'all') {
+    query.source = req.query.source;
+  }
+
+  return { query, viewScope, teamUserIds, hasFullAccess, isAdmin };
+}
+
+// Get lightweight activities/follow-ups map for visible deals (background hydration after fast Kanban render)
+router.get('/activities-summary', auth, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
+    if (!user) {
+      return res.status(401).json({ message: 'User not found' });
+    }
+
+    const { hasRead } = checkAccess(user);
+    if (!hasRead) {
+      return res.status(403).json({ message: 'Access denied. Read permission required.' });
+    }
+
+    const { query, viewScope, teamUserIds, hasFullAccess, isAdmin } = await buildDealsAccessQuery(req, user);
+    query['activities.0'] = { $exists: true };
+
+    const dealsWithActs = await Deal.find(query)
+      .select('activities')
+      .sort({ createdAt: -1 })
+      .allowDiskUse(true)
+      .lean();
+
+    const result = (!isAdmin && viewScope !== 'public')
+      ? dealsWithActs.map(d => ({
+          _id: d._id,
+          activities: filterActivitiesForUser(d.activities, user, hasFullAccess, viewScope, teamUserIds)
+        }))
+      : dealsWithActs;
+
+    res.json(result || []);
+  } catch (error) {
+    console.error('Get deals activities summary error:', error);
+    return sendErrorResponse(res, error, 'Unable to load deal activities');
+  }
+});
+
+// Get all deals (with optional filtering, summary projection, pagination, and role isolation)
 router.get('/', auth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
@@ -178,115 +294,43 @@ router.get('/', auth, async (req, res) => {
       return res.status(401).json({ message: 'User not found' });
     }
 
-    const { hasRead, hasFullAccess, isAdmin } = checkAccess(user);
+    const { hasRead } = checkAccess(user);
     if (!hasRead) {
       return res.status(403).json({ message: 'Access denied. Read permission required.' });
     }
 
-    let query = {};
-    const dataViewMode = (req.query.dataViewMode || '').toLowerCase().trim();
-
-    // Data filtering by cutoff:
-    // If not admin, strictly only see data from 17 OCT 2026 onwards
-    // If admin and dataViewMode === 'new', only see data >= DATA_CUTOFF_DATE
-    // If admin and dataViewMode === 'old', only see data < DATA_CUTOFF_DATE
-    // If admin and dataViewMode === 'all' (or not specified), see all data
-    if (!isAdmin) {
-      query.createdAt = { $gte: DATA_CUTOFF_DATE };
-    } else if (dataViewMode === 'new') {
-      query.createdAt = { $gte: DATA_CUTOFF_DATE };
-    } else if (dataViewMode === 'old') {
-      query.createdAt = { $lt: DATA_CUTOFF_DATE };
-    }
-
-    // Data isolation based on viewScope ('public' | 'private' | 'team')
-    const viewScope = getModuleViewScope(user, 'pipeline');
-    let teamUserIds = null;
-    let teamUsers = null;
-
-    if (!isAdmin) {
-      if (viewScope === 'private') {
-        const userFullName = `${user.firstName || ''} ${user.lastName || ''}`.trim();
-        const userEmail = (user.email || '').toLowerCase().trim();
-        const userOfficialEmail = (user.officialEmail || '').toLowerCase().trim();
-
-        const orConditions = [
-          { assignedTo: user._id },
-          { createdBy: user._id }
-        ];
-        if (userFullName) {
-          orConditions.push({ salesOwner: { $regex: new RegExp(`^${userFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
-          orConditions.push({ addedBy: { $regex: new RegExp(`^${userFullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
-        }
-        if (userEmail) {
-          orConditions.push({ email: userEmail });
-        }
-        if (userOfficialEmail) {
-          orConditions.push({ email: userOfficialEmail });
-        }
-
-        query.$or = orConditions;
-      } else if (viewScope === 'team') {
-        teamUserIds = await getTeamUserIds(user._id);
-        teamUsers = await User.find({ _id: { $in: teamUserIds } }).select('firstName lastName email officialEmail').lean();
-        const teamFullNames = teamUsers.map(u => `${u.firstName || ''} ${u.lastName || ''}`.trim()).filter(Boolean);
-        const teamEmails = teamUsers.map(u => (u.email || '').toLowerCase().trim()).filter(Boolean);
-        const teamOfficialEmails = teamUsers.map(u => (u.officialEmail || '').toLowerCase().trim()).filter(Boolean);
-
-        const orConditions = [
-          { assignedTo: { $in: teamUserIds } },
-          { createdBy: { $in: teamUserIds } }
-        ];
-        if (teamFullNames.length > 0) {
-          teamFullNames.forEach(fn => {
-            orConditions.push({ salesOwner: { $regex: new RegExp(`^${fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
-            orConditions.push({ addedBy: { $regex: new RegExp(`^${fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } });
-          });
-        }
-        if (teamEmails.length > 0) {
-          orConditions.push({ email: { $in: teamEmails } });
-        }
-        if (teamOfficialEmails.length > 0) {
-          orConditions.push({ email: { $in: teamOfficialEmails } });
-        }
-
-        query.$or = orConditions;
-      }
-    }
-
-    // Filter by pipeline if provided
-    if (req.query.pipeline) {
-      query.pipeline = req.query.pipeline;
-    }
-
-    // Filter by stage if provided
-    if (req.query.stage && req.query.stage !== 'all') {
-      query.stage = req.query.stage;
-    }
-
-    // Filter by source if provided
-    if (req.query.source && req.query.source !== 'all') {
-      query.source = req.query.source;
-    }
+    const { query, viewScope, teamUserIds, hasFullAccess, isAdmin } = await buildDealsAccessQuery(req, user);
 
     const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+    const isSummaryMode = req.query.summary === '1' || req.query.summary === 'true';
     const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limitNum = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 50));
     const skip = (pageNum - 1) * limitNum;
 
     try {
       // Selective field projection to reduce data transfer size
-      const selectFields = req.query.fields || '-__v -updatedAt';
-      
-      let dealsQuery = Deal.find(query)
-        .select(selectFields)
-        .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department isActive profileImage')
-        .populate('createdBy', 'firstName lastName email profileImage')
-        .populate('relatedLead', 'phone contactNumber requirement')
-        .populate('relatedMetaLead', 'phone businessCategory')
-        .sort({ createdAt: -1 })
-        .allowDiskUse(true)
-        .lean();
+      const selectFields = req.query.fields
+        || (isSummaryMode
+          ? '-activities -description -requirements -notes -milestoneStatuses -lostReason -__v -updatedAt'
+          : '-__v -updatedAt');
+
+      let dealsQuery = Deal.find(query).select(selectFields);
+
+      if (isSummaryMode) {
+        dealsQuery = dealsQuery
+          .populate('assignedTo', 'firstName lastName email officialEmail employeeId isActive')
+          .populate('createdBy', 'firstName lastName email')
+          .populate('relatedLead', 'phone contactNumber')
+          .populate('relatedMetaLead', 'phone');
+      } else {
+        dealsQuery = dealsQuery
+          .populate('assignedTo', 'firstName lastName email officialEmail employeeId designation department isActive profileImage')
+          .populate('createdBy', 'firstName lastName email profileImage')
+          .populate('relatedLead', 'phone contactNumber requirement')
+          .populate('relatedMetaLead', 'phone businessCategory');
+      }
+
+      dealsQuery = dealsQuery.sort({ createdAt: -1 }).allowDiskUse(true).lean();
 
       if (hasPagination) {
         dealsQuery = dealsQuery.skip(skip).limit(limitNum);
@@ -297,7 +341,7 @@ router.get('/', auth, async (req, res) => {
         hasPagination ? Deal.countDocuments(query) : Promise.resolve(0)
       ]);
 
-      const sanitizedDeals = (!isAdmin && viewScope !== 'public' && Array.isArray(deals))
+      const sanitizedDeals = (!isAdmin && viewScope !== 'public' && Array.isArray(deals) && !isSummaryMode)
         ? deals.map(dObj => {
           if (dObj.activities) {
             dObj.activities = filterActivitiesForUser(dObj.activities, user, hasFullAccess, viewScope, teamUserIds);
@@ -318,12 +362,12 @@ router.get('/', auth, async (req, res) => {
 
       res.json(sanitizedDeals || []);
     } catch (popError) {
-      let unpopQuery = Deal.find(query).select('-__v -updatedAt').sort({ createdAt: -1 }).allowDiskUse(true).lean();
+      let unpopQuery = Deal.find(query).select(isSummaryMode ? '-activities -description -requirements -notes -milestoneStatuses -lostReason -__v -updatedAt' : '-__v -updatedAt').sort({ createdAt: -1 }).allowDiskUse(true).lean();
       if (hasPagination) {
         unpopQuery = unpopQuery.skip(skip).limit(limitNum);
       }
       const unpopulated = await unpopQuery;
-      const sanitizedDeals = (!isAdmin && viewScope !== 'public' && Array.isArray(unpopulated))
+      const sanitizedDeals = (!isAdmin && viewScope !== 'public' && Array.isArray(unpopulated) && !isSummaryMode)
         ? unpopulated.map(dObj => {
           if (dObj.activities) {
             dObj.activities = filterActivitiesForUser(dObj.activities, user, hasFullAccess, viewScope, teamUserIds);

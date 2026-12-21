@@ -39,6 +39,10 @@ const broadcastSchema = new mongoose.Schema({
     type: [String],
     default: ['ALL']
   },
+  targetBranches: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Branch'
+  }],
   sendInAppNotification: {
     type: Boolean,
     default: true

@@ -19,6 +19,7 @@ const INITIAL_ANNOUNCEMENT_FORM = {
   message: '',
   priority: 'medium',
   category: 'General',
+  targetBranches: [],
   sendInAppNotification: true,
   sendEmailNotification: false,
   allowComments: true,
@@ -340,6 +341,11 @@ function Broadcasts() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [formData, setFormData] = useState(INITIAL_ANNOUNCEMENT_FORM);
   const [submitting, setSubmitting] = useState(false);
+  const [branches, setBranches] = useState([]);
+  const [branchesLoading, setBranchesLoading] = useState(false);
+  const [showAudienceDd, setShowAudienceDd] = useState(false);
+  const [audienceSearch, setAudienceSearch] = useState('');
+  const audienceRef = useRef(null);
   const attachmentInputRef = useRef(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
@@ -482,6 +488,43 @@ function Broadcasts() {
     }
   }, []);
 
+  const fetchBranches = useCallback(async () => {
+    try {
+      setBranchesLoading(true);
+      const response = await api.get('/branches');
+      setBranches(Array.isArray(response.data) ? response.data : []);
+    } catch (error) {
+      console.error('[Broadcasts] Error fetching branches:', error);
+    } finally {
+      setBranchesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchBranches();
+    const handleBranchesUpdated = () => fetchBranches();
+    const handleStorage = (evt) => {
+      if (evt.key === 'branchesUpdatedAt') fetchBranches();
+    };
+    window.addEventListener('branches:updated', handleBranchesUpdated);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('branches:updated', handleBranchesUpdated);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [fetchBranches]);
+
+  useEffect(() => {
+    if (!showAudienceDd) return undefined;
+    const handleOutside = (e) => {
+      if (audienceRef.current && !audienceRef.current.contains(e.target)) {
+        setShowAudienceDd(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showAudienceDd]);
+
   useEffect(() => {
     if (isAdmin()) {
       fetchCommentStats();
@@ -508,10 +551,17 @@ function Broadcasts() {
 
   const handleOpenCreateModal = () => {
     setFormData(INITIAL_ANNOUNCEMENT_FORM);
+    setShowAudienceDd(false);
+    setAudienceSearch('');
+    fetchBranches();
     setShowModal(true);
   };
 
   const buildAnnouncementPayload = () => {
+    const selectedBranchIds = Array.isArray(formData.targetBranches)
+      ? formData.targetBranches.map((b) => String(b?._id || b || '').trim()).filter(Boolean)
+      : [];
+
     const basePayload = {
       title: formData.title.trim(),
       message: formData.message.trim(),
@@ -519,6 +569,7 @@ function Broadcasts() {
       category: formData.category || 'General',
       targetRoles: ['ALL'],
       targetDepartments: ['ALL'],
+      targetBranches: selectedBranchIds,
       sendInAppNotification: Boolean(formData.sendInAppNotification),
       sendEmailNotification: Boolean(formData.sendEmailNotification),
       allowComments: Boolean(formData.allowComments),
@@ -536,6 +587,7 @@ function Broadcasts() {
     fd.append('category', basePayload.category);
     fd.append('targetRoles', JSON.stringify(basePayload.targetRoles));
     fd.append('targetDepartments', JSON.stringify(basePayload.targetDepartments));
+    fd.append('targetBranches', JSON.stringify(basePayload.targetBranches));
     fd.append('sendInAppNotification', String(basePayload.sendInAppNotification));
     fd.append('sendEmailNotification', String(basePayload.sendEmailNotification));
     fd.append('allowComments', String(basePayload.allowComments));
@@ -575,11 +627,15 @@ function Broadcasts() {
     const editableMessage = hasHtmlMarkup(broadcast.message)
       ? stripAnnouncementHtml(broadcast.message)
       : (broadcast.message || '');
+    const initialBranches = Array.isArray(broadcast.targetBranches)
+      ? broadcast.targetBranches.map((tb) => String(tb?._id || tb || '').trim()).filter(Boolean)
+      : [];
     setFormData({
       title: broadcast.title || '',
       message: editableMessage,
       priority: broadcast.priority || 'medium',
       category: broadcast.category || 'General',
+      targetBranches: initialBranches,
       sendInAppNotification: broadcast.sendInAppNotification !== undefined ? broadcast.sendInAppNotification : true,
       sendEmailNotification: Boolean(broadcast.sendEmailNotification),
       allowComments: broadcast.allowComments !== undefined ? broadcast.allowComments : true,
@@ -587,6 +643,9 @@ function Broadcasts() {
       existingAttachment: broadcast.attachment?.filename ? broadcast.attachment : null,
       removeAttachment: false,
     });
+    setShowAudienceDd(false);
+    setAudienceSearch('');
+    fetchBranches();
     setShowEditModal(true);
   };
 
@@ -1171,7 +1230,15 @@ function Broadcasts() {
     if (!broadcastId || mailingIds[broadcastId]) return;
 
     const titleText = broadcastObj?.title ? `"${broadcastObj.title}"` : 'this announcement';
-    if (!window.confirm(`Send ${titleText} via email to all active employees?`)) {
+    const branchTargets = Array.isArray(broadcastObj?.targetBranches) ? broadcastObj.targetBranches : [];
+    const targetNames = branchTargets
+      .map((tb) => (typeof tb === 'object' ? tb.branchName : branches.find((b) => b._id === tb)?.branchName))
+      .filter(Boolean);
+    const audienceText = targetNames.length > 0
+      ? `active employees in ${targetNames.join(', ')}`
+      : 'all active employees';
+
+    if (!window.confirm(`Send ${titleText} via email to ${audienceText}?`)) {
       return;
     }
 
@@ -1394,6 +1461,21 @@ function Broadcasts() {
                   </div>
                 </div>
                 <div className="post-menu">
+                  {Array.isArray(broadcast.targetBranches) && broadcast.targetBranches.length > 0 && (
+                    <span
+                      className="bc-audience-feed-pill"
+                      title={`Audience: ${broadcast.targetBranches.map((tb) => (typeof tb === 'object' ? tb.branchName : branches.find((b) => b._id === tb)?.branchName)).filter(Boolean).join(', ')}`}
+                    >
+                      {(() => {
+                        const names = broadcast.targetBranches
+                          .map((tb) => (typeof tb === 'object' ? tb.branchName : branches.find((b) => b._id === tb)?.branchName))
+                          .filter(Boolean);
+                        if (names.length === 0) return 'Selected Branches';
+                        if (names.length <= 2) return names.join(', ');
+                        return `${names.slice(0, 2).join(', ')} +${names.length - 2}`;
+                      })()}
+                    </span>
+                  )}
                   <div className="post-badge post-badge--header" style={{ color: getPriorityColor(broadcast.priority) }}>
                     <span className="badge-dot" style={{ background: getPriorityColor(broadcast.priority) }} aria-hidden="true"></span>
                     {broadcast.priority ? broadcast.priority.charAt(0).toUpperCase() + broadcast.priority.slice(1) : 'Medium'}
@@ -1674,7 +1756,12 @@ function Broadcasts() {
                     />
                     <div>
                       <p className="vp-author-name">{livePost.createdBy?.firstName} {livePost.createdBy?.lastName}</p>
-                      <p className="vp-author-meta">{livePost.createdBy?.role?.name || 'Employee'} · {new Date(livePost.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}, {new Date(livePost.createdAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</p>
+                      <p className="vp-author-meta">
+                        {livePost.createdBy?.role?.name || 'Employee'} · {new Date(livePost.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}, {new Date(livePost.createdAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}
+                        {Array.isArray(livePost.targetBranches) && livePost.targetBranches.length > 0 && (
+                          <> · Audience: {livePost.targetBranches.map((tb) => (typeof tb === 'object' ? tb.branchName : branches.find((b) => b._id === tb)?.branchName)).filter(Boolean).join(', ')}</>
+                        )}
+                      </p>
                     </div>
                   </div>
                   <div className="vp-badge" style={{ color: getPriorityColor(livePost.priority) }}>
@@ -1944,7 +2031,183 @@ function Broadcasts() {
                     </div>
                   </div>
 
-                  {/* Row 3: Distribution & Engagement Toggles */}
+                  {/* Row 3: Audience (Branch Targeting) */}
+                  <div className="bc-pro-field" ref={audienceRef} style={{ position: 'relative' }}>
+                    <div className="bc-audience-label-row">
+                      <label className="bc-pro-label">Audience</label>
+                      <span className="bc-audience-hint">
+                        {formData.targetBranches?.length > 0
+                          ? `${formData.targetBranches.length} ${formData.targetBranches.length === 1 ? 'branch' : 'branches'} selected`
+                          : 'All Branches'}
+                      </span>
+                    </div>
+
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      className={`bc-audience-trigger${showAudienceDd ? ' is-open' : ''}`}
+                      onClick={() => setShowAudienceDd((prev) => !prev)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setShowAudienceDd((prev) => !prev);
+                        }
+                      }}
+                      aria-expanded={showAudienceDd}
+                      aria-label="Select target branch audience"
+                    >
+                      <div className="bc-audience-chips">
+                        {!formData.targetBranches || formData.targetBranches.length === 0 ? (
+                          <span className="bc-audience-all-pill">
+                            All Branches
+                            <span className="bc-audience-all-sub">— All active employees across every branch</span>
+                          </span>
+                        ) : (
+                          formData.targetBranches.map((branchId) => {
+                            const matched = branches.find((b) => String(b._id) === String(branchId));
+                            const label = matched
+                              ? (matched.branchCode ? `${matched.branchName} (${matched.branchCode})` : matched.branchName)
+                              : 'Selected Branch';
+                            return (
+                              <span key={branchId} className="bc-audience-chip">
+                                <span>{label}</span>
+                                <button
+                                  type="button"
+                                  className="bc-audience-chip-remove"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setFormData((prev) => ({
+                                      ...prev,
+                                      targetBranches: (prev.targetBranches || []).filter((id) => String(id) !== String(branchId)),
+                                    }));
+                                  }}
+                                  aria-label={`Remove ${label}`}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })
+                        )}
+                      </div>
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="#64748b"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        style={{
+                          flexShrink: 0,
+                          transition: 'transform 0.18s ease',
+                          transform: showAudienceDd ? 'rotate(180deg)' : 'rotate(0deg)',
+                        }}
+                      >
+                        <polyline points="6 9 12 15 18 9" />
+                      </svg>
+                    </div>
+
+                    {showAudienceDd && (
+                      <div className="bc-audience-dropdown" onClick={(e) => e.stopPropagation()}>
+                        <div className="bc-audience-search-wrap">
+                          <input
+                            type="text"
+                            className="bc-audience-search-input"
+                            placeholder="Search branches by name, code, or city..."
+                            value={audienceSearch}
+                            onChange={(e) => setAudienceSearch(e.target.value)}
+                            autoFocus
+                          />
+                        </div>
+
+                        <div className="bc-audience-options-list">
+                          <button
+                            type="button"
+                            className={`bc-audience-option${(!formData.targetBranches || formData.targetBranches.length === 0) ? ' is-selected' : ''}`}
+                            onClick={() => {
+                              setFormData((prev) => ({ ...prev, targetBranches: [] }));
+                            }}
+                          >
+                            <span className={`bc-audience-checkbox${(!formData.targetBranches || formData.targetBranches.length === 0) ? ' checked' : ''}`}>
+                              {(!formData.targetBranches || formData.targetBranches.length === 0) && '✓'}
+                            </span>
+                            <div className="bc-audience-option-text">
+                              <span className="bc-audience-option-title">All Branches</span>
+                              <span className="bc-audience-option-sub">Send announcement &amp; email to employees across all branches</span>
+                            </div>
+                          </button>
+
+                          {branchesLoading && branches.length === 0 ? (
+                            <div className="bc-audience-empty">Loading branches...</div>
+                          ) : branches.length === 0 ? (
+                            <div className="bc-audience-empty">No branches configured yet.</div>
+                          ) : (
+                            branches
+                              .filter((b) =>
+                                `${b.branchName || ''} ${b.branchCode || ''} ${b.city || ''}`
+                                  .toLowerCase()
+                                  .includes(audienceSearch.trim().toLowerCase())
+                              )
+                              .map((b) => {
+                                const isChecked = (formData.targetBranches || []).some((id) => String(id) === String(b._id));
+                                return (
+                                  <button
+                                    key={b._id}
+                                    type="button"
+                                    className={`bc-audience-option${isChecked ? ' is-selected' : ''}`}
+                                    onClick={() => {
+                                      setFormData((prev) => {
+                                        const current = Array.isArray(prev.targetBranches) ? prev.targetBranches : [];
+                                        const exists = current.some((id) => String(id) === String(b._id));
+                                        const next = exists
+                                          ? current.filter((id) => String(id) !== String(b._id))
+                                          : [...current, b._id];
+                                        return { ...prev, targetBranches: next };
+                                      });
+                                    }}
+                                  >
+                                    <span className={`bc-audience-checkbox${isChecked ? ' checked' : ''}`}>
+                                      {isChecked && '✓'}
+                                    </span>
+                                    <div className="bc-audience-option-text">
+                                      <span className="bc-audience-option-title">{b.branchName}</span>
+                                      <span className="bc-audience-option-sub">
+                                        {[b.branchCode, b.city, b.state].filter(Boolean).join(' • ') || 'Branch Office'}
+                                      </span>
+                                    </div>
+                                  </button>
+                                );
+                              })
+                          )}
+                        </div>
+
+                        <div className="bc-audience-dd-footer">
+                          {formData.targetBranches?.length > 0 ? (
+                            <button
+                              type="button"
+                              className="bc-audience-dd-clear"
+                              onClick={() => setFormData((prev) => ({ ...prev, targetBranches: [] }))}
+                            >
+                              Reset to All Branches
+                            </button>
+                          ) : (
+                            <span style={{ fontSize: '11.5px', color: '#64748b' }}>Select one or more branches</span>
+                          )}
+                          <button
+                            type="button"
+                            className="bc-audience-dd-done"
+                            onClick={() => setShowAudienceDd(false)}
+                          >
+                            Done
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Row 4: Distribution & Engagement Toggles */}
                   <div className="bc-pro-options-bar">
                     <label className="bc-toggle-row">
                       <input
@@ -1978,7 +2241,11 @@ function Broadcasts() {
                       <textarea
                         className="bc-pro-textarea"
                         rows="8"
-                        placeholder="Write your announcement message, key dates, policy updates, or action items clearly for all employees..."
+                        placeholder={
+                          formData.targetBranches?.length > 0
+                            ? 'Write your announcement message, key dates, policy updates, or action items for the selected branch employees...'
+                            : 'Write your announcement message, key dates, policy updates, or action items clearly for all employees...'
+                        }
                         value={formData.message}
                         onChange={(e) => setFormData((prev) => ({ ...prev, message: e.target.value }))}
                         required

@@ -49,30 +49,50 @@ function checkIsAdmin(user) {
   );
 }
 
+const PIPELINE_CONFIG_CACHE_TTL_MS = 30 * 1000;
+const pipelineConfigCache = new Map();
+
+function invalidatePipelineConfigCache() {
+  pipelineConfigCache.clear();
+}
+
 // GET pipeline configuration
 router.get('/', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id || req.user._id).populate('role');
-    let config = await PipelineConfig.findOne({ key: 'default_config' });
-    if (!config) {
-      config = new PipelineConfig({ key: 'default_config' });
-      await config.save();
+    const user = await User.findById(req.user.id || req.user._id).populate('role').lean();
+    const isAdmin = checkIsAdmin(user);
+    const cacheKey = isAdmin ? 'admin' : 'user';
+    const cached = pipelineConfigCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < PIPELINE_CONFIG_CACHE_TTL_MS) {
+      return res.json(cached.data);
     }
 
-    const isAdmin = checkIsAdmin(user);
+    let config = await PipelineConfig.findOne({ key: 'default_config' }).lean();
+    if (!config) {
+      const created = new PipelineConfig({ key: 'default_config' });
+      await created.save();
+      config = created.toObject();
+    }
 
     // Admin can see all historical and new pipeline stages with data
     if (isAdmin) {
+      pipelineConfigCache.set(cacheKey, { data: config, ts: Date.now() });
       return res.json(config);
     }
 
     // For all user roles (including Sales Head, Sales Manager, Sales Executives, sales roles):
-    // Show ALL stages created on or after 17 Oct 2026 (DATA_CUTOFF_DATE),
-    // regardless of whether they currently have deals in those stages or not!
-    const [postCutoffDeals, postCutoffContacts] = await Promise.all([
-      Deal.find({ createdAt: { $gte: DATA_CUTOFF_DATE } }).select('pipeline stage'),
-      PipelineContact.find({ createdAt: { $gte: DATA_CUTOFF_DATE } }).select('leadStage')
+    // Use fast distinct() queries instead of scanning full documents
+    const [distinctDealPipelines, distinctDealStages, distinctLeadStages] = await Promise.all([
+      Deal.distinct('pipeline', { createdAt: { $gte: DATA_CUTOFF_DATE } }),
+      Deal.distinct('stage', { createdAt: { $gte: DATA_CUTOFF_DATE } }),
+      PipelineContact.distinct('leadStage', { createdAt: { $gte: DATA_CUTOFF_DATE } })
     ]);
+
+    const postCutoffDeals = [
+      ...distinctDealPipelines.filter(Boolean).map(p => ({ pipeline: p })),
+      ...distinctDealStages.filter(Boolean).map(s => ({ stage: s }))
+    ];
+    const postCutoffContacts = distinctLeadStages.filter(Boolean).map(ls => ({ leadStage: ls }));
 
     const postCutoffDiscoveredStages = new Set(['new lead', 'initial']);
     postCutoffDeals.forEach(d => {
@@ -231,6 +251,7 @@ router.get('/', auth, async (req, res) => {
       }
     }
 
+    pipelineConfigCache.set(cacheKey, { data: filteredConfig, ts: Date.now() });
     return res.json(filteredConfig);
   } catch (error) {
     console.error('Error fetching pipeline config:', error);
@@ -361,6 +382,7 @@ router.post('/save', auth, async (req, res) => {
     }
 
     await config.save();
+    invalidatePipelineConfigCache();
     res.json({ success: true, config });
   } catch (error) {
     console.error('Error saving pipeline config:', error);

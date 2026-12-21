@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const auth = require('../middleware/auth');
 const Attendance = require('../models/Attendance');
 const Goal = require('../models/Goal');
@@ -11,6 +12,27 @@ const {
 } = require('../utils/workingHours');
 const xlsx = require('xlsx');
 const { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType, AlignmentType } = require('docx');
+
+// Helper to resolve branch query parameter ('', 'all', 'unassigned', or a Branch ObjectId)
+const resolveBranchQuery = (branchParam) => {
+  const val = String(branchParam || '').trim();
+  if (!val || val === 'all') return null;
+  if (val === 'unassigned') {
+    return { $or: [{ branch: null }, { branch: { $exists: false } }] };
+  }
+  if (!mongoose.isValidObjectId(val)) {
+    return { invalid: true };
+  }
+  return { branch: val };
+};
+
+// Combine user conditions (role exclusion, branch filter, search, etc.) safely with $and
+const combineUserFilters = (conditions = []) => {
+  const valid = conditions.filter(Boolean);
+  if (valid.length === 0) return {};
+  if (valid.length === 1) return valid[0];
+  return { $and: valid };
+};
 
 // Helper function to determine attendance status based on working hours
 const calculateAttendanceStatus = (workingHours, requiredHours = 8.0, halfDayHours = requiredHours / 2) => {
@@ -930,13 +952,38 @@ router.get('/sparkline-stats', auth, async (req, res) => {
       date: { $gte: startRange, $lte: endRange }
     };
 
+    const branchQuery = hasFullAccess ? resolveBranchQuery(req.query.branch) : null;
+    if (branchQuery?.invalid) {
+      const emptyMonths = [];
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        emptyMonths.push({ year: d.getFullYear(), month: d.getMonth(), present: 0, absent: 0, total: 0 });
+      }
+      return res.json({ months: emptyMonths });
+    }
+
     if (!hasFullAccess) {
       matchStage.employee = req.user._id;
     } else {
       const Role = require('../models/Role');
       const User = require('../models/User');
       const adminRole = await Role.findOne({ name: 'Admin' }).select('_id').lean();
-      if (adminRole) {
+      if (branchQuery) {
+        const userFilter = combineUserFilters([
+          adminRole ? { role: { $ne: adminRole._id } } : null,
+          branchQuery
+        ]);
+        const branchUsers = await User.find(userFilter).select('_id').lean();
+        if (branchUsers.length === 0) {
+          const emptyMonths = [];
+          for (let i = 5; i >= 0; i--) {
+            const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+            emptyMonths.push({ year: d.getFullYear(), month: d.getMonth(), present: 0, absent: 0, total: 0 });
+          }
+          return res.json({ months: emptyMonths });
+        }
+        matchStage.employee = { $in: branchUsers.map(u => u._id) };
+      } else if (adminRole) {
         const adminUsers = await User.find({ role: adminRole._id }).select('_id').lean();
         if (adminUsers.length > 0) {
           matchStage.employee = { $nin: adminUsers.map(u => u._id) };
@@ -1019,39 +1066,58 @@ router.get('/', auth, async (req, res) => {
     const adminUsers = adminRole ? await User.find({ role: adminRole._id }).select('_id').lean() : [];
     const adminIds = adminUsers.map(u => u._id);
 
+    const branchQuery = hasFullAccess ? resolveBranchQuery(req.query.branch) : null;
+    if (branchQuery?.invalid) {
+      const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+      return res.json(hasPagination ? { records: [], total: 0, page: 1, limit: parseInt(req.query.limit, 10) || 10, totalPages: 1 } : []);
+    }
+
     if (req.query.employeeId && hasFullAccess) {
       if (adminIds.some(id => String(id) === String(req.query.employeeId))) {
         const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
         return res.json(hasPagination ? { records: [], total: 0, page: 1, limit: 10, totalPages: 1 } : []);
       }
+      if (branchQuery) {
+        const matchesBranch = await User.exists(combineUserFilters([{ _id: req.query.employeeId }, branchQuery]));
+        if (!matchesBranch) {
+          const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+          return res.json(hasPagination ? { records: [], total: 0, page: 1, limit: parseInt(req.query.limit, 10) || 10, totalPages: 1 } : []);
+        }
+      }
       query.employee = req.query.employeeId;
     } else if (!hasFullAccess) {
       // Regular users (including Team Leader) can only see their own attendance
       query.employee = req.user._id;
-    } else if (req.query.search && String(req.query.search).trim()) {
-      const searchStr = escapeRegex(String(req.query.search).trim());
-      const searchRegex = new RegExp(searchStr, 'i');
-      const userFilter = {
-        $or: [
-          { firstName: searchRegex },
-          { lastName: searchRegex },
-          { employeeId: searchRegex },
-          { designation: searchRegex },
-          {
-            $expr: {
-              $regexMatch: {
-                input: { $concat: [{ $ifNull: ['$firstName', ''] }, ' ', { $ifNull: ['$lastName', ''] }] },
-                regex: searchStr,
-                options: 'i'
+    } else if ((req.query.search && String(req.query.search).trim()) || branchQuery) {
+      const conditions = [];
+      if (adminRole) {
+        conditions.push({ role: { $ne: adminRole._id } });
+      }
+      if (branchQuery) {
+        conditions.push(branchQuery);
+      }
+      if (req.query.search && String(req.query.search).trim()) {
+        const searchStr = escapeRegex(String(req.query.search).trim());
+        const searchRegex = new RegExp(searchStr, 'i');
+        conditions.push({
+          $or: [
+            { firstName: searchRegex },
+            { lastName: searchRegex },
+            { employeeId: searchRegex },
+            { designation: searchRegex },
+            {
+              $expr: {
+                $regexMatch: {
+                  input: { $concat: [{ $ifNull: ['$firstName', ''] }, ' ', { $ifNull: ['$lastName', ''] }] },
+                  regex: searchStr,
+                  options: 'i'
+                }
               }
             }
-          }
-        ]
-      };
-      if (adminRole) {
-        userFilter.role = { $ne: adminRole._id };
+          ]
+        });
       }
-      const matchedUsers = await User.find(userFilter).select('_id').lean();
+      const matchedUsers = await User.find(combineUserFilters(conditions)).select('_id').lean();
       if (matchedUsers.length === 0) {
         const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
         return res.json(hasPagination ? { records: [], total: 0, page: 1, limit: parseInt(req.query.limit, 10) || 10, totalPages: 1 } : []);
@@ -1190,7 +1256,11 @@ router.get('/export/excel', auth, async (req, res) => {
     // Can export all employees only if they have both role and permission
     const canExportAllEmployees = hasFullAccessRole && hasAttendanceReadPermission;
 
-    const { startDate, endDate, month, year } = req.query;
+    const { startDate, endDate, month, year, branch } = req.query;
+    const branchQuery = canExportAllEmployees ? resolveBranchQuery(branch) : null;
+    if (branchQuery?.invalid) {
+      return res.status(404).json({ message: 'No active employees found for selected branch' });
+    }
 
     // Determine date range
     let dateStart, dateEnd, exportFilename, sheetTitle;
@@ -1209,22 +1279,28 @@ router.get('/export/excel', auth, async (req, res) => {
 
       // Get Admin role ID
       const adminRole = await Role.findOne({ name: 'Admin' });
+      const empFilter = combineUserFilters([
+        { isActive: true },
+        adminRole?._id ? { role: { $ne: adminRole._id } } : null,
+        branchQuery
+      ]);
 
       const allEmployees = canExportAllEmployees
-        ? await User.find({
-          isActive: true,
-          role: { $ne: adminRole?._id }
-        })
-          .select('firstName lastName employeeId department designation shiftType joiningDate')
+        ? await User.find(empFilter)
+          .select('firstName lastName employeeId department designation shiftType joiningDate branch')
+          .populate('branch', 'branchName branchCode')
           .sort({ firstName: 1, lastName: 1 })
-        : [await User.findById(req.user._id).select('firstName lastName employeeId department designation shiftType joiningDate')];
+        : [await User.findById(req.user._id).select('firstName lastName employeeId department designation shiftType joiningDate branch')];
 
       if (allEmployees.length === 0 || !allEmployees[0]) {
         return res.status(404).json({ message: 'No employee attendance found' });
       }
 
-      if (allEmployees.length === 0) {
-        return res.status(404).json({ message: 'No active employees found' });
+      if (canExportAllEmployees && branch && allEmployees[0]?.branch?.branchName) {
+        const safeBranch = String(allEmployees[0].branch.branchName).replace(/[^a-zA-Z0-9_-]/g, '_');
+        exportFilename = `${safeBranch}_Attendance_${monthName}_${year}.xlsx`;
+      } else if (canExportAllEmployees && branch === 'unassigned') {
+        exportFilename = `Unassigned_Branch_Attendance_${monthName}_${year}.xlsx`;
       }
 
       const targetYear = parseInt(year);
@@ -1266,10 +1342,17 @@ router.get('/export/excel', auth, async (req, res) => {
       const queryDateStart = new Date(Date.UTC(targetYear, targetMonth - 1, 1, 0, 0, 0) - 2 * 24 * 60 * 60 * 1000);
       const queryDateEnd = new Date(Date.UTC(targetYear, targetMonth, 0, 23, 59, 59, 999) + 2 * 24 * 60 * 60 * 1000);
 
-      // Get all attendance records for the month
-      const attendance = await Attendance.find({
+      // Get all attendance records for the month (scoped to filtered employees)
+      const attendanceFilter = {
         date: { $gte: queryDateStart, $lte: queryDateEnd }
-      }).populate('employee', 'firstName lastName employeeId department designation shiftType');
+      };
+      if (canExportAllEmployees && branchQuery) {
+        attendanceFilter.employee = { $in: allEmployees.map(e => e._id) };
+      } else if (!canExportAllEmployees) {
+        attendanceFilter.employee = req.user._id;
+      }
+      const attendance = await Attendance.find(attendanceFilter)
+        .populate('employee', 'firstName lastName employeeId department designation shiftType');
 
       // Sort by updatedAt/createdAt asc so most recent updates overwrite older duplicates
       attendance.sort((a, b) => new Date(a.updatedAt || a.createdAt || 0) - new Date(b.updatedAt || b.createdAt || 0));
@@ -1811,11 +1894,20 @@ router.get('/export/excel', auth, async (req, res) => {
       exportFilename = `Attendance_${startDate}_to_${endDate}.xlsx`;
       sheetTitle = 'Attendance';
 
-      // If employeeId is provided and user has full access, filter by that employee
+      // If employeeId is provided and user has full access, filter by that employee (and optional branch)
       if (req.query.employeeId && canExportAllEmployees) {
         query.employee = req.query.employeeId;
       } else if (!canExportAllEmployees) {
         query.employee = req.user._id;
+      } else if (branchQuery) {
+        const User = require('../models/User');
+        const Role = require('../models/Role');
+        const adminRole = await Role.findOne({ name: 'Admin' }).select('_id').lean();
+        const branchUsers = await User.find(combineUserFilters([
+          adminRole ? { role: { $ne: adminRole._id } } : null,
+          branchQuery
+        ])).select('_id').lean();
+        query.employee = { $in: branchUsers.map(u => u._id) };
       }
 
       const AttendanceConfigExport = require('../models/AttendanceConfig');
@@ -1823,7 +1915,11 @@ router.get('/export/excel', auth, async (req, res) => {
       const exportBreakLimit = exportAttConfig?.totalBreakLimit ?? 60;
 
       const attendance = await Attendance.find(query)
-        .populate('employee', 'firstName lastName employeeId department designation')
+        .populate({
+          path: 'employee',
+          select: 'firstName lastName employeeId department designation branch',
+          populate: { path: 'branch', select: 'branchName branchCode' }
+        })
         .sort({ date: -1 });
 
       const data = attendance.map(record => {
@@ -1885,6 +1981,9 @@ router.get('/export/excel', auth, async (req, res) => {
           'Employee': record.employee ? `${record.employee.firstName} ${record.employee.lastName}` : 'N/A',
           'Employee ID': record.employee?.employeeId || 'N/A',
           'Department': record.employee?.department || 'N/A',
+          'Branch': record.employee?.branch?.branchName
+            ? (record.employee.branch.branchCode ? `${record.employee.branch.branchName} (${record.employee.branch.branchCode})` : record.employee.branch.branchName)
+            : 'Unassigned',
           'Login Time': record.loginTime
             ? new Date(record.loginTime).toLocaleTimeString('en-US', {
               hour: '2-digit',
@@ -1946,6 +2045,15 @@ router.get('/export/word', auth, async (req, res) => {
       query.employee = req.query.employeeId;
     } else if (!hasFullAccess) {
       query.employee = req.user._id;
+    } else if (req.query.branch) {
+      const branchQuery = resolveBranchQuery(req.query.branch);
+      if (branchQuery?.invalid) {
+        query.employee = { $in: [] };
+      } else if (branchQuery) {
+        const User = require('../models/User');
+        const branchUsers = await User.find(branchQuery).select('_id').lean();
+        query.employee = { $in: branchUsers.map(u => u._id) };
+      }
     }
 
     const { startDate, endDate } = req.query;
@@ -2260,34 +2368,61 @@ router.get('/today-stats', auth, async (req, res) => {
       user.role.name === 'HR Manager';
 
     if (isAdminHRManager) {
-      // Admin/HR/Manager: Return today's total employee stats (excluding Admin users)
+      // Admin/HR/Manager: Return today's employee stats (excluding Admin users, optionally scoped by branch)
       const today = new Date();
       today.setHours(0, 0, 0, 0);
       const todayEnd = new Date(today);
       todayEnd.setHours(23, 59, 59, 999);
 
+      const branchQuery = resolveBranchQuery(req.query.branch);
+      if (branchQuery?.invalid) {
+        return res.json({
+          presentToday: 0,
+          absentToday: 0,
+          totalActive: 0,
+          type: 'today'
+        });
+      }
+
       // Get Admin role ID
       const adminRole = await Role.findOne({ name: 'Admin' }).select('_id').lean();
 
-      // Get all active employees excluding Admin role + today's attendance in parallel
-      const [activeEmployees, todayAttendance] = await Promise.all([
-        User.countDocuments({
-          isActive: true,
-          role: { $ne: adminRole?._id }
-        }),
-        Attendance.find({
-          date: { $gte: today, $lte: todayEnd },
-          loginTime: { $exists: true, $ne: null }
-        })
-          .select('employee')
-          .populate('employee', 'role')
-          .lean()
+      const activeUserFilter = combineUserFilters([
+        { isActive: true },
+        adminRole?._id ? { role: { $ne: adminRole._id } } : null,
+        branchQuery
       ]);
+
+      let todayAttendanceFilter = {
+        date: { $gte: today, $lte: todayEnd },
+        loginTime: { $exists: true, $ne: null }
+      };
+
+      let activeEmployees = 0;
+      if (branchQuery) {
+        const branchUserFilter = combineUserFilters([
+          adminRole?._id ? { role: { $ne: adminRole._id } } : null,
+          branchQuery
+        ]);
+        const [activeCount, branchUsers] = await Promise.all([
+          User.countDocuments(activeUserFilter),
+          User.find(branchUserFilter).select('_id').lean()
+        ]);
+        activeEmployees = activeCount;
+        todayAttendanceFilter.employee = { $in: branchUsers.map(u => u._id) };
+      } else {
+        activeEmployees = await User.countDocuments(activeUserFilter);
+      }
+
+      const todayAttendance = await Attendance.find(todayAttendanceFilter)
+        .select('employee')
+        .populate('employee', 'role')
+        .lean();
 
       // Filter out Admin users from present count
       const presentCount = todayAttendance.filter(record => {
         return record.employee && record.employee.role &&
-          record.employee.role.toString() !== adminRole?._id.toString();
+          record.employee.role.toString() !== adminRole?._id?.toString();
       }).length;
 
       // Absent = all active employees (excluding Admin) who have NOT checked in today
@@ -2433,7 +2568,12 @@ router.get('/today-list', auth, async (req, res) => {
   try {
     const User = require('../models/User');
     const Role = require('../models/Role');
-    const { type } = req.query; // 'present' or 'absent'
+    const { type, branch } = req.query; // 'present' or 'absent', optional 'branch'
+
+    const branchQuery = resolveBranchQuery(branch);
+    if (branchQuery?.invalid) {
+      return res.json([]);
+    }
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -2441,19 +2581,33 @@ router.get('/today-list', auth, async (req, res) => {
     todayEnd.setHours(23, 59, 59, 999);
 
     // Get Admin role ID
-    const adminRole = await Role.findOne({ name: 'Admin' });
+    const adminRole = await Role.findOne({ name: 'Admin' }).select('_id').lean();
+
+    let branchEmployeeIds = null;
+    if (branchQuery) {
+      const branchUsers = await User.find(combineUserFilters([
+        adminRole?._id ? { role: { $ne: adminRole._id } } : null,
+        branchQuery
+      ])).select('_id').lean();
+      branchEmployeeIds = branchUsers.map(u => u._id);
+    }
 
     if (type === 'present') {
-      const records = await Attendance.find({
+      const attendanceFilter = {
         date: { $gte: today, $lte: todayEnd },
         loginTime: { $exists: true, $ne: null }
-      }).populate({
+      };
+      if (branchEmployeeIds) {
+        attendanceFilter.employee = { $in: branchEmployeeIds };
+      }
+
+      const records = await Attendance.find(attendanceFilter).populate({
         path: 'employee',
-        select: 'firstName lastName employeeId designation department role',
-        populate: {
-          path: 'role',
-          select: 'name'
-        }
+        select: 'firstName lastName employeeId designation department role branch',
+        populate: [
+          { path: 'role', select: 'name' },
+          { path: 'branch', select: 'branchName branchCode' }
+        ]
       });
 
       // Filter out Admin users
@@ -2466,6 +2620,7 @@ router.get('/today-list', auth, async (req, res) => {
           employeeId: r.employee?.employeeId,
           designation: r.employee?.designation,
           department: r.employee?.department,
+          branch: r.employee?.branch || null,
           loginTime: r.loginTime,
           logoutTime: r.logoutTime,
           workingHours: r.workingHours,
@@ -2480,12 +2635,17 @@ router.get('/today-list', auth, async (req, res) => {
       }).select('employee');
       const presentIds = presentRecords.map(r => r.employee?.toString()).filter(Boolean);
 
-      // Get absent employees excluding Admin role
-      const absentEmployees = await User.find({
-        isActive: true,
-        _id: { $nin: presentIds },
-        role: { $ne: adminRole?._id }
-      }).select('firstName lastName employeeId designation department');
+      // Get absent employees excluding Admin role (optionally filtered by branch)
+      const absentEmployees = await User.find(combineUserFilters([
+        {
+          isActive: true,
+          _id: { $nin: presentIds },
+          role: { $ne: adminRole?._id }
+        },
+        branchQuery
+      ]))
+        .select('firstName lastName employeeId designation department branch')
+        .populate('branch', 'branchName branchCode');
 
       return res.json(absentEmployees);
     }

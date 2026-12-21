@@ -29,6 +29,7 @@ process.on("unhandledRejection", (reason, promise) => {
 });
 
 const path = require("path");
+const zlib = require("zlib");
 
 const app = express();
 
@@ -199,6 +200,38 @@ app.use(express.json({
   }
 }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// Compress JSON responses > 1 KB using native zlib gzip for fast CRM & HRMS loading
+app.use('/api', (req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!/\bgzip\b/i.test(acceptEncoding)) {
+    return next();
+  }
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    if (res.headersSent) return origJson(body);
+    let jsonStr;
+    try {
+      jsonStr = JSON.stringify(body);
+    } catch (e) {
+      return origJson(body);
+    }
+    if (!jsonStr || jsonStr.length < 1024) {
+      return origJson(body);
+    }
+    zlib.gzip(Buffer.from(jsonStr, 'utf8'), (err, compressed) => {
+      if (err || res.headersSent) {
+        return origJson(body);
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Length', compressed.length);
+      return res.end(compressed);
+    });
+  };
+  next();
+});
 
 // Prevent stale caching of desktop agent update manifests (latest.yml)
 app.use('/uploads/agent-updates', (req, res, next) => {

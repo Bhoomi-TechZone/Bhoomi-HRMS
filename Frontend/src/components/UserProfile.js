@@ -371,6 +371,14 @@ function UserProfile() {
                 label="Shift Timing"
                 value={user?.shiftStartTime && user?.shiftEndTime ? `${user.shiftStartTime} - ${user.shiftEndTime}` : ''}
               />
+              <FieldDisplay
+                label="Branch Name"
+                value={user?.branch?.branchName || ''}
+              />
+              <FieldDisplay
+                label="Branch Code"
+                value={user?.branch?.branchCode || ''}
+              />
             </div>
           </div>
 

@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -84,6 +85,64 @@ const parseDateField = (val) => {
   return Number.isNaN(d.getTime()) ? null : d;
 };
 
+const parseObjectIdArrayField = (val) => {
+  let rawList = [];
+  if (Array.isArray(val)) {
+    rawList = val;
+  } else if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        rawList = parsed;
+      } else if (trimmed) {
+        rawList = [trimmed];
+      }
+    } catch (_) {
+      rawList = trimmed.split(',');
+    }
+  }
+
+  const seen = new Set();
+  const ids = [];
+  rawList.forEach((item) => {
+    const rawId = (item && typeof item === 'object' ? (item._id || item.id) : item);
+    const idStr = String(rawId || '').trim();
+    if (!idStr || idStr.toUpperCase() === 'ALL') return;
+    if (mongoose.isValidObjectId(idStr) && !seen.has(idStr)) {
+      seen.add(idStr);
+      ids.push(idStr);
+    }
+  });
+  return ids;
+};
+
+function isPrivilegedBroadcastViewer(user) {
+  const roleName = String(user?.role?.name || '').trim().toLowerCase();
+  if (roleName === 'admin' || roleName === 'super admin' || roleName === 'superadmin' || roleName === 'hr' || roleName === 'hr manager' || roleName === 'director') {
+    return true;
+  }
+  const perms = Array.isArray(user?.role?.permissions) ? user.role.permissions : [];
+  return perms.some((p) => p.module === 'broadcasts' && (p.actions.includes('create') || p.actions.includes('update') || p.actions.includes('delete')));
+}
+
+function canUserAccessBroadcast(broadcast, user) {
+  if (!broadcast || !user) return false;
+  if (isPrivilegedBroadcastViewer(user)) return true;
+
+  const creatorId = String(broadcast.createdBy?._id || broadcast.createdBy || '');
+  if (creatorId && creatorId === String(user._id)) return true;
+
+  const branchTargets = Array.isArray(broadcast.targetBranches) ? broadcast.targetBranches : [];
+  if (branchTargets.length === 0) return true;
+
+  const userBranchId = user.branch?._id ? String(user.branch._id) : (user.branch ? String(user.branch) : '');
+  if (!userBranchId) return false;
+
+  return branchTargets.some((tb) => String(tb?._id || tb) === userBranchId);
+}
+
 const isR2Configured = () => Boolean(
   process.env.CLOUDFLARE_R2_ENDPOINT &&
   process.env.CLOUDFLARE_R2_ACCESS_KEY_ID &&
@@ -139,9 +198,18 @@ async function deleteAnnouncementAttachment(attachment) {
   }
 }
 
-async function resolveTargetedActiveUsers(broadcast, selectFields = 'firstName lastName email officialEmail role department') {
-  const users = await User.find({ isActive: true })
-    .select(selectFields)
+async function resolveTargetedActiveUsers(broadcast, selectFields = 'firstName lastName email officialEmail role department branch') {
+  const branchTargets = Array.isArray(broadcast?.targetBranches)
+    ? broadcast.targetBranches.map((tb) => String(tb?._id || tb)).filter((id) => mongoose.isValidObjectId(id))
+    : [];
+
+  const userQuery = { isActive: true };
+  if (branchTargets.length > 0) {
+    userQuery.branch = { $in: branchTargets };
+  }
+
+  const users = await User.find(userQuery)
+    .select(selectFields.includes('branch') ? selectFields : `${selectFields} branch`)
     .populate('role', 'name')
     .lean();
 
@@ -229,18 +297,19 @@ router.get('/', auth, async (req, res) => {
     const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
 
     if (!usePagination) {
-      // OPTIMIZED: Use cache for legacy mode (10 second cache)
+      // OPTIMIZED: Use cache for full list, then filter per-user branch audience cleanly
       const cacheKey = 'broadcasts:all';
       const cached = dashboardCache.get(cacheKey);
-      
+
       if (cached) {
-        console.log(`[Broadcasts API] Returned ${cached.length} broadcasts from CACHE`);
-        return res.json(cached);
+        const visibleCached = cached.filter((b) => canUserAccessBroadcast(b, req.user));
+        console.log(`[Broadcasts API] Returned ${visibleCached.length} broadcasts from CACHE`);
+        return res.json(visibleCached);
       }
 
       console.log('[Broadcasts API] Using LEGACY mode (no pagination) - loading ALL records');
       const startTime = Date.now();
-      
+
       const [broadcasts, allBroadcastComments] = await Promise.all([
         Broadcast.find({ isActive: true })
           .populate({
@@ -249,6 +318,7 @@ router.get('/', auth, async (req, res) => {
             populate: { path: 'role', select: 'name' }
           })
           .populate('engagementDisabledBy', 'firstName lastName')
+          .populate('targetBranches', 'branchName branchCode city')
           .populate('reactions.user', 'firstName lastName profileImage')
           .populate('likes', 'firstName lastName profileImage')
           .sort({ createdAt: -1 })
@@ -266,7 +336,7 @@ router.get('/', auth, async (req, res) => {
         if (!commentsMap.has(bid)) commentsMap.set(bid, []);
         commentsMap.get(bid).push(c);
       });
-      
+
       // Add metadata (accurate comments & reaction counts)
       const broadcastsWithMetadata = broadcasts.map(broadcast => {
         const reactionData = normalizeBroadcastReactions(broadcast);
@@ -280,12 +350,13 @@ router.get('/', auth, async (req, res) => {
           sharesCount: broadcast.sharesCount || 0
         };
       });
-      
+
       // OPTIMIZED: Cache for 10 seconds
       dashboardCache.set(cacheKey, broadcastsWithMetadata, 10 * 1000);
-      
-      console.log(`[Broadcasts API] Returned ${broadcastsWithMetadata.length} broadcasts in ${Date.now() - startTime}ms (legacy format, CACHED)`);
-      return res.json(broadcastsWithMetadata);
+
+      const visibleBroadcasts = broadcastsWithMetadata.filter((b) => canUserAccessBroadcast(b, req.user));
+      console.log(`[Broadcasts API] Returned ${visibleBroadcasts.length} broadcasts in ${Date.now() - startTime}ms (legacy format, CACHED)`);
+      return res.json(visibleBroadcasts);
     }
 
     // Pagination mode
@@ -293,20 +364,34 @@ router.get('/', auth, async (req, res) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
     const skip = (page - 1) * limit;
 
+    const visibilityQuery = { isActive: true };
+    if (!isPrivilegedBroadcastViewer(req.user)) {
+      const audienceOr = [
+        { targetBranches: { $exists: false } },
+        { targetBranches: { $size: 0 } },
+        { createdBy: req.user._id },
+      ];
+      if (req.user.branch) {
+        audienceOr.push({ targetBranches: req.user.branch });
+      }
+      visibilityQuery.$or = audienceOr;
+    }
+
     console.log(`[Broadcasts API] Using PAGINATION mode - Page ${page}, Limit ${limit}, Skip ${skip}`);
 
     const countStart = Date.now();
-    const total = await Broadcast.countDocuments({ isActive: true });
+    const total = await Broadcast.countDocuments(visibilityQuery);
     console.log(`[Broadcasts API] Total broadcasts: ${total} (counted in ${Date.now() - countStart}ms)`);
 
     const fetchStart = Date.now();
-    const broadcasts = await Broadcast.find({ isActive: true })
+    const broadcasts = await Broadcast.find(visibilityQuery)
       .populate({
         path: 'createdBy',
         select: 'firstName lastName role profileImage',
         populate: { path: 'role', select: 'name' }
       })
       .populate('engagementDisabledBy', 'firstName lastName')
+      .populate('targetBranches', 'branchName branchCode city')
       .populate('reactions.user', 'firstName lastName profileImage')
       .populate('likes', 'firstName lastName profileImage')
       .sort({ createdAt: -1 })
@@ -422,11 +507,15 @@ router.get('/:id/details', auth, async (req, res) => {
         populate: { path: 'role', select: 'name' }
       })
       .populate('engagementDisabledBy', 'firstName lastName')
+      .populate('targetBranches', 'branchName branchCode city')
       .populate('reactions.user', 'firstName lastName profileImage')
       .populate('likes', 'firstName lastName profileImage');
 
     if (!broadcast) {
       return res.status(404).json({ message: 'Broadcast not found' });
+    }
+    if (!canUserAccessBroadcast(broadcast, req.user)) {
+      return res.status(403).json({ message: 'You do not have access to view this branch announcement.' });
     }
 
     // Fetch all comments for this broadcast
@@ -463,6 +552,7 @@ router.post('/', auth, checkPermission('broadcasts', 'create'), handleAnnounceme
       category,
       targetRoles,
       targetDepartments,
+      targetBranches,
       sendInAppNotification,
       sendEmailNotification,
       allowComments,
@@ -484,6 +574,7 @@ router.post('/', auth, checkPermission('broadcasts', 'create'), handleAnnounceme
     const shouldNotifyEmail = parseBooleanField(sendEmailNotification, false);
 
     const shouldAllowComments = parseBooleanField(allowComments, true);
+    const resolvedTargetBranches = parseObjectIdArrayField(targetBranches);
 
     const broadcast = await Broadcast.create({
       title: title.trim(),
@@ -492,6 +583,7 @@ router.post('/', auth, checkPermission('broadcasts', 'create'), handleAnnounceme
       category: String(category || 'General').trim() || 'General',
       targetRoles: parseStringArrayField(targetRoles, ['ALL']),
       targetDepartments: parseStringArrayField(targetDepartments, ['ALL']),
+      targetBranches: resolvedTargetBranches,
       sendInAppNotification: shouldNotifyInApp,
       sendEmailNotification: shouldNotifyEmail,
       allowComments: shouldAllowComments,
@@ -515,6 +607,10 @@ router.post('/', auth, checkPermission('broadcasts', 'create'), handleAnnounceme
       {
         path: 'engagementDisabledBy',
         select: 'firstName lastName'
+      },
+      {
+        path: 'targetBranches',
+        select: 'branchName branchCode city'
       }
     ]);
 
@@ -586,6 +682,7 @@ router.put('/:id', auth, checkPermission('broadcasts', 'update'), handleAnnounce
       category,
       targetRoles,
       targetDepartments,
+      targetBranches,
       sendInAppNotification,
       sendEmailNotification,
       allowComments,
@@ -602,6 +699,7 @@ router.put('/:id', auth, checkPermission('broadcasts', 'update'), handleAnnounce
     if (category !== undefined) broadcast.category = String(category || 'General').trim() || 'General';
     if (targetRoles !== undefined) broadcast.targetRoles = parseStringArrayField(targetRoles, ['ALL']);
     if (targetDepartments !== undefined) broadcast.targetDepartments = parseStringArrayField(targetDepartments, ['ALL']);
+    if (targetBranches !== undefined) broadcast.targetBranches = parseObjectIdArrayField(targetBranches);
     if (sendInAppNotification !== undefined) broadcast.sendInAppNotification = parseBooleanField(sendInAppNotification, true);
     if (sendEmailNotification !== undefined) broadcast.sendEmailNotification = parseBooleanField(sendEmailNotification, false);
     if (allowComments !== undefined) {
@@ -648,6 +746,10 @@ router.put('/:id', auth, checkPermission('broadcasts', 'update'), handleAnnounce
       {
         path: 'engagementDisabledBy',
         select: 'firstName lastName'
+      },
+      {
+        path: 'targetBranches',
+        select: 'branchName branchCode city'
       }
     ]);
 
@@ -735,10 +837,22 @@ router.post('/:id/view', auth, async (req, res) => {
 // Get unviewed broadcasts count
 router.get('/unviewed/count', auth, async (req, res) => {
   try {
-    const count = await Broadcast.countDocuments({
+    const query = {
       isActive: true,
       viewedBy: { $ne: req.user._id }
-    });
+    };
+    if (!isPrivilegedBroadcastViewer(req.user)) {
+      const audienceOr = [
+        { targetBranches: { $exists: false } },
+        { targetBranches: { $size: 0 } },
+        { createdBy: req.user._id },
+      ];
+      if (req.user.branch) {
+        audienceOr.push({ targetBranches: req.user.branch });
+      }
+      query.$or = audienceOr;
+    }
+    const count = await Broadcast.countDocuments(query);
     
     res.json({ count });
   } catch (error) {
@@ -1037,15 +1151,20 @@ async function dispatchBroadcastEmails(broadcast, sentByUser, req) {
 
 const sendBroadcastAnnouncementMail = async (req, res) => {
   try {
-    const broadcast = await Broadcast.findById(req.params.id).populate('createdBy', 'firstName lastName');
+    const broadcast = await Broadcast.findById(req.params.id)
+      .populate('createdBy', 'firstName lastName')
+      .populate('targetBranches', 'branchName branchCode');
     if (!broadcast) {
       return res.status(404).json({ message: 'Broadcast not found' });
     }
 
     const summary = await dispatchBroadcastEmails(broadcast, req.user, req);
+    const branchSuffix = Array.isArray(broadcast.targetBranches) && broadcast.targetBranches.length > 0
+      ? ` (${broadcast.targetBranches.map((b) => b.branchName).filter(Boolean).join(', ')})`
+      : '';
     const summaryMessage = summary.failedCount > 0
-      ? `Announcement emailed to ${summary.sentCount} of ${summary.totalRecipients} active employee(s) (${summary.failedCount} failed).`
-      : `Announcement emailed successfully to ${summary.sentCount} active employee(s).`;
+      ? `Announcement emailed to ${summary.sentCount} of ${summary.totalRecipients} active employee(s)${branchSuffix} (${summary.failedCount} failed).`
+      : `Announcement emailed successfully to ${summary.sentCount} active employee(s)${branchSuffix}.`;
 
     res.json({
       message: summaryMessage,
@@ -1158,6 +1277,7 @@ router.get('/admin/all', auth, async (req, res) => {
         populate: { path: 'role', select: 'name' }
       })
       .populate('engagementDisabledBy', 'firstName lastName')
+      .populate('targetBranches', 'branchName branchCode city')
       .populate('reactions.user', 'firstName lastName profileImage')
       .populate('likes', 'firstName lastName profileImage')
       .sort({ createdAt: -1 });

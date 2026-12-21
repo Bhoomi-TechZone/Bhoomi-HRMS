@@ -174,9 +174,10 @@ const dealSchema = new mongoose.Schema({
 
 // Indexes for faster queries
 dealSchema.index({ assignedTo: 1, stage: 1 });
+dealSchema.index({ assignedTo: 1, createdAt: -1 });
 dealSchema.index({ createdBy: 1, createdAt: -1 });
 dealSchema.index({ stage: 1, createdAt: -1 });
-dealSchema.index({ pipeline: 1 });
+dealSchema.index({ pipeline: 1, createdAt: -1 });
 dealSchema.index({ createdAt: -1 });
 dealSchema.index({ expectedCloseDate: 1 });
 
