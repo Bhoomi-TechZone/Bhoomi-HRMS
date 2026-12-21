@@ -150,7 +150,7 @@ export const NAV_ROUTE_QUERIES = {
   [ROUTES.OPERATIONS.ASSETS]: { ref: 'sidebar', tab: 'assigned', view: 'table' },
   [ROUTES.OPERATIONS.ACTIVITIES]: { ref: 'sidebar', tab: 'timeline', filter: 'all' },
   [ROUTES.OPERATIONS.VENDOR_MANAGEMENT]: { ref: 'sidebar', tab: 'all' },
-  [ROUTES.SYSTEM.SETTINGS]: { ref: 'sidebar', tab: 'company' },
+  [ROUTES.SYSTEM.SETTINGS]: { ref: 'sidebar', tab: 'profile' },
   [ROUTES.SYSTEM.BRANCHES]: { ref: 'sidebar', tab: 'branches' },
   [ROUTES.SYSTEM.PROFILE]: { ref: 'sidebar', tab: 'account' },
   [ROUTES.SYSTEM.NOTIFICATIONS]: { ref: 'sidebar', tab: 'inbox', filter: 'unread' },

@@ -69,6 +69,11 @@ const userSchema = new mongoose.Schema({
     ref: 'Role',
     required: true
   },
+  branch: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Branch',
+    default: null
+  },
   department: {
     type: String,
     default: ''
@@ -344,6 +349,7 @@ userSchema.methods.clearChangePasswordOtp = function() {
 // PERFORMANCE OPTIMIZATION: Add indexes for faster queries
 userSchema.index({ isActive: 1, createdAt: -1 }); // For status filtering + sorting
 userSchema.index({ role: 1 }); // For role-based queries
+userSchema.index({ branch: 1 }); // For branch filtering
 userSchema.index({ department: 1 }); // For department filtering
 userSchema.index({ employeeId: 1 }); // Already unique, but explicit index
 userSchema.index({ email: 1 }); // Already unique, but explicit index

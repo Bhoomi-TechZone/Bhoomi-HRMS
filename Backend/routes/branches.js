@@ -108,8 +108,8 @@ async function generateNextBranchCode(city, rawDate, excludeBranchId = null) {
   };
 }
 
-// GET /api/branches - List all branches (Admin only)
-router.get('/', auth, isAdminOnly, async (req, res) => {
+// GET /api/branches - List all branches (authenticated users for employee dropdowns & filters)
+router.get('/', auth, async (req, res) => {
   try {
     const branches = await Branch.find()
       .populate('createdBy', 'firstName lastName email')
@@ -342,6 +342,66 @@ router.put('/:id', auth, isAdminOnly, async (req, res) => {
     console.error('Error updating branch:', error);
     const status = error.message && (error.message.includes('Invalid') || error.message.includes('City name')) ? 400 : 500;
     res.status(status).json({ message: error.message || 'Failed to update branch' });
+  }
+});
+
+// PUT /api/branches/:id/geofence - Configure latitude, longitude, and check-in radius (Admin only)
+router.put('/:id/geofence', auth, isAdminOnly, async (req, res) => {
+  try {
+    const branch = await Branch.findById(req.params.id);
+    if (!branch) {
+      return res.status(404).json({ message: 'Branch not found' });
+    }
+
+    const { latitude, longitude, radiusMeters } = req.body;
+    const isClearing =
+      (latitude === '' || latitude === null || latitude === undefined) &&
+      (longitude === '' || longitude === null || longitude === undefined);
+
+    if (isClearing) {
+      branch.latitude = null;
+      branch.longitude = null;
+      if (radiusMeters !== undefined && radiusMeters !== '' && radiusMeters !== null) {
+        const parsedRadius = Number(radiusMeters);
+        if (!Number.isFinite(parsedRadius) || parsedRadius < 10 || parsedRadius > 50000) {
+          return res.status(400).json({ message: 'Radius must be between 10 and 50,000 meters.' });
+        }
+        branch.radiusMeters = Math.round(parsedRadius);
+      }
+      branch.updatedBy = req.user?._id || req.user?.userId || null;
+      await branch.save();
+      return res.json(branch);
+    }
+
+    const parsedLat = Number(latitude);
+    const parsedLng = Number(longitude);
+    const parsedRadius = radiusMeters === '' || radiusMeters === null || radiusMeters === undefined
+      ? (branch.radiusMeters || 40)
+      : Number(radiusMeters);
+
+    if (latitude === '' || latitude === null || latitude === undefined || !Number.isFinite(parsedLat) || parsedLat < -90 || parsedLat > 90) {
+      return res.status(400).json({ message: 'Latitude must be a valid number between -90 and 90.' });
+    }
+    if (longitude === '' || longitude === null || longitude === undefined || !Number.isFinite(parsedLng) || parsedLng < -180 || parsedLng > 180) {
+      return res.status(400).json({ message: 'Longitude must be a valid number between -180 and 180.' });
+    }
+    if (!Number.isFinite(parsedRadius) || parsedRadius < 10 || parsedRadius > 50000) {
+      return res.status(400).json({ message: 'Check-in radius must be between 10 and 50,000 meters.' });
+    }
+
+    branch.latitude = parsedLat;
+    branch.longitude = parsedLng;
+    branch.radiusMeters = Math.round(parsedRadius);
+    branch.updatedBy = req.user?._id || req.user?.userId || null;
+
+    await branch.save();
+    const populated = await Branch.findById(branch._id)
+      .populate('createdBy', 'firstName lastName email')
+      .lean();
+    res.json(populated || branch);
+  } catch (error) {
+    console.error('Error updating branch geofence:', error);
+    res.status(500).json({ message: error.message || 'Failed to save branch configuration' });
   }
 });
 

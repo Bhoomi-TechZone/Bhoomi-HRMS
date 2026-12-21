@@ -123,7 +123,10 @@ router.post('/admin/login', async (req, res) => {
     }
 
     // Check if user exists
-    const user = await User.findOne({ email: email.toLowerCase() }).populate('role').populate('assignedManager', 'firstName lastName employeeId designation role isManager email phone');
+    const user = await User.findOne({ email: email.toLowerCase() })
+      .populate('role')
+      .populate('branch', 'branchName branchCode latitude longitude radiusMeters city state')
+      .populate('assignedManager', 'firstName lastName employeeId designation role isManager email phone');
     
     if (!user) {
       console.log('Admin not found:', email);
@@ -169,6 +172,7 @@ router.post('/admin/login', async (req, res) => {
         lastName: user.lastName,
         employeeId: user.employeeId,
         role: user.role,
+        branch: user.branch || null,
         department: user.department,
         designation: user.designation,
         isManager: user.isManager,
@@ -201,7 +205,10 @@ router.post('/login', async (req, res) => {
     }
 
     // Check if user exists
-    const user = await User.findOne({ email: email.toLowerCase() }).populate('role').populate('assignedManager', 'firstName lastName employeeId designation role isManager email phone');
+    const user = await User.findOne({ email: email.toLowerCase() })
+      .populate('role')
+      .populate('branch', 'branchName branchCode latitude longitude radiusMeters city state')
+      .populate('assignedManager', 'firstName lastName employeeId designation role isManager email phone');
     
     console.log('========== LOGIN ATTEMPT ==========');
     console.log('User query result:', user ? 'Found' : 'Not found');
@@ -255,6 +262,7 @@ router.post('/login', async (req, res) => {
         lastName: user.lastName,
         employeeId: user.employeeId,
         role: user.role,
+        branch: user.branch || null,
         department: user.department,
         designation: user.designation,
         isManager: user.isManager,
@@ -369,6 +377,7 @@ router.get('/admin/verify', auth, async (req, res) => {
         lastName: user.lastName,
         employeeId: user.employeeId,
         role: user.role,
+        branch: user.branch || null,
         department: user.department,
         designation: user.designation
       }
@@ -401,6 +410,7 @@ router.get('/admin/profile', auth, async (req, res) => {
         lastName: user.lastName,
         employeeId: user.employeeId,
         role: user.role,
+        branch: user.branch || null,
         department: user.department,
         designation: user.designation,
         phone: user.phone,
@@ -450,6 +460,7 @@ router.put('/admin/profile', auth, async (req, res) => {
         lastName: user.lastName,
         employeeId: user.employeeId,
         role: user.role,
+        branch: user.branch || null,
         department: user.department,
         designation: user.designation,
         phone: user.phone

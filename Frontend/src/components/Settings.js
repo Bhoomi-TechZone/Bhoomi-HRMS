@@ -2,16 +2,17 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import api from '../api/axios';
 import './Settings.css';
-import { Building2, UserCircle, Save, CheckCircle2, AlertCircle, Clock, Shield, ShieldAlert, Coffee, Utensils, Info, GitBranch } from 'lucide-react';
+import { Building2, UserCircle, Save, CheckCircle2, AlertCircle, Clock, Shield, ShieldAlert, Coffee, Utensils, Info, MapPin } from 'lucide-react';
 import AccessPolicies from './AccessPolicies';
 import PolicyViolations from './PolicyViolations';
-import BranchManagement from './BranchManagement';
+import BranchConfiguration from './BranchConfiguration';
+import ProfilePhotoUploader from './ProfilePhotoUploader';
 import { useContextualQueryState } from '../utils/routeUtils';
 import { getShiftBreakAllocation, calculateBreakWindowDuration, getRequiredWorkingInfo } from '../utils/breakUtils';
 
 function Settings() {
     const { user } = useAuth();
-    const [{ tab: activeTab }, setQueryState] = useContextualQueryState({ tab: 'company' });
+    const [{ tab: activeTab }, setQueryState] = useContextualQueryState({ tab: 'profile' });
     const setActiveTab = (tab) => setQueryState({ tab });
 
     // Verify Admin Access
@@ -29,7 +30,6 @@ function Settings() {
     const renderContent = () => {
         switch (activeTab) {
             case 'company':
-                return <CompanySettings />;
             case 'profile':
                 return <ProfileSettings user={user} />;
             case 'interval':
@@ -39,9 +39,10 @@ function Settings() {
             case 'policy-violations':
                 return <PolicyViolations />;
             case 'branch':
-                return <BranchManagement embedded />;
+            case 'branch-config':
+                return <BranchConfiguration />;
             default:
-                return <CompanySettings />;
+                return <ProfileSettings user={user} />;
         }
     };
 
@@ -55,15 +56,7 @@ function Settings() {
 
                 <nav className="settings-nav-tabs">
                     <button
-                        className={`settings-tab ${activeTab === 'company' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('company')}
-                    >
-                        <Building2 size={18} />
-                        <span>Company Settings</span>
-                    </button>
-
-                    <button
-                        className={`settings-tab ${activeTab === 'profile' ? 'active' : ''}`}
+                        className={`settings-tab ${activeTab === 'profile' || activeTab === 'company' ? 'active' : ''}`}
                         onClick={() => setActiveTab('profile')}
                     >
                         <UserCircle size={18} />
@@ -95,11 +88,11 @@ function Settings() {
                     </button>
 
                     <button
-                        className={`settings-tab ${activeTab === 'branch' ? 'active' : ''}`}
+                        className={`settings-tab ${activeTab === 'branch' || activeTab === 'branch-config' ? 'active' : ''}`}
                         onClick={() => setActiveTab('branch')}
                     >
-                        <GitBranch size={18} />
-                        <span>Branch</span>
+                        <MapPin size={18} />
+                        <span>Branch Configuration</span>
                     </button>
                 </nav>
             </div>
@@ -112,199 +105,9 @@ function Settings() {
     );
 }
 
-// Sub-components for each section (Placeholder Content)
-const CompanySettings = () => {
-    const [settings, setSettings] = useState({
-        companyName: '',
-        brandColor: '#2563eb',
-        logo: '',
-        website: '',
-        address: ''
-    });
-    const [loading, setLoading] = useState(false);
-    const [dataLoading, setDataLoading] = useState(true);
-    const [message, setMessage] = useState({ text: '', type: '' });
-
-    useEffect(() => {
-        fetchSettings();
-    }, []);
-
-    const fetchSettings = async () => {
-        try {
-            setDataLoading(true);
-            const res = await api.get('/settings/company');
-            if (res.data) {
-                setSettings({
-                    companyName: res.data.companyName || '',
-                    brandColor: res.data.brandColor || '#2563eb',
-                    logo: res.data.logo || '',
-                    website: res.data.website || '',
-                    address: res.data.address || ''
-                });
-            }
-        } catch (error) {
-            console.error('Error fetching settings', error);
-        } finally {
-            setDataLoading(false);
-        }
-    };
-
-    const handleChange = (e) => {
-        const { name, value } = e.target;
-        setSettings(prev => ({ ...prev, [name]: value }));
-    };
-
-    const handleSubmit = async (e) => {
-        e.preventDefault();
-        setMessage({ text: '', type: '' });
-        try {
-            setLoading(true);
-            await api.put('/settings/company', settings);
-            setMessage({ text: 'Settings updated successfully!', type: 'success' });
-        } catch (error) {
-            setMessage({ text: 'Error updating settings', type: 'error' });
-            console.error(error);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    if (dataLoading) {
-        return (
-            <div className="settings-skeleton">
-                <div className="skeleton-row">
-                    <div className="skeleton-field">
-                        <div className="skeleton-label"></div>
-                        <div className="skeleton-input"></div>
-                    </div>
-                    <div className="skeleton-field">
-                        <div className="skeleton-label"></div>
-                        <div className="skeleton-input"></div>
-                    </div>
-                </div>
-                <div className="skeleton-row">
-                    <div className="skeleton-field">
-                        <div className="skeleton-label"></div>
-                        <div className="skeleton-input"></div>
-                    </div>
-                    <div className="skeleton-field">
-                        <div className="skeleton-label"></div>
-                        <div className="skeleton-input"></div>
-                    </div>
-                </div>
-                <div className="skeleton-field-full">
-                    <div className="skeleton-label"></div>
-                    <div className="skeleton-textarea"></div>
-                </div>
-                <div className="skeleton-button"></div>
-            </div>
-        );
-    }
-
-    return (
-        <div>
-            {message.text && (
-                <div className={`settings-alert ${message.type === 'error' ? 'error' : 'success'}`}>
-                    {message.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
-                    <span>{message.text}</span>
-                </div>
-            )}
-
-            <form onSubmit={handleSubmit} className="settings-form">
-                <div className="form-row">
-                    <div className="form-group">
-                        <label className="form-label">
-                            Company Name
-                            <span className="required">*</span>
-                        </label>
-                        <input
-                            type="text"
-                            name="companyName"
-                            className="form-control"
-                            value={settings.companyName}
-                            onChange={handleChange}
-                            placeholder="Enter company name"
-                            required
-                        />
-                    </div>
-
-                    <div className="form-group">
-                        <label className="form-label">Logo URL</label>
-                        <input
-                            type="text"
-                            name="logo"
-                            className="form-control"
-                            value={settings.logo}
-                            onChange={handleChange}
-                            placeholder="/logo.png or https://..."
-                        />
-                    </div>
-                </div>
-
-                <div className="form-row">
-                    <div className="form-group">
-                        <label className="form-label">Website</label>
-                        <input
-                            type="url"
-                            name="website"
-                            className="form-control"
-                            value={settings.website}
-                            onChange={handleChange}
-                            placeholder="https://example.com"
-                        />
-                    </div>
-
-                    <div className="form-group">
-                        <label className="form-label">Brand Color</label>
-                        <div className="color-picker-wrapper">
-                            <input
-                                type="color"
-                                name="brandColor"
-                                className="color-input"
-                                value={settings.brandColor}
-                                onChange={handleChange}
-                            />
-                            <span className="color-value">{settings.brandColor}</span>
-                        </div>
-                    </div>
-                </div>
-
-                <div className="form-group">
-                    <label className="form-label">Address</label>
-                    <textarea
-                        name="address"
-                        className="form-control"
-                        rows="4"
-                        value={settings.address}
-                        onChange={handleChange}
-                        placeholder="Enter company address"
-                    ></textarea>
-                </div>
-
-                <div className="form-actions">
-                    <button type="submit" className="btn-primary" disabled={loading}>
-                        {loading ? (
-                            <>
-                                <div className="spinner"></div>
-                                <span>Saving...</span>
-                            </>
-                        ) : (
-                            <>
-                                <Save size={16} />
-                                <span>Save Changes</span>
-                            </>
-                        )}
-                    </button>
-                </div>
-            </form>
-        </div>
-    );
-};
-
-
-
 const ProfileSettings = ({ user }) => {
-    const { refreshUser } = useAuth();
+    const { refreshUser, updateUser } = useAuth();
+    const isAdmin = user?.role?.name === 'Admin';
     const [profileData, setProfileData] = useState({
         firstName: user?.firstName || '',
         lastName: user?.lastName || '',
@@ -313,6 +116,64 @@ const ProfileSettings = ({ user }) => {
     });
     const [profileLoading, setProfileLoading] = useState(false);
     const [profileMsg, setProfileMsg] = useState({ text: '', type: '' });
+
+    // Company settings state (shown inline inside Profile Settings for Admin)
+    const [companySettings, setCompanySettings] = useState({
+        companyName: '',
+        brandColor: '#2563eb',
+        logo: '',
+        website: '',
+        address: ''
+    });
+    const [companyDataLoading, setCompanyDataLoading] = useState(true);
+    const [companySaving, setCompanySaving] = useState(false);
+    const [companyMsg, setCompanyMsg] = useState({ text: '', type: '' });
+
+    useEffect(() => {
+        if (!isAdmin) {
+            setCompanyDataLoading(false);
+            return;
+        }
+        const fetchCompanySettings = async () => {
+            try {
+                setCompanyDataLoading(true);
+                const res = await api.get('/settings/company');
+                if (res.data) {
+                    setCompanySettings({
+                        companyName: res.data.companyName || '',
+                        brandColor: res.data.brandColor || '#2563eb',
+                        logo: res.data.logo || '',
+                        website: res.data.website || '',
+                        address: res.data.address || ''
+                    });
+                }
+            } catch (error) {
+                console.error('Error fetching company settings:', error);
+            } finally {
+                setCompanyDataLoading(false);
+            }
+        };
+        fetchCompanySettings();
+    }, [isAdmin]);
+
+    const handleCompanyChange = (e) => {
+        const { name, value } = e.target;
+        setCompanySettings(prev => ({ ...prev, [name]: value }));
+    };
+
+    const handleCompanySubmit = async (e) => {
+        e.preventDefault();
+        setCompanyMsg({ text: '', type: '' });
+        try {
+            setCompanySaving(true);
+            await api.put('/settings/company', companySettings);
+            setCompanyMsg({ text: 'Company settings updated successfully!', type: 'success' });
+        } catch (error) {
+            setCompanyMsg({ text: error.response?.data?.message || 'Error updating company settings', type: 'error' });
+        } finally {
+            setCompanySaving(false);
+        }
+    };
 
     // Sync profile data when user changes
     React.useEffect(() => {
@@ -569,84 +430,246 @@ const ProfileSettings = ({ user }) => {
         }
     };
 
+    const branchDisplay = user?.branch && typeof user.branch === 'object'
+        ? `${user.branch.branchName || ''}${user.branch.branchCode ? ` (${user.branch.branchCode})` : ''}`.trim()
+        : '';
+
     return (
-        <div>
-            {/* Profile Info Section */}
-            {profileMsg.text && (
-                <div className={`settings-alert ${profileMsg.type === 'error' ? 'error' : 'success'}`}>
-                    {profileMsg.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
-                    <span>{profileMsg.text}</span>
-                </div>
-            )}
-            <form onSubmit={handleProfileSubmit} className="settings-form">
-                <div className="form-row">
-                    <div className="form-group">
-                        <label className="form-label">First Name</label>
-                        <input
-                            type="text"
-                            name="firstName"
-                            className="form-control"
-                            value={profileData.firstName}
-                            onChange={handleProfileChange}
-                        />
-                    </div>
-                    <div className="form-group">
-                        <label className="form-label">Last Name</label>
-                        <input
-                            type="text"
-                            name="lastName"
-                            className="form-control"
-                            value={profileData.lastName}
-                            onChange={handleProfileChange}
-                        />
-                    </div>
+        <div className="profile-settings-layout">
+            {/* Left Section - Profile Photo Uploader (Employee-style) */}
+            <ProfilePhotoUploader
+                user={user}
+                onUserUpdated={(updatedUser) => {
+                    if (updateUser) updateUser(updatedUser);
+                    refreshUser();
+                }}
+                subtitle={[user?.employeeId, user?.role?.name, branchDisplay].filter(Boolean).join(' • ')}
+            />
+
+            {/* Right Section - Profile, Company (Admin), & Password */}
+            <div className="profile-settings-main">
+                {/* Personal & Profile Information */}
+                <div style={{ marginBottom: '36px' }}>
+                    <h2 className="profile-section-heading">Personal Information</h2>
+                    {profileMsg.text && (
+                        <div className={`settings-alert ${profileMsg.type === 'error' ? 'error' : 'success'}`}>
+                            {profileMsg.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
+                            <span>{profileMsg.text}</span>
+                        </div>
+                    )}
+                    <form onSubmit={handleProfileSubmit} className="settings-form">
+                        <div className="form-row">
+                            <div className="form-group">
+                                <label className="form-label">First Name</label>
+                                <input
+                                    type="text"
+                                    name="firstName"
+                                    className="form-control"
+                                    value={profileData.firstName}
+                                    onChange={handleProfileChange}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label className="form-label">Last Name</label>
+                                <input
+                                    type="text"
+                                    name="lastName"
+                                    className="form-control"
+                                    value={profileData.lastName}
+                                    onChange={handleProfileChange}
+                                />
+                            </div>
+                        </div>
+
+                        <div className="form-row">
+                            <div className="form-group">
+                                <label className="form-label">Email</label>
+                                <input
+                                    type="email"
+                                    name="email"
+                                    className="form-control"
+                                    value={profileData.email}
+                                    onChange={handleProfileChange}
+                                    placeholder="Enter email address"
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label className="form-label">Phone</label>
+                                <input
+                                    type="text"
+                                    name="phone"
+                                    className="form-control"
+                                    value={profileData.phone}
+                                    onChange={handleProfileChange}
+                                    placeholder="Enter phone number"
+                                />
+                            </div>
+                        </div>
+
+                        <div className="form-row">
+                            <div className="form-group">
+                                <label className="form-label">Role</label>
+                                <input
+                                    type="text"
+                                    className="form-control"
+                                    value={user?.role?.name || 'Admin'}
+                                    disabled
+                                    style={{ background: '#f8fafc', color: '#64748b' }}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label className="form-label">Employee ID</label>
+                                <input
+                                    type="text"
+                                    className="form-control"
+                                    value={user?.employeeId || 'ADMIN'}
+                                    disabled
+                                    style={{ background: '#f8fafc', color: '#64748b' }}
+                                />
+                            </div>
+                        </div>
+
+                        <div className="form-actions">
+                            <button type="submit" className="btn-primary" disabled={profileLoading}>
+                                {profileLoading ? (
+                                    <>
+                                        <div className="spinner"></div>
+                                        <span>Saving...</span>
+                                    </>
+                                ) : (
+                                    <>
+                                        <Save size={16} />
+                                        <span>Update Profile</span>
+                                    </>
+                                )}
+                            </button>
+                        </div>
+                    </form>
                 </div>
 
-                <div className="form-row">
-                    <div className="form-group">
-                        <label className="form-label">Email</label>
-                        <input
-                            type="email"
-                            name="email"
-                            className="form-control"
-                            value={profileData.email}
-                            onChange={handleProfileChange}
-                            placeholder="Enter email address"
-                        />
-                    </div>
-                    <div className="form-group">
-                        <label className="form-label">Phone</label>
-                        <input
-                            type="text"
-                            name="phone"
-                            className="form-control"
-                            value={profileData.phone}
-                            onChange={handleProfileChange}
-                            placeholder="Enter phone number"
-                        />
-                    </div>
-                </div>
+                {/* Company Details Section (Admin) */}
+                {isAdmin && (
+                    <div style={{ marginBottom: '36px' }}>
+                        <h2 className="profile-section-heading" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <Building2 size={20} color="#166534" />
+                            <span>Company Details</span>
+                        </h2>
 
-                <div className="form-actions">
-                    <button type="submit" className="btn-primary" disabled={profileLoading}>
-                        {profileLoading ? (
-                            <>
-                                <div className="spinner"></div>
-                                <span>Saving...</span>
-                            </>
-                        ) : (
-                            <>
-                                <Save size={16} />
-                                <span>Update Profile</span>
-                            </>
+                        {companyMsg.text && (
+                            <div className={`settings-alert ${companyMsg.type === 'error' ? 'error' : 'success'}`}>
+                                {companyMsg.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
+                                <span>{companyMsg.text}</span>
+                            </div>
                         )}
-                    </button>
-                </div>
-            </form>
 
-            {/* Change Password Section - OTP Based */}
-            <hr style={{ border: 'none', borderTop: '1px solid #e5e7eb', margin: '32px 0' }} />
-            <h3 style={{ fontSize: '16px', fontWeight: 600, color: '#1e293b', marginBottom: '16px' }}>Change Password</h3>
+                        {companyDataLoading ? (
+                            <div className="settings-skeleton">
+                                <div className="skeleton-row">
+                                    <div className="skeleton-field">
+                                        <div className="skeleton-label"></div>
+                                        <div className="skeleton-input"></div>
+                                    </div>
+                                    <div className="skeleton-field">
+                                        <div className="skeleton-label"></div>
+                                        <div className="skeleton-input"></div>
+                                    </div>
+                                </div>
+                            </div>
+                        ) : (
+                            <form onSubmit={handleCompanySubmit} className="settings-form">
+                                <div className="form-row">
+                                    <div className="form-group">
+                                        <label className="form-label">
+                                            Company Name
+                                            <span className="required">*</span>
+                                        </label>
+                                        <input
+                                            type="text"
+                                            name="companyName"
+                                            className="form-control"
+                                            value={companySettings.companyName}
+                                            onChange={handleCompanyChange}
+                                            placeholder="Enter company name"
+                                            required
+                                        />
+                                    </div>
+
+                                    <div className="form-group">
+                                        <label className="form-label">Logo URL</label>
+                                        <input
+                                            type="text"
+                                            name="logo"
+                                            className="form-control"
+                                            value={companySettings.logo}
+                                            onChange={handleCompanyChange}
+                                            placeholder="/logo.png or https://..."
+                                        />
+                                    </div>
+                                </div>
+
+                                <div className="form-row">
+                                    <div className="form-group">
+                                        <label className="form-label">Website</label>
+                                        <input
+                                            type="url"
+                                            name="website"
+                                            className="form-control"
+                                            value={companySettings.website}
+                                            onChange={handleCompanyChange}
+                                            placeholder="https://example.com"
+                                        />
+                                    </div>
+
+                                    <div className="form-group">
+                                        <label className="form-label">Brand Color</label>
+                                        <div className="color-picker-wrapper">
+                                            <input
+                                                type="color"
+                                                name="brandColor"
+                                                className="color-input"
+                                                value={companySettings.brandColor}
+                                                onChange={handleCompanyChange}
+                                            />
+                                            <span className="color-value">{companySettings.brandColor}</span>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div className="form-group">
+                                    <label className="form-label">Address</label>
+                                    <textarea
+                                        name="address"
+                                        className="form-control"
+                                        rows="3"
+                                        value={companySettings.address}
+                                        onChange={handleCompanyChange}
+                                        placeholder="Enter company address"
+                                    ></textarea>
+                                </div>
+
+                                <div className="form-actions">
+                                    <button type="submit" className="btn-primary" disabled={companySaving}>
+                                        {companySaving ? (
+                                            <>
+                                                <div className="spinner"></div>
+                                                <span>Saving...</span>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Save size={16} />
+                                                <span>Save Company Settings</span>
+                                            </>
+                                        )}
+                                    </button>
+                                </div>
+                            </form>
+                        )}
+                    </div>
+                )}
+
+                {/* Change Password Section - OTP Based */}
+                <div>
+                    <h2 className="profile-section-heading">Change Password</h2>
 
             {passwordMsg.text && (
                 <div className={`settings-alert ${passwordMsg.type === 'error' ? 'error' : 'success'}`}>
@@ -897,6 +920,8 @@ const ProfileSettings = ({ user }) => {
                     </div>
                 </form>
             )}
+                </div>
+            </div>
         </div>
     );
 };

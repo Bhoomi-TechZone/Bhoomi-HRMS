@@ -70,6 +70,18 @@ const branchSchema = new mongoose.Schema({
     type: Date,
     required: true,
   },
+  latitude: {
+    type: Number,
+    default: null,
+  },
+  longitude: {
+    type: Number,
+    default: null,
+  },
+  radiusMeters: {
+    type: Number,
+    default: 40,
+  },
   isActive: {
     type: Boolean,
     default: true,

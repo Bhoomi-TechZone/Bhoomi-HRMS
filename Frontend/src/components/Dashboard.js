@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { getBreakScheduleInfo, getBreakWindowStatus, calculateActiveBreakStatus, calculateBreakDeductionSecs, formatDurationHMS, getBreakExceededSeconds, formatExceededTime, isBreakDisabledInShift, getShiftTotalBreakMinutes } from '../utils/breakUtils';
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
@@ -283,7 +283,7 @@ function Dashboard() {
   const [checkInTimer, setCheckInTimer] = useState(0);
   const checkInIntervalRef = useRef(null);
   const checkedInThisSession = useRef(false);
-  const { user, setActiveToast } = useAuth();
+  const { user, setActiveToast, refreshUser } = useAuth();
   const roleName = (user?.role?.name || (typeof user?.role === 'string' ? user?.role : '') || '').toLowerCase().trim();
   const isSalesRole = roleName === 'sales' || roleName === 'sales head' || roleName === 'saleshead' || roleName === 'head of sales';
   // Common dashboard for all users except actual Admin
@@ -394,8 +394,46 @@ function Dashboard() {
   const [isStartingBreak, setIsStartingBreak] = useState(false);
   const [isEndingBreak, setIsEndingBreak] = useState(false);
   const [cachedLocation, setCachedLocation] = useState(null);
+  const cachedLocationRef = useRef(null);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
+
+  const updateCachedLocation = useCallback((loc) => {
+    if (!loc || loc.latitude == null || loc.longitude == null) return;
+    cachedLocationRef.current = loc;
+    setCachedLocation(loc);
+  }, []);
+
+  const resolveInstantLocation = useCallback(() => {
+    if (cachedLocationRef.current) {
+      return Promise.resolve(cachedLocationRef.current);
+    }
+    if (!navigator.geolocation) {
+      return Promise.reject(new Error('Geolocation not supported'));
+    }
+    const buildLoc = (position) => {
+      const loc = {
+        latitude: position.coords.latitude,
+        longitude: position.coords.longitude,
+        address: `${position.coords.latitude.toFixed(6)}, ${position.coords.longitude.toFixed(6)}`
+      };
+      updateCachedLocation(loc);
+      return loc;
+    };
+    return new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => resolve(buildLoc(pos)),
+        () => {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => resolve(buildLoc(pos)),
+            (err) => reject(err),
+            { enableHighAccuracy: true, maximumAge: 60000, timeout: 5000 }
+          );
+        },
+        { enableHighAccuracy: false, maximumAge: 60000, timeout: 2500 }
+      );
+    });
+  }, [updateCachedLocation]);
   const selfieCaptureTimerRef = useRef(null);
 
   const [cameraError, setCameraError] = useState(null);
@@ -478,23 +516,28 @@ function Dashboard() {
     };
   }, [showSelfieModal, selfieImage]);
 
-  // Pre-fetch location to make check-in instant
+  // Pre-fetch location immediately on mount + watch for refinements so check-in/out/selfie is instant
   useEffect(() => {
-    if (navigator.geolocation) {
-      const watchId = navigator.geolocation.watchPosition(
-        (position) => {
-          setCachedLocation({
-            latitude: position.coords.latitude,
-            longitude: position.coords.longitude,
-            address: `${position.coords.latitude.toFixed(6)}, ${position.coords.longitude.toFixed(6)}`
-          });
-        },
-        (err) => console.log('Background geolocation error:', err),
-        { enableHighAccuracy: true, maximumAge: 10000, timeout: 10000 }
-      );
-      return () => navigator.geolocation.clearWatch(watchId);
-    }
-  }, []);
+    if (!navigator.geolocation) return undefined;
+    const toLoc = (position) => ({
+      latitude: position.coords.latitude,
+      longitude: position.coords.longitude,
+      address: `${position.coords.latitude.toFixed(6)}, ${position.coords.longitude.toFixed(6)}`
+    });
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => updateCachedLocation(toLoc(position)),
+      () => {},
+      { enableHighAccuracy: false, maximumAge: 60000, timeout: 3000 }
+    );
+
+    const watchId = navigator.geolocation.watchPosition(
+      (position) => updateCachedLocation(toLoc(position)),
+      (err) => console.log('Background geolocation error:', err),
+      { enableHighAccuracy: true, maximumAge: 30000, timeout: 10000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [updateCachedLocation]);
 
   const breakIntervalRef = useRef(null);
   const breakAudioRef = useRef(null);
@@ -1010,41 +1053,33 @@ function Dashboard() {
             setCheckInTimer(0);
             setIsCheckingIn(false);
             const msg = err.response?.data?.message || '';
-            if (msg.toLowerCase().includes('away') || msg.toLowerCase().includes('office')) {
-              alert('You can only check in inside the office.');
-            } else if (msg.toLowerCase().includes('late check-in reason') || msg.toLowerCase().includes('reason for checking in late')) {
+            if (msg.toLowerCase().includes('late check-in reason') || msg.toLowerCase().includes('reason for checking in late')) {
               // Backend detected late check-in but frontend missed it — show the reason modal
               setSavedLateReason('');
               setLateReasonInput('');
               setShowLateReasonModal(true);
+            } else if (msg) {
+              alert(msg);
             } else {
               alert(getAttendanceErrorMessage(err, 'Failed to check in. Please try again.'));
             }
           });
       };
 
-      if (cachedLocation) {
-        executeCheckIn(cachedLocation);
+      const quickLoc = cachedLocationRef.current || cachedLocation;
+      if (quickLoc) {
+        executeCheckIn(quickLoc);
       } else {
-        navigator.geolocation.getCurrentPosition(
-          (position) => {
-            const loc = {
-              latitude: position.coords.latitude,
-              longitude: position.coords.longitude,
-              address: `${position.coords.latitude.toFixed(6)}, ${position.coords.longitude.toFixed(6)}`
-            };
-            executeCheckIn(loc);
-          },
-          (geoErr) => {
+        resolveInstantLocation()
+          .then((loc) => executeCheckIn(loc))
+          .catch(() => {
             checkedInThisSession.current = false;
             clearInterval(checkInIntervalRef.current);
             checkInIntervalRef.current = null;
             setCheckInTimer(0);
             setIsCheckingIn(false);
             alert('Please enable location access in your browser to complete check-in.');
-          },
-          { timeout: 8000, enableHighAccuracy: true, maximumAge: 0 }
-        );
+          });
       }
     } catch (error) {
       console.error('Error checking in:', error);
@@ -1102,33 +1137,25 @@ function Dashboard() {
           .catch(err => {
             setIsCheckingOut(false);
             const msg = err.response?.data?.message || '';
-            if (msg.toLowerCase().includes('away') || msg.toLowerCase().includes('office')) {
-              alert('You can only check out inside the office.');
+            if (msg) {
+              alert(msg);
             } else {
               alert(getAttendanceErrorMessage(err, 'Failed to check out. Please try again.'));
             }
           });
       };
 
-      if (cachedLocation) {
-        executeCheckOut(cachedLocation);
+      const quickLoc = cachedLocationRef.current || cachedLocation;
+      if (quickLoc) {
+        executeCheckOut(quickLoc);
       } else {
-        navigator.geolocation.getCurrentPosition(
-          (position) => {
-            const loc = {
-              latitude: position.coords.latitude,
-              longitude: position.coords.longitude,
-              address: `${position.coords.latitude.toFixed(6)}, ${position.coords.longitude.toFixed(6)}`
-            };
-            executeCheckOut(loc);
-          },
-          (error) => {
+        resolveInstantLocation()
+          .then((loc) => executeCheckOut(loc))
+          .catch((error) => {
             console.error('Geolocation error:', error);
             setIsCheckingOut(false);
             alert('Please enable location access in your browser to complete check-out.');
-          },
-          { timeout: 8000, enableHighAccuracy: true, maximumAge: 0 }
-        );
+          });
       }
     } catch (error) {
       console.error('Error checking out:', error);
@@ -1178,32 +1205,32 @@ function Dashboard() {
     setSelfieImage(null);
   };
 
-  const handleUploadSelfie = () => {
+  const handleUploadSelfie = async () => {
     if (!selfieImage || isUploadingSelfie) return;
     const imageToUpload = selfieImage;
     const typeToUpload = selfieType;
     setIsUploadingSelfie(true);
 
-    api.post('/attendance/upload-selfie', { image: imageToUpload, type: typeToUpload, location: cachedLocation })
-      .then(() => {
-        if (typeToUpload === 'checkout') {
-          setCheckOutSelfie(imageToUpload);
-          setIsCheckOutSelfieUploaded(true);
-          setCheckOutTime(new Date().toISOString());
-        } else {
-          setCheckInSelfie(imageToUpload);
-          setIsCheckInSelfieUploaded(true);
-          setCheckInTime(new Date().toISOString());
-        }
-        setSelfieImage(null);
-        setShowSelfieModal(false);
-        setIsUploadingSelfie(false);
-      })
-      .catch(err => {
-        console.error('Error uploading selfie:', err);
-        alert(getAttendanceErrorMessage(err, 'Unable to upload your selfie right now. Please try again.'));
-        setIsUploadingSelfie(false);
-      });
+    try {
+      const loc = cachedLocationRef.current || cachedLocation || await resolveInstantLocation();
+      await api.post('/attendance/upload-selfie', { image: imageToUpload, type: typeToUpload, location: loc });
+      if (typeToUpload === 'checkout') {
+        setCheckOutSelfie(imageToUpload);
+        setIsCheckOutSelfieUploaded(true);
+        setCheckOutTime(new Date().toISOString());
+      } else {
+        setCheckInSelfie(imageToUpload);
+        setIsCheckInSelfieUploaded(true);
+        setCheckInTime(new Date().toISOString());
+      }
+      setSelfieImage(null);
+      setShowSelfieModal(false);
+      setIsUploadingSelfie(false);
+    } catch (err) {
+      console.error('Error uploading selfie:', err);
+      alert(getAttendanceErrorMessage(err, 'Unable to upload your selfie right now. Please try again.'));
+      setIsUploadingSelfie(false);
+    }
   };
 
   const getBreakOptionAvailability = () => {
@@ -3602,7 +3629,7 @@ const getTotalBreakDurationString = () => {
                       {/* Upload Selfie Button */}
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={async () => {
                           if (isCheckInSelfieUploaded && isCheckOutSelfieUploaded) {
                             setShowSelfieModal(true);
                             return;
@@ -3615,33 +3642,79 @@ const getTotalBreakDurationString = () => {
                             setShowLateReasonModal(true);
                             return;
                           }
-                          // Geofence check for uploading new selfie
-                          if (cachedLocation) {
-                            const OFFICE_LAT = 28.62886;
-                            const OFFICE_LNG = 77.38141;
+
+                          const existingBranch = user?.branch && typeof user.branch === 'object' ? user.branch : null;
+                          const existingHasCoords =
+                            existingBranch &&
+                            existingBranch.latitude !== null &&
+                            existingBranch.latitude !== undefined &&
+                            existingBranch.longitude !== null &&
+                            existingBranch.longitude !== undefined &&
+                            Number.isFinite(Number(existingBranch.latitude)) &&
+                            Number.isFinite(Number(existingBranch.longitude));
+
+                          const latestUser = existingHasCoords ? user : (refreshUser ? (await refreshUser()) || user : user);
+                          const userBranch = latestUser?.branch && typeof latestUser.branch === 'object' ? latestUser.branch : null;
+                          if (!userBranch) {
+                            setErrorToast('No branch assigned to your account. Please contact Admin to assign a branch.');
+                            return;
+                          }
+
+                          const hasBranchCoords =
+                            userBranch.latitude !== null &&
+                            userBranch.latitude !== undefined &&
+                            userBranch.longitude !== null &&
+                            userBranch.longitude !== undefined &&
+                            Number.isFinite(Number(userBranch.latitude)) &&
+                            Number.isFinite(Number(userBranch.longitude));
+
+                          if (!hasBranchCoords) {
+                            setErrorToast(`Location coordinates are not configured for ${userBranch.branchName || 'your'} branch. Please contact Admin.`);
+                            return;
+                          }
+
+                          const branchLat = Number(userBranch.latitude);
+                          const branchLng = Number(userBranch.longitude);
+                          const allowedRadius = Number.isFinite(Number(userBranch.radiusMeters)) && Number(userBranch.radiusMeters) >= 10
+                            ? Number(userBranch.radiusMeters)
+                            : 40;
+
+                          const checkSelfieDistance = (loc) => {
                             const R = 6371e3; // Earth radius in meters
-                            const dLat = (OFFICE_LAT - cachedLocation.latitude) * Math.PI / 180;
-                            const dLon = (OFFICE_LNG - cachedLocation.longitude) * Math.PI / 180;
+                            const dLat = (branchLat - loc.latitude) * Math.PI / 180;
+                            const dLon = (branchLng - loc.longitude) * Math.PI / 180;
                             const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-                              Math.cos(cachedLocation.latitude * Math.PI / 180) * Math.cos(OFFICE_LAT * Math.PI / 180) *
+                              Math.cos(loc.latitude * Math.PI / 180) * Math.cos(branchLat * Math.PI / 180) *
                               Math.sin(dLon / 2) * Math.sin(dLon / 2);
                             const distance = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
-                            if (distance > 50) {
-                              setErrorToast(`Selfie upload is only allowed from the office. You are ${Math.round(distance)}m away.`);
+                            if (distance > allowedRadius) {
+                              const targetLabel = userBranch.branchName
+                                ? `${userBranch.branchName} branch${userBranch.branchCode ? ` (${userBranch.branchCode})` : ''}`
+                                : 'assigned branch';
+                              setErrorToast(`Selfie upload is only allowed from your ${targetLabel}. You are ${Math.round(distance)}m away (allowed: ${allowedRadius}m).`);
                               return;
                             }
+
+                            setSelfieImage(null);
+                            if (!isCheckInSelfieUploaded) {
+                              setSelfieType('checkin');
+                            } else {
+                              setSelfieType('checkout');
+                            }
+                            setShowSelfieModal(true);
+                          };
+
+                          const quickLoc = cachedLocationRef.current || cachedLocation;
+                          if (quickLoc) {
+                            checkSelfieDistance(quickLoc);
                           } else {
-                            setErrorToast('Fetching location... Please wait a moment and try again.');
-                            return;
+                            resolveInstantLocation()
+                              .then((freshLoc) => checkSelfieDistance(freshLoc))
+                              .catch(() => {
+                                setErrorToast('Please enable location access to upload your attendance selfie.');
+                              });
                           }
-                          setSelfieImage(null);
-                          if (!isCheckInSelfieUploaded) {
-                            setSelfieType('checkin');
-                          } else {
-                            setSelfieType('checkout');
-                          }
-                          setShowSelfieModal(true);
                         }}
                         className={`employee-topbar-btn employee-topbar-btn-selfie ${
                           (isCheckInSelfieUploaded && isCheckOutSelfieUploaded) ? 'selfie-completed' : 'selfie-pending'

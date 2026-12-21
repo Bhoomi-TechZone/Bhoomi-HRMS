@@ -10,7 +10,9 @@ const auth = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id).populate('role');
+    const user = await User.findById(decoded.id)
+      .populate('role')
+      .populate('branch', 'branchName branchCode latitude longitude radiusMeters city state');
 
     if (!user || !user.isActive) {
       return res.status(401).json({ message: 'User not found or inactive' });

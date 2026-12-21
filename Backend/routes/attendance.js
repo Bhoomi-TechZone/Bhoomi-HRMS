@@ -1085,11 +1085,11 @@ router.get('/', auth, async (req, res) => {
       .select('-editHistory')
       .populate({
         path: 'employee',
-        select: 'firstName lastName employeeId designation shiftStartTime shiftEndTime role',
-        populate: {
-          path: 'role',
-          select: 'name'
-        }
+        select: 'firstName lastName employeeId designation shiftStartTime shiftEndTime role branch',
+        populate: [
+          { path: 'role', select: 'name' },
+          { path: 'branch', select: 'branchName branchCode latitude longitude radiusMeters' }
+        ]
       })
       .populate('updatedBy', 'firstName lastName')
       .sort({ date: -1, loginTime: -1 })
@@ -2621,11 +2621,67 @@ router.get('/monthly-stats', auth, async (req, res) => {
 });
 
 // Mark attendance (automatically called when first goal is created)
-// Office location & geofencing
-const OFFICE_LAT = 28.62886;
-const OFFICE_LNG = 77.38141;
-const CHECKIN_RADIUS_METERS = 40; // allow within 40m of office
-const CHECKOUT_RADIUS_METERS = 40; // allow checkout within 40m of office
+// Dynamic branch-based geofencing
+async function resolveEmployeeGeofence(user) {
+  let branchObj = null;
+  if (user && user.branch) {
+    if (typeof user.branch === 'object' && user.branch.branchName !== undefined) {
+      branchObj = user.branch;
+    } else {
+      const Branch = require('../models/Branch');
+      branchObj = await Branch.findById(user.branch).lean();
+    }
+  }
+
+  if (!branchObj) {
+    return {
+      configured: false,
+      reason: 'No branch assigned to your account. Please contact Admin to assign a branch with location coordinates.',
+      latitude: null,
+      longitude: null,
+      checkinRadiusMeters: null,
+      checkoutRadiusMeters: null,
+      branchLabel: ''
+    };
+  }
+
+  const branchLabel = branchObj.branchName
+    ? `${branchObj.branchName} branch${branchObj.branchCode ? ` (${branchObj.branchCode})` : ''}`
+    : 'assigned branch';
+
+  const hasCustomCoords =
+    branchObj.latitude !== null &&
+    branchObj.latitude !== undefined &&
+    branchObj.longitude !== null &&
+    branchObj.longitude !== undefined &&
+    Number.isFinite(Number(branchObj.latitude)) &&
+    Number.isFinite(Number(branchObj.longitude));
+
+  if (!hasCustomCoords) {
+    return {
+      configured: false,
+      reason: `Location coordinates are not configured for ${branchLabel}. Please contact Admin to set coordinates in Settings > Branch Configuration.`,
+      latitude: null,
+      longitude: null,
+      checkinRadiusMeters: null,
+      checkoutRadiusMeters: null,
+      branchLabel
+    };
+  }
+
+  const parsedRadius = Number(branchObj.radiusMeters);
+  const radiusMeters = Number.isFinite(parsedRadius) && parsedRadius >= 10 ? parsedRadius : 40;
+
+  return {
+    configured: true,
+    reason: '',
+    latitude: Number(branchObj.latitude),
+    longitude: Number(branchObj.longitude),
+    checkinRadiusMeters: radiusMeters,
+    checkoutRadiusMeters: radiusMeters,
+    branchLabel
+  };
+}
 
 function getDistanceMeters(lat1, lng1, lat2, lng2) {
   const R = 6371000; // Earth radius in metres
@@ -2665,21 +2721,26 @@ router.post('/mark', auth, async (req, res) => {
       });
     }
 
-    // Geofence: require location and check distance from office
+    // Geofence: require location and check distance against employee's assigned branch coordinates & radius
     if (!location || !location.latitude || !location.longitude) {
       return res.status(403).json({ message: 'Location is required to check in. Please enable location access.' });
+    }
+
+    const geofence = await resolveEmployeeGeofence(req.user);
+    if (!geofence.configured) {
+      return res.status(403).json({ message: geofence.reason });
     }
 
     const distance = getDistanceMeters(
       parseFloat(location.latitude),
       parseFloat(location.longitude),
-      OFFICE_LAT,
-      OFFICE_LNG
+      geofence.latitude,
+      geofence.longitude
     );
 
-    if (distance > CHECKIN_RADIUS_METERS) {
+    if (distance > geofence.checkinRadiusMeters) {
       return res.status(403).json({
-        message: `Check-in is only allowed from the office. You are ${Math.round(distance)} m away (allowed: ${CHECKIN_RADIUS_METERS} m).`
+        message: `Check-in is only allowed from your ${geofence.branchLabel}. You are ${Math.round(distance)} m away (allowed: ${geofence.checkinRadiusMeters} m).`
       });
     }
 
@@ -2907,21 +2968,26 @@ router.post('/checkout', auth, async (req, res) => {
   try {
     const { location } = req.body;
 
-    // Geofence: require location and check distance from office
+    // Geofence: require location and check distance against employee's assigned branch coordinates & radius
     if (!location || !location.latitude || !location.longitude) {
       return res.status(403).json({ message: 'Location is required to check out. Please enable location access.' });
+    }
+
+    const geofence = await resolveEmployeeGeofence(req.user);
+    if (!geofence.configured) {
+      return res.status(403).json({ message: geofence.reason });
     }
 
     const distance = getDistanceMeters(
       parseFloat(location.latitude),
       parseFloat(location.longitude),
-      OFFICE_LAT,
-      OFFICE_LNG
+      geofence.latitude,
+      geofence.longitude
     );
 
-    if (distance > CHECKOUT_RADIUS_METERS) {
+    if (distance > geofence.checkoutRadiusMeters) {
       return res.status(403).json({
-        message: `Check-out is only allowed from the office. You are ${Math.round(distance)} m away (allowed: ${CHECKOUT_RADIUS_METERS} m).`
+        message: `Check-out is only allowed from your ${geofence.branchLabel}. You are ${Math.round(distance)} m away (allowed: ${geofence.checkoutRadiusMeters} m).`
       });
     }
     const shiftInfo = getCurrentShiftInfo(req.user);
@@ -3123,7 +3189,8 @@ router.put('/update-status', auth, async (req, res) => {
       console.log(`[Update Attendance] No existing record found, creating new one`);
 
       const User = require('../models/User');
-      const emp = await User.findById(employeeId);
+      const emp = await User.findById(employeeId).populate('branch', 'branchName branchCode latitude longitude radiusMeters');
+      const empGeofence = await resolveEmployeeGeofence(emp);
 
       const attendanceData = {
         employee: employeeId,
@@ -3133,11 +3200,15 @@ router.put('/update-status', auth, async (req, res) => {
         shiftEndTime: emp?.shiftEndTime || '06:00 PM',
         status: status || 'present',
         editReason: editReason || null,
-        location: {
-          latitude: OFFICE_LAT,
-          longitude: OFFICE_LNG,
-          address: 'Office'
-        }
+        location: empGeofence.configured
+          ? {
+              latitude: empGeofence.latitude,
+              longitude: empGeofence.longitude,
+              address: emp?.branch?.branchName ? `${emp.branch.branchName} Office` : 'Office'
+            }
+          : {
+              address: emp?.branch?.branchName ? `${emp.branch.branchName} Office` : 'Office (HR Marked)'
+            }
       };
 
       if (loginTime) {
@@ -3250,13 +3321,18 @@ router.put('/update-status', auth, async (req, res) => {
       }
       updateData.updatedBy = req.user._id;
 
-      // Auto-populate location with office location if missing or not set
+      // Auto-populate location with employee's branch location if configured and missing
       if (!attendance.location || (!attendance.location.latitude && !attendance.location.longitude)) {
-        updateData.location = {
-          latitude: OFFICE_LAT,
-          longitude: OFFICE_LNG,
-          address: 'Office'
-        };
+        const User = require('../models/User');
+        const empForGeo = await User.findById(attendance.employee).populate('branch', 'branchName branchCode latitude longitude radiusMeters');
+        const empGeofence = await resolveEmployeeGeofence(empForGeo);
+        if (empGeofence.configured) {
+          updateData.location = {
+            latitude: empGeofence.latitude,
+            longitude: empGeofence.longitude,
+            address: empForGeo?.branch?.branchName ? `${empForGeo.branch.branchName} Office` : 'Office'
+          };
+        }
       }
 
       // Determine final login and logout for calculation
@@ -4423,17 +4499,22 @@ router.post('/upload-selfie', auth, async (req, res) => {
       return res.status(403).json({ message: 'Location is required to upload a selfie. Please enable location access.' });
     }
 
+    const geofence = await resolveEmployeeGeofence(req.user);
+    if (!geofence.configured) {
+      return res.status(403).json({ message: geofence.reason });
+    }
+
     const distance = getDistanceMeters(
       parseFloat(location.latitude),
       parseFloat(location.longitude),
-      OFFICE_LAT,
-      OFFICE_LNG
+      geofence.latitude,
+      geofence.longitude
     );
 
-    const allowedRadius = type === 'checkout' ? CHECKOUT_RADIUS_METERS : CHECKIN_RADIUS_METERS;
+    const allowedRadius = type === 'checkout' ? geofence.checkoutRadiusMeters : geofence.checkinRadiusMeters;
     if (distance > allowedRadius) {
       return res.status(403).json({
-        message: `Selfie upload is only allowed near the office. You are ${Math.round(distance)} m away (allowed: ${allowedRadius} m).`
+        message: `Selfie upload is only allowed near your ${geofence.branchLabel}. You are ${Math.round(distance)} m away (allowed: ${allowedRadius} m).`
       });
     }
 

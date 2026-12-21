@@ -124,12 +124,13 @@ function Employees() {
   const canUpdateEmployee = hasPermission?.('employees', 'update');
   const canDeleteEmployee = hasPermission?.('employees', 'delete');
 
-  const [{ search: initialSearch, role: filterRole, dept: filterDepartment, status: filterStatus, filter: quickFilter, page: currentPage }, setQueryState] = useContextualQueryState({
+  const [{ search: initialSearch, role: filterRole, dept: filterDepartment, branch: filterBranch, status: filterStatus, filter: quickFilter, page: currentPage }, setQueryState] = useContextualQueryState({
     ref: 'sidebar',
     tab: 'all',
     status: 'active',
     role: '',
     dept: '',
+    branch: '',
     filter: 'all',
     search: '',
     page: 1,
@@ -139,12 +140,15 @@ function Employees() {
 
   const setFilterRole = useCallback((role) => setQueryState({ role, page: 1 }), [setQueryState]);
   const setFilterDepartment = useCallback((dept) => setQueryState({ dept, page: 1 }), [setQueryState]);
+  const setFilterBranch = useCallback((branch) => setQueryState({ branch, page: 1 }), [setQueryState]);
   const setFilterStatus = useCallback((status) => setQueryState({ status, page: 1 }), [setQueryState]);
   const setQuickFilter = useCallback((filter) => setQueryState({ filter, page: 1 }), [setQueryState]);
   const setCurrentPage = useCallback((page) => setQueryState((prev) => ({ page: typeof page === 'function' ? page(prev.page || 1) : page })), [setQueryState]);
 
   const [employees, setEmployees] = useState([]);
   const [roles, setRoles] = useState([]);
+  const [branches, setBranches] = useState([]);
+  const [branchesLoading, setBranchesLoading] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
   const [selectedEmployeeForPassword, setSelectedEmployeeForPassword] = useState(null);
@@ -216,11 +220,17 @@ function Employees() {
   const [showAddGenderDd, setShowAddGenderDd] = useState(false);
   const [showEditGenderDd, setShowEditGenderDd] = useState(false);
   const [showDeptFilterDd, setShowDeptFilterDd] = useState(false);
+  const [showBranchFilterDd, setShowBranchFilterDd] = useState(false);
   const [showStatusFilterDd, setShowStatusFilterDd] = useState(false);
+  const [showAddBranchDd, setShowAddBranchDd] = useState(false);
+  const [showEditBranchDd, setShowEditBranchDd] = useState(false);
   const [deptSearch, setDeptSearch] = useState("");
   const [desigSearch, setDesigSearch] = useState("");
   const [roleFilterSearch, setRoleFilterSearch] = useState("");
   const [deptFilterSearch, setDeptFilterSearch] = useState("");
+  const [branchFilterSearch, setBranchFilterSearch] = useState("");
+  const [branchSearch, setBranchSearch] = useState("");
+  const [editBranchSearch, setEditBranchSearch] = useState("");
   const [hoveredDeptItem, setHoveredDeptItem] = useState(null);
   const [hoveredDesigItem, setHoveredDesigItem] = useState(null);
 
@@ -316,6 +326,7 @@ function Employees() {
     lastName: "",
     employeeId: "",
     role: "",
+    branch: "",
     department: "",
     designation: "",
     phone: "",
@@ -402,9 +413,45 @@ function Employees() {
   useEffect(() => {
     fetchEmployees();
     fetchRoles();
-    fetchStats();
+    fetchBranches();
     fetchShiftConfigs();
     fetchAttendanceConfig();
+  }, []);
+
+  useEffect(() => {
+    if (canReadEmployee) {
+      fetchStats(filterBranch);
+    }
+  }, [filterBranch, canReadEmployee]);
+
+  // Refetch branches when user/permissions hydrate, modals open, or branches change elsewhere
+  useEffect(() => {
+    if (user && (canReadEmployee || canCreateEmployee || canUpdateEmployee || isAdmin)) {
+      fetchBranches();
+    }
+  }, [user, canReadEmployee, canCreateEmployee, canUpdateEmployee, isAdmin]);
+
+  useEffect(() => {
+    if (showModal || showEditModal) {
+      fetchBranches();
+    }
+  }, [showModal, showEditModal]);
+
+  useEffect(() => {
+    const handleBranchesUpdated = () => {
+      fetchBranches();
+    };
+    const handleStorageUpdate = (evt) => {
+      if (evt.key === 'branchesUpdatedAt') {
+        fetchBranches();
+      }
+    };
+    window.addEventListener('branches:updated', handleBranchesUpdated);
+    window.addEventListener('storage', handleStorageUpdate);
+    return () => {
+      window.removeEventListener('branches:updated', handleBranchesUpdated);
+      window.removeEventListener('storage', handleStorageUpdate);
+    };
   }, []);
 
   // OPTIMIZATION: Refetch employees when status filter changes
@@ -446,7 +493,7 @@ function Employees() {
   }, [showViewModal, selectedEmployee]);
 
   useEffect(() => {
-    if (!openMenuId && !showDeptDd && !showDesigDd && !showRoleFilterDd && !showDeptFilterDd && !showShiftConfigModal && !showAddRoleDd && !showEditRoleDd && !showAddShiftDd && !showEditShiftDd) return;
+    if (!openMenuId && !showDeptDd && !showDesigDd && !showRoleFilterDd && !showDeptFilterDd && !showBranchFilterDd && !showShiftConfigModal && !showAddRoleDd && !showEditRoleDd && !showAddShiftDd && !showEditShiftDd && !showAddBranchDd && !showEditBranchDd) return;
     const close = (e) => {
       // Don't close if clicking on the shift config button or its children
       if (e.target.closest('[data-shift-config-button]') || e.target.closest('[data-shift-config-panel]')) {
@@ -465,16 +512,19 @@ function Employees() {
       setShowAddGenderDd(false);
       setShowEditGenderDd(false);
       setShowDeptFilterDd(false);
+      setShowBranchFilterDd(false);
+      setShowAddBranchDd(false);
+      setShowEditBranchDd(false);
       setShowStatusFilterDd(false);
       setShowShiftConfigModal(false);
     };
     document.addEventListener('click', close);
     return () => document.removeEventListener('click', close);
-  }, [openMenuId, showDeptDd, showDesigDd, showRoleFilterDd, showDeptFilterDd, showStatusFilterDd, showShiftConfigModal, showAddRoleDd, showEditRoleDd, showAddShiftDd, showEditShiftDd, showAddManagerDd, showEditManagerDd, showAddGenderDd, showEditGenderDd]);
+  }, [openMenuId, showDeptDd, showDesigDd, showRoleFilterDd, showDeptFilterDd, showBranchFilterDd, showStatusFilterDd, showShiftConfigModal, showAddRoleDd, showEditRoleDd, showAddShiftDd, showEditShiftDd, showAddManagerDd, showEditManagerDd, showAddGenderDd, showEditGenderDd, showAddBranchDd, showEditBranchDd]);
 
   const handleOverlayClick = (e, closeFn) => {
     if (e.target === e.currentTarget) {
-      const isAnyDropdownOpen = showDeptDd || showDesigDd || showRoleFilterDd || showDeptFilterDd || showAddRoleDd || showEditRoleDd || showAddShiftDd || showEditShiftDd || showAddManagerDd || showEditManagerDd || showAddGenderDd || showEditGenderDd || showStatusFilterDd || openMenuId;
+      const isAnyDropdownOpen = showDeptDd || showDesigDd || showRoleFilterDd || showDeptFilterDd || showBranchFilterDd || showAddRoleDd || showEditRoleDd || showAddShiftDd || showEditShiftDd || showAddManagerDd || showEditManagerDd || showAddGenderDd || showEditGenderDd || showAddBranchDd || showEditBranchDd || showStatusFilterDd || openMenuId;
       if (isAnyDropdownOpen) {
         return;
       }
@@ -482,9 +532,10 @@ function Employees() {
     }
   };
 
-  const fetchStats = async () => {
+  const fetchStats = async (branchId = filterBranch) => {
     try {
-      const response = await api.get("/employees/stats");
+      const params = branchId ? { branch: branchId } : {};
+      const response = await api.get("/employees/stats", { params });
       setStats(response.data);
     } catch (error) {
       console.error("Error fetching stats:", error);
@@ -712,11 +763,52 @@ function Employees() {
     }
   };
 
+  const fetchBranches = async () => {
+    if (!user) return;
+    setBranchesLoading(true);
+    try {
+      const response = await api.get("/branches");
+      if (Array.isArray(response.data)) {
+        setBranches(response.data);
+      } else {
+        setBranches([]);
+      }
+    } catch (error) {
+      console.warn("Error fetching branches:", error?.response?.data?.message || error.message);
+    } finally {
+      setBranchesLoading(false);
+    }
+  };
+
+  const getEmployeeBranchId = useCallback((emp) => {
+    if (!emp || !emp.branch) return "";
+    if (typeof emp.branch === 'object' && emp.branch !== null) {
+      return emp.branch._id || "";
+    }
+    return String(emp.branch || "");
+  }, []);
+
+  const getEmployeeBranchLabel = useCallback((emp, fallback = "—") => {
+    if (!emp || !emp.branch) return fallback;
+    if (typeof emp.branch === 'object' && emp.branch !== null) {
+      const bName = emp.branch.branchName || '';
+      const bCode = emp.branch.branchCode || '';
+      return bName ? (bCode ? `${bName} (${bCode})` : bName) : fallback;
+    }
+    const found = branches.find((b) => b._id === emp.branch);
+    if (!found) return fallback;
+    return found.branchCode ? `${found.branchName} (${found.branchCode})` : found.branchName;
+  }, [branches]);
+
   const nextStep = (e) => {
     if (e) e.preventDefault();
     if (formStep === 1) {
       if (!formData.firstName || !formData.email || !formData.password || !formData.employeeId || !formData.role || !formData.department || !formData.designation || !formData.phone || !formData.gender) {
         alert("Please fill all required fields in Basic Information.");
+        return;
+      }
+      if (!formData.branch) {
+        alert("Please select a Branch.");
         return;
       }
       if (existingEmpForAddId) {
@@ -791,6 +883,7 @@ function Employees() {
       
       // Refetch employees to get updated initialPassword
       fetchEmployees();
+      fetchStats(filterBranch);
       
       showMailToast('success', res.data?.message || `Login credentials sent to ${credEmail.trim()}`);
     } catch (error) {
@@ -805,6 +898,10 @@ function Employees() {
     if (isSubmitting) return;
     if (existingEmpForAddId) {
       alert(`Employee ID ${formData.employeeId} is already assigned to another employee. Please enter a unique Employee ID.`);
+      return;
+    }
+    if (!formData.branch) {
+      alert("Please select a Branch.");
       return;
     }
     if (!formData.shiftType) {
@@ -858,6 +955,7 @@ function Employees() {
         lastName: "",
         employeeId: "",
         role: "",
+        branch: "",
         department: "",
         designation: "",
         phone: "",
@@ -900,6 +998,7 @@ function Employees() {
         otherDocs: null
       });
       fetchEmployees();
+      fetchStats(filterBranch);
       if (sendCredentialsFlag) {
         if (createRes?.data?.emailSent) {
           showMailToast('success', `Employee added & login credentials sent to ${createRes.data.emailRecipient}`);
@@ -924,6 +1023,7 @@ function Employees() {
     try {
       await api.delete(`/employees/${id}`);
       fetchEmployees();
+      fetchStats(filterBranch);
     } catch (error) {
       alert(error.response?.data?.message || 'Error deleting employee');
     }
@@ -956,6 +1056,7 @@ function Employees() {
       await api.put(`/employees/${id}`, { isActive: true });
       alert('Employee activated successfully. They can now login to the system.');
       fetchEmployees();
+      fetchStats(filterBranch);
     } catch (error) {
       alert(error.response?.data?.message || 'Error activating employee. Please try again.');
     }
@@ -982,6 +1083,7 @@ function Employees() {
       alert('Employee deactivated successfully. They can no longer login to the system.');
       setShowDeactivateModal(false);
       fetchEmployees();
+      fetchStats(filterBranch);
     } catch (error) {
       alert(error.response?.data?.message || 'Error deactivating employee. Please try again.');
     } finally {
@@ -1046,6 +1148,7 @@ function Employees() {
       email: employee.email || "",
       employeeId: employee.employeeId || "",
       role: employee.role?._id || "",
+      branch: employee.branch?._id || (typeof employee.branch === 'string' ? employee.branch : ""),
       department: employee.department || "",
       designation: employee.designation || "",
       phone: employee.phone || "",
@@ -1140,6 +1243,7 @@ function Employees() {
       
       // Refetch employees to get updated initialPassword
       fetchEmployees();
+      fetchStats(filterBranch);
       
       alert("Password changed successfully!");
     } catch (error) {
@@ -1150,6 +1254,10 @@ function Employees() {
   // Submit edit form
   const handleEditSubmit = async (e) => {
     e.preventDefault();
+    if (!editFormData.branch) {
+      alert("Please select a Branch.");
+      return;
+    }
     if (!editFormData.shiftType) {
       alert("Please select a Shift Type.");
       return;
@@ -1186,6 +1294,7 @@ function Employees() {
       setShowEditModal(false);
       setSelectedEmployee(null);
       fetchEmployees();
+      fetchStats(filterBranch);
       alert("Employee updated successfully!");
     } catch (error) {
       alert(error.response?.data?.message || "Error updating employee");
@@ -1579,6 +1688,10 @@ function Employees() {
     const roleMatch = !filterRole || employee.role?._id === filterRole;
     const deptMatch =
       !filterDepartment || employee.department === filterDepartment;
+    const empBranchId = getEmployeeBranchId(employee);
+    const branchMatch = !filterBranch || (
+      filterBranch === 'unassigned' ? !empBranchId : empBranchId === filterBranch
+    );
 
     const query = (searchTerm || '').trim().toLowerCase();
     const fullName = `${employee.firstName || ''} ${employee.lastName || ''}`.trim().toLowerCase();
@@ -1590,6 +1703,7 @@ function Employees() {
     const dept = String(employee.department || '').toLowerCase();
     const desig = String(employee.designation || '').toLowerCase();
     const roleName = String(employee.role?.name || '').toLowerCase();
+    const branchStr = getEmployeeBranchLabel(employee, '').toLowerCase();
 
     const nameMatch =
       !query ||
@@ -1601,7 +1715,8 @@ function Employees() {
       phone.includes(query) ||
       dept.includes(query) ||
       desig.includes(query) ||
-      roleName.includes(query);
+      roleName.includes(query) ||
+      branchStr.includes(query);
 
     const statusMatch = !filterStatus || (
       filterStatus === "active" ? employee.isActive : !employee.isActive
@@ -1622,7 +1737,7 @@ function Employees() {
       quickMatch = joinDate >= thirtyDaysAgo;
     }
 
-    return roleMatch && deptMatch && nameMatch && statusMatch && quickMatch;
+    return roleMatch && deptMatch && branchMatch && nameMatch && statusMatch && quickMatch;
   });
 
   const totalPages = Math.ceil(filteredEmployees.length / ITEMS_PER_PAGE);
@@ -1637,6 +1752,7 @@ function Employees() {
       status: filterStatus || 'all',
       role: filterRole || '',
       department: filterDepartment || '',
+      branch: filterBranch || '',
       search: searchTerm || '',
       quickFilter: quickFilter || ''
     };
@@ -1647,6 +1763,14 @@ function Employees() {
     if (filterStatus === 'active') parts.push('Active');
     else if (filterStatus === 'inactive') parts.push('Inactive');
 
+    if (filterBranch === 'unassigned') {
+      parts.push('Unassigned_Branch');
+    } else if (filterBranch) {
+      const matchedBranch = branches.find((b) => b._id === filterBranch);
+      if (matchedBranch?.branchName) {
+        parts.push(matchedBranch.branchName.replace(/[^a-zA-Z0-9]/g, '_'));
+      }
+    }
     if (filterDepartment) parts.push(filterDepartment.replace(/[^a-zA-Z0-9]/g, '_'));
     if (filterRole) {
       const matchedRole = roles.find((r) => r._id === filterRole);
@@ -1722,6 +1846,7 @@ function Employees() {
           'Full Name': `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || 'N/A',
           'Login Email': emp.email || 'N/A',
           'Role': roleName,
+          'Branch': getEmployeeBranchLabel(emp, 'N/A'),
           'Department': emp.department || 'N/A',
           'Designation': emp.designation || 'N/A',
           'Primary Phone Number': emp.phone || emp.contactNumber || 'N/A',
@@ -1770,6 +1895,7 @@ function Employees() {
         { wch: 24 }, // Full Name
         { wch: 30 }, // Login Email
         { wch: 20 }, // Role
+        { wch: 28 }, // Branch
         { wch: 20 }, // Department
         { wch: 22 }, // Designation
         { wch: 18 }, // Primary Phone Number
@@ -1853,7 +1979,13 @@ function Employees() {
 
       const formatDocVal = (docPath) => (docPath && String(docPath).trim().length > 0 ? '✓ Uploaded' : '✗ Pending');
 
-      const filterLabel = filterStatus === 'active' ? 'Active Employees' : (filterStatus === 'inactive' ? 'Inactive Employees' : 'All Employees');
+      const branchFilterLabel = filterBranch === 'unassigned'
+        ? 'Unassigned Branch'
+        : (filterBranch ? (branches.find((b) => b._id === filterBranch)?.branchName || 'Selected Branch') : '');
+      const filterLabel = [
+        filterStatus === 'active' ? 'Active Employees' : (filterStatus === 'inactive' ? 'Inactive Employees' : 'All Employees'),
+        branchFilterLabel ? `Branch: ${branchFilterLabel}` : ''
+      ].filter(Boolean).join(' · ');
 
       // Top Header Banner
       pdf.setFillColor(20, 83, 45); // Deep green #14532d
@@ -2006,9 +2138,12 @@ function Employees() {
             ],
             [
               { content: `Department:\n${emp.department || 'N/A'}` },
+              { content: `Branch:\n${getEmployeeBranchLabel(emp, 'N/A')}` },
               { content: `Designation:\n${emp.designation || 'N/A'}` },
               { content: `Assign Manager:\n${managerName}` },
-              { content: `Permanent Address:\n${emp.permanentAddress || 'N/A'}` },
+            ],
+            [
+              { content: `Permanent Address:\n${emp.permanentAddress || 'N/A'}`, colSpan: 4 },
             ],
             [
               { content: `Shift Type:\n${emp.shiftType ? emp.shiftType.toUpperCase() : 'N/A'}` },
@@ -3198,7 +3333,7 @@ function Employees() {
           {/* Role Filter - Custom Dropdown */}
           <div style={{ position: 'relative' }}>
             <button
-              onClick={(e) => { e.stopPropagation(); setShowRoleFilterDd(!showRoleFilterDd); setShowDeptFilterDd(false); }}
+              onClick={(e) => { e.stopPropagation(); setShowRoleFilterDd(!showRoleFilterDd); setShowDeptFilterDd(false); setShowBranchFilterDd(false); setShowStatusFilterDd(false); }}
               style={{
                 display: 'flex', alignItems: 'center', gap: '8px',
                 padding: '9px 16px', border: 'none', borderRadius: '999px',
@@ -3272,7 +3407,7 @@ function Employees() {
           {/* Department Filter - Custom Dropdown */}
           <div style={{ position: 'relative' }}>
             <button
-              onClick={(e) => { e.stopPropagation(); setShowDeptFilterDd(!showDeptFilterDd); setShowRoleFilterDd(false); }}
+              onClick={(e) => { e.stopPropagation(); setShowDeptFilterDd(!showDeptFilterDd); setShowRoleFilterDd(false); setShowBranchFilterDd(false); setShowStatusFilterDd(false); }}
               style={{
                 display: 'flex', alignItems: 'center', gap: '8px',
                 padding: '9px 16px', border: 'none', borderRadius: '999px',
@@ -3343,10 +3478,119 @@ function Employees() {
             )}
           </div>
 
+          {/* Branch Filter - Custom Dropdown */}
+          <div style={{ position: 'relative' }}>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!showBranchFilterDd) fetchBranches();
+                setShowBranchFilterDd(!showBranchFilterDd);
+                setShowDeptFilterDd(false);
+                setShowRoleFilterDd(false);
+                setShowStatusFilterDd(false);
+              }}
+              style={{
+                display: 'flex', alignItems: 'center', gap: '8px',
+                padding: '9px 16px', borderRadius: '999px',
+                fontSize: '13px', fontWeight: '500', cursor: 'pointer',
+                background: showBranchFilterDd ? '#f0fdf4' : '#ffffff',
+                color: filterBranch ? '#15803d' : '#475569', outline: 'none',
+                border: filterBranch ? '1px solid #86efac' : '1px solid #e2e8f0',
+                fontFamily: "'Inter', sans-serif",
+                transition: 'all 0.25s ease'
+              }}
+              onMouseEnter={(e) => e.currentTarget.style.borderColor = '#cbd5e1'}
+              onMouseLeave={(e) => e.currentTarget.style.borderColor = (showBranchFilterDd || filterBranch) ? '#16a34a' : '#e2e8f0'}
+            >
+              <span>
+                {filterBranch === ""
+                  ? "All Branches"
+                  : filterBranch === "unassigned"
+                    ? "Unassigned Branch"
+                    : (() => {
+                        const matched = branches.find((b) => b._id === filterBranch);
+                        return matched ? (matched.branchCode ? `${matched.branchName} (${matched.branchCode})` : matched.branchName) : "All Branches";
+                      })()}
+              </span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ transition: 'transform 0.2s', transform: showBranchFilterDd ? 'rotate(180deg)' : 'none' }}>
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </button>
+
+            {showBranchFilterDd && (
+              <div onClick={e => e.stopPropagation()} style={{
+                position: 'absolute', top: 'calc(100% + 8px)', left: 0,
+                background: '#ffffff', borderRadius: '16px',
+                boxShadow: '0 10px 30px rgba(0,0,0,0.12)', zIndex: 300,
+                width: '320px', maxWidth: 'calc(100vw - 40px)', padding: '12px', overflow: 'hidden',
+                animation: 'empDdIn 0.2s ease'
+              }}>
+                <div style={{ marginBottom: '10px' }}>
+                  <input
+                    type="text"
+                    placeholder="Search branches..."
+                    value={branchFilterSearch}
+                    onChange={(e) => setBranchFilterSearch(e.target.value)}
+                    style={{
+                      width: '100%', padding: '8px 12px', border: '1px solid #f1f5f9',
+                      borderRadius: '10px', fontSize: '12px', background: '#f8fafc',
+                      outline: 'none', fontFamily: "'Inter', sans-serif"
+                    }}
+                  />
+                </div>
+                <div style={{ maxHeight: '220px', overflowY: 'auto' }} className="emp-modal-scroll">
+                  <div
+                    className="proj-dd-option"
+                    onClick={() => { setFilterBranch(''); setShowBranchFilterDd(false); setBranchFilterSearch(''); }}
+                    style={{
+                      padding: '8px 12px', borderRadius: '8px', fontSize: '13px',
+                      fontWeight: filterBranch === "" ? '600' : '400',
+                      cursor: 'pointer', color: filterBranch === "" ? '#15803d' : '#1e293b',
+                      background: filterBranch === "" ? '#dcfce7' : 'transparent',
+                      marginBottom: '4px', fontFamily: "'Inter', sans-serif"
+                    }}
+                  >All Branches</div>
+                  <div
+                    className="proj-dd-option"
+                    onClick={() => { setFilterBranch('unassigned'); setShowBranchFilterDd(false); setBranchFilterSearch(''); }}
+                    style={{
+                      padding: '8px 12px', borderRadius: '8px', fontSize: '13px',
+                      fontWeight: filterBranch === "unassigned" ? '600' : '400',
+                      cursor: 'pointer', color: filterBranch === "unassigned" ? '#15803d' : '#1e293b',
+                      background: filterBranch === "unassigned" ? '#dcfce7' : 'transparent',
+                      marginBottom: '4px', fontFamily: "'Inter', sans-serif"
+                    }}
+                  >Unassigned / No Branch</div>
+                  {branches
+                    .filter((b) => `${b.branchName} ${b.branchCode} ${b.city}`.toLowerCase().includes(branchFilterSearch.toLowerCase()))
+                    .map((b) => (
+                      <div
+                        key={b._id}
+                        className="proj-dd-option"
+                        onClick={() => { setFilterBranch(b._id); setShowBranchFilterDd(false); setBranchFilterSearch(''); }}
+                        style={{
+                          padding: '8px 12px', borderRadius: '8px', fontSize: '13px',
+                          fontWeight: filterBranch === b._id ? '600' : '400',
+                          cursor: 'pointer', color: filterBranch === b._id ? '#15803d' : '#1e293b',
+                          background: filterBranch === b._id ? '#dcfce7' : 'transparent',
+                          marginBottom: '4px', fontFamily: "'Inter', sans-serif"
+                        }}
+                      >
+                        <div>{b.branchName}</div>
+                        <div style={{ fontSize: '11px', color: '#64748b' }}>
+                          {[b.branchCode, b.city].filter(Boolean).join(' • ')}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Status Filter - Custom Dropdown */}
           <div style={{ position: 'relative' }}>
             <button
-              onClick={(e) => { e.stopPropagation(); setShowStatusFilterDd(!showStatusFilterDd); setShowDeptFilterDd(false); setShowRoleFilterDd(false); }}
+              onClick={(e) => { e.stopPropagation(); setShowStatusFilterDd(!showStatusFilterDd); setShowDeptFilterDd(false); setShowRoleFilterDd(false); setShowBranchFilterDd(false); }}
               style={{
                 display: 'flex', alignItems: 'center', gap: '8px',
                 padding: '9px 16px', border: 'none', borderRadius: '999px',
@@ -3465,6 +3709,7 @@ function Employees() {
                   lastName: "",
                   employeeId: nextId,
                   role: "",
+                  branch: "",
                   department: "",
                   designation: "",
                   phone: "",
@@ -3556,6 +3801,7 @@ function Employees() {
                 <th style={{ color: "#64748b", fontWeight: "600", padding: "9px 12px", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.6px", borderBottom: "none", fontFamily: "'Inter', sans-serif", textAlign: "center", verticalAlign: "middle", maxWidth: "200px" }}>Email</th>
                 <th style={{ color: "#64748b", fontWeight: "600", padding: "9px 12px", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.6px", borderBottom: "none", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>Role</th>
                 <th style={{ color: "#64748b", fontWeight: "600", padding: "9px 12px", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.6px", borderBottom: "none", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>Department</th>
+                <th style={{ color: "#64748b", fontWeight: "600", padding: "9px 12px", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.6px", borderBottom: "none", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>Branch</th>
                 <th style={{ color: "#64748b", fontWeight: "600", padding: "9px 12px", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.6px", borderBottom: "none", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>Shift</th>
                 <th style={{ color: "#64748b", fontWeight: "600", padding: "9px 12px", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.6px", borderBottom: "none", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>Shift Time</th>
                 <th style={{ color: "#64748b", fontWeight: "600", padding: "9px 12px", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.6px", borderBottom: "none", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>Status</th>
@@ -3616,6 +3862,23 @@ function Employees() {
                     </span>
                   </td>
                   <td style={{ padding: "7px 12px", fontSize: "12px", color: "#475569", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>{employee.department || "—"}</td>
+                  <td style={{ padding: "7px 12px", fontSize: "12px", color: "#475569", fontFamily: "'Inter', sans-serif", textAlign: "center" }}>
+                    {getEmployeeBranchId(employee) ? (
+                      <span style={{
+                        background: "#f0fdf4",
+                        color: "#15803d",
+                        border: "1px solid #bbf7d0",
+                        padding: "3px 10px",
+                        borderRadius: "999px",
+                        fontSize: "11px",
+                        fontWeight: "600",
+                        display: "inline-block",
+                        whiteSpace: "nowrap"
+                      }}>
+                        {getEmployeeBranchLabel(employee)}
+                      </span>
+                    ) : "—"}
+                  </td>
                   <td style={{ padding: "7px 12px", textAlign: "center" }}>
                     <span style={{
                       background: (() => {
@@ -3743,7 +4006,7 @@ function Employees() {
               ))}
               {paginatedEmployees.length === 0 && (
                 <tr>
-                  <td colSpan={10} style={{
+                  <td colSpan={11} style={{
                     padding: "60px 20px",
                     textAlign: "center",
                     color: "#94a3b8",
@@ -4777,7 +5040,99 @@ function Employees() {
                           </div>
                         )}
                       </div>
-                      <div className="emp-field"></div>
+                      <div className="emp-field">
+                        <label className="emp-lbl">Branch<span className="emp-req">*</span></label>
+                        <div style={{ position: 'relative' }}>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (!showAddBranchDd) fetchBranches();
+                              setShowAddBranchDd(!showAddBranchDd);
+                              setShowAddRoleDd(false);
+                              setShowAddManagerDd(false);
+                            }}
+                            style={{
+                              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                              width: '100%', padding: '10px 12px', border: '1px solid #e2e8f0', borderRadius: '8px',
+                              fontSize: '13px', fontWeight: '400', cursor: 'pointer',
+                              background: showAddBranchDd ? '#f8fafc' : '#ffffff',
+                              color: formData.branch ? '#0f172a' : '#9ca3af', outline: 'none',
+                              fontFamily: "'Inter', sans-serif",
+                              transition: 'all 0.2s'
+                            }}
+                            onMouseEnter={(e) => e.currentTarget.style.borderColor = '#cbd5e1'}
+                            onMouseLeave={(e) => e.currentTarget.style.borderColor = showAddBranchDd ? '#3b82f6' : '#e2e8f0'}
+                          >
+                            <span>
+                              {formData.branch
+                                ? (() => {
+                                    const b = branches.find((br) => br._id === formData.branch);
+                                    return b ? `${b.branchName} (${b.branchCode})` : 'Select Branch';
+                                  })()
+                                : 'Select Branch'}
+                            </span>
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ transition: 'transform 0.2s', transform: showAddBranchDd ? 'rotate(180deg)' : 'none' }}>
+                              <polyline points="6 9 12 15 18 9" />
+                            </svg>
+                          </button>
+
+                          {showAddBranchDd && (
+                            <div onClick={e => e.stopPropagation()} style={{
+                              position: 'absolute', top: 'calc(100% + 8px)', left: 0, right: 0,
+                              background: '#ffffff', borderRadius: '12px',
+                              boxShadow: '0 10px 30px rgba(0,0,0,0.12)', zIndex: 300,
+                              maxHeight: '220px', padding: '8px', overflow: 'hidden',
+                              animation: 'empDdIn 0.2s ease', border: '1px solid #e2e8f0'
+                            }}>
+                              <div style={{ marginBottom: '8px' }}>
+                                <input
+                                  type="text"
+                                  placeholder="Search branches..."
+                                  value={branchSearch}
+                                  onChange={(e) => setBranchSearch(e.target.value)}
+                                  style={{
+                                    width: '100%', padding: '6px 10px', border: '1px solid #f1f5f9',
+                                    borderRadius: '6px', fontSize: '12px', background: '#f8fafc',
+                                    outline: 'none', fontFamily: "'Inter', sans-serif"
+                                  }}
+                                />
+                              </div>
+                              <div style={{ maxHeight: '150px', overflowY: 'auto' }} className="emp-modal-scroll">
+                                {branchesLoading && branches.length === 0 ? (
+                                  <div style={{ padding: '10px', fontSize: '12px', color: '#64748b', textAlign: 'center' }}>
+                                    Loading branches...
+                                  </div>
+                                ) : branches.length === 0 ? (
+                                  <div style={{ padding: '8px 10px', fontSize: '12px', color: '#64748b', fontStyle: 'italic', textAlign: 'center' }}>
+                                    No branches found. Create branches in Administration &gt; Branch.
+                                  </div>
+                                ) : (
+                                  branches
+                                    .filter((b) => `${b.branchName} ${b.branchCode} ${b.city}`.toLowerCase().includes(branchSearch.toLowerCase()))
+                                    .map((b) => (
+                                      <div
+                                        key={b._id}
+                                        className="proj-dd-option"
+                                        onClick={() => { setFormData({ ...formData, branch: b._id }); setShowAddBranchDd(false); setBranchSearch(""); }}
+                                        style={{
+                                          padding: '6px 10px', borderRadius: '6px', fontSize: '12px',
+                                          fontWeight: formData.branch === b._id ? '600' : '400',
+                                          cursor: 'pointer', color: formData.branch === b._id ? '#15803d' : '#1e293b',
+                                          background: formData.branch === b._id ? '#dcfce7' : 'transparent',
+                                          marginBottom: '2px', fontFamily: "'Inter', sans-serif"
+                                        }}
+                                      >
+                                        <div>{b.branchName} ({b.branchCode})</div>
+                                        {b.city && <div style={{ fontSize: '10.5px', color: '#64748b' }}>{b.city}, {b.state}</div>}
+                                      </div>
+                                    ))
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
                     </div>
 
                     {/* Shift Assignment Section */}
@@ -5262,6 +5617,7 @@ function Employees() {
                     ["Employee ID", selectedEmployee.employeeId],
                     ["Designation", selectedEmployee.designation || "—"],
                     ["Department", selectedEmployee.department || "—"],
+                    ["Branch", getEmployeeBranchLabel(selectedEmployee)],
                     ["Role", selectedEmployee.role?.name || "—"],
                   ].map(([label, val]) => (
                     <div key={label} style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
@@ -6326,6 +6682,104 @@ function Employees() {
                       )}
                     </div>
                   </div>
+                </div>
+
+                <div className="emp-field-row">
+                  <div className="emp-field">
+                    <label className="emp-lbl">Branch<span className="emp-req">*</span></label>
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!showEditBranchDd) fetchBranches();
+                          setShowEditBranchDd(!showEditBranchDd);
+                          setShowEditRoleDd(false);
+                          setShowEditManagerDd(false);
+                          setShowEditGenderDd(false);
+                        }}
+                        style={{
+                          display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                          width: '100%', padding: '10px 12px', border: '1px solid #e2e8f0', borderRadius: '8px',
+                          fontSize: '13px', fontWeight: '400', cursor: 'pointer',
+                          background: showEditBranchDd ? '#f8fafc' : '#ffffff',
+                          color: editFormData.branch ? '#0f172a' : '#9ca3af', outline: 'none',
+                          fontFamily: "'Inter', sans-serif",
+                          transition: 'all 0.2s'
+                        }}
+                        onMouseEnter={(e) => e.currentTarget.style.borderColor = '#cbd5e1'}
+                        onMouseLeave={(e) => e.currentTarget.style.borderColor = showEditBranchDd ? '#3b82f6' : '#e2e8f0'}
+                      >
+                        <span>
+                          {editFormData.branch
+                            ? (() => {
+                                const b = branches.find((br) => br._id === editFormData.branch);
+                                return b ? `${b.branchName} (${b.branchCode})` : 'Select Branch';
+                              })()
+                            : 'Select Branch'}
+                        </span>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ transition: 'transform 0.2s', transform: showEditBranchDd ? 'rotate(180deg)' : 'none' }}>
+                          <polyline points="6 9 12 15 18 9" />
+                        </svg>
+                      </button>
+
+                      {showEditBranchDd && (
+                        <div onClick={e => e.stopPropagation()} style={{
+                          position: 'absolute', top: 'calc(100% + 8px)', left: 0, right: 0,
+                          background: '#ffffff', borderRadius: '12px',
+                          boxShadow: '0 10px 30px rgba(0,0,0,0.12)', zIndex: 300,
+                          maxHeight: '220px', padding: '8px', overflow: 'hidden',
+                          animation: 'empDdIn 0.2s ease', border: '1px solid #e2e8f0'
+                        }}>
+                          <div style={{ marginBottom: '8px' }}>
+                            <input
+                              type="text"
+                              placeholder="Search branches..."
+                              value={editBranchSearch}
+                              onChange={(e) => setEditBranchSearch(e.target.value)}
+                              style={{
+                                width: '100%', padding: '6px 10px', border: '1px solid #f1f5f9',
+                                borderRadius: '6px', fontSize: '12px', background: '#f8fafc',
+                                outline: 'none', fontFamily: "'Inter', sans-serif"
+                              }}
+                            />
+                          </div>
+                          <div style={{ maxHeight: '150px', overflowY: 'auto' }} className="emp-modal-scroll">
+                            {branchesLoading && branches.length === 0 ? (
+                              <div style={{ padding: '10px', fontSize: '12px', color: '#64748b', textAlign: 'center' }}>
+                                Loading branches...
+                              </div>
+                            ) : branches.length === 0 ? (
+                              <div style={{ padding: '8px 10px', fontSize: '12px', color: '#64748b', fontStyle: 'italic', textAlign: 'center' }}>
+                                No branches found. Create branches in Administration &gt; Branch.
+                              </div>
+                            ) : (
+                              branches
+                                .filter((b) => `${b.branchName} ${b.branchCode} ${b.city}`.toLowerCase().includes(editBranchSearch.toLowerCase()))
+                                .map((b) => (
+                                  <div
+                                    key={b._id}
+                                    className="proj-dd-option"
+                                    onClick={() => { setEditFormData({ ...editFormData, branch: b._id }); setShowEditBranchDd(false); setEditBranchSearch(""); }}
+                                    style={{
+                                      padding: '6px 10px', borderRadius: '6px', fontSize: '12px',
+                                      fontWeight: editFormData.branch === b._id ? '600' : '400',
+                                      cursor: 'pointer', color: editFormData.branch === b._id ? '#15803d' : '#1e293b',
+                                      background: editFormData.branch === b._id ? '#dcfce7' : 'transparent',
+                                      marginBottom: '2px', fontFamily: "'Inter', sans-serif"
+                                    }}
+                                  >
+                                    <div>{b.branchName} ({b.branchCode})</div>
+                                    {b.city && <div style={{ fontSize: '10.5px', color: '#64748b' }}>{b.city}, {b.state}</div>}
+                                  </div>
+                                ))
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="emp-field"></div>
                 </div>
 
                 {/* Additional Information Section */}

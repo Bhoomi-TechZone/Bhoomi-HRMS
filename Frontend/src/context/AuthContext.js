@@ -31,17 +31,19 @@ export const AuthProvider = ({ children }) => {
 
   const refreshUser = useCallback(async () => {
     const token = localStorage.getItem('token');
-    if (!token) return;
+    if (!token) return null;
     try {
       const res = await api.get('/users/me');
       const profile = res.data;
       setUser(profile);
       localStorage.setItem('user', JSON.stringify(profile));
+      return profile;
     } catch (err) {
       // Token invalid — force logout
       localStorage.removeItem('token');
       localStorage.removeItem('user');
       setUser(null);
+      return null;
     }
   }, []);
 

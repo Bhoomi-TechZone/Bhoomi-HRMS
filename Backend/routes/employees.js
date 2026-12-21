@@ -4,6 +4,7 @@ const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const User = require('../models/User');
 const Role = require('../models/Role');
+const Branch = require('../models/Branch');
 const EmployeeAuditLog = require('../models/EmployeeAuditLog');
 const bcrypt = require('bcryptjs');
 const xlsx = require('xlsx');
@@ -57,72 +58,82 @@ const upload = multer({
   { name: 'otherDocs', maxCount: 1 }
 ]);
 
-// Get employee statistics
+// Get employee statistics (supports optional ?branch=<id>|unassigned filter)
 router.get('/stats', auth, checkPermission('employees', 'read'), async (req, res) => {
   try {
+    const mongoose = require('mongoose');
     const now = new Date();
     const firstDayThisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const firstDayLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
 
-    // Current counts
-    const total = await User.countDocuments();
-    const active = await User.countDocuments({ isActive: true });
-    const inactive = await User.countDocuments({ isActive: false });
+    const branchParam = String(req.query.branch || '').trim();
+    let baseFilter = {};
+    if (branchParam === 'unassigned') {
+      baseFilter = { $or: [{ branch: null }, { branch: { $exists: false } }] };
+    } else if (branchParam && branchParam !== 'all') {
+      if (!mongoose.isValidObjectId(branchParam)) {
+        return res.json({
+          total: 0,
+          active: 0,
+          inactive: 0,
+          developers: 0,
+          sales: 0,
+          newJoinees: 0,
+          changes: { total: 0, active: 0, inactive: 0, developers: 0, sales: 0, newJoinees: 0 }
+        });
+      }
+      baseFilter = { branch: branchParam };
+    }
 
-    // Previous month counts (employees that existed before this month)
-    const totalLastMonth = await User.countDocuments({ createdAt: { $lt: firstDayThisMonth } });
-    const activeLastMonth = await User.countDocuments({
-      isActive: true,
-      createdAt: { $lt: firstDayThisMonth }
-    });
-    const inactiveLastMonth = await User.countDocuments({
-      isActive: false,
-      createdAt: { $lt: firstDayThisMonth }
-    });
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+    const lastMonthThirtyDaysAgo = new Date(thirtyDaysAgo.getFullYear(), thirtyDaysAgo.getMonth() - 1, thirtyDaysAgo.getDate());
 
-    // For role-based counts, we need to find the Role IDs first or aggregate
-    const employees = await User.find().populate('role');
-    const employeesLastMonth = await User.find({ createdAt: { $lt: firstDayThisMonth } }).populate('role');
+    const [
+      total,
+      active,
+      inactive,
+      totalLastMonth,
+      activeLastMonth,
+      inactiveLastMonth,
+      employees,
+      newJoinees,
+      newJoineesLastMonth
+    ] = await Promise.all([
+      User.countDocuments(baseFilter),
+      User.countDocuments({ ...baseFilter, isActive: true }),
+      User.countDocuments({ ...baseFilter, isActive: false }),
+      User.countDocuments({ ...baseFilter, createdAt: { $lt: firstDayThisMonth } }),
+      User.countDocuments({ ...baseFilter, isActive: true, createdAt: { $lt: firstDayThisMonth } }),
+      User.countDocuments({ ...baseFilter, isActive: false, createdAt: { $lt: firstDayThisMonth } }),
+      User.find(baseFilter).select('role createdAt').populate('role', 'name').lean(),
+      User.countDocuments({ ...baseFilter, createdAt: { $gte: thirtyDaysAgo } }),
+      User.countDocuments({
+        ...baseFilter,
+        createdAt: { $gte: lastMonthThirtyDaysAgo, $lt: firstDayThisMonth }
+      })
+    ]);
 
     let developers = 0;
     let sales = 0;
     let developersLastMonth = 0;
     let salesLastMonth = 0;
 
-    employees.forEach(emp => {
-      if (emp.role && emp.role.name) {
-        const roleName = emp.role.name.toLowerCase();
-        if (roleName.includes('developer') || roleName.includes('dev')) {
-          developers++;
-        } else if (roleName.includes('sales') || roleName.includes('business development') || roleName.includes('bde')) {
-          sales++;
-        }
-      }
-    });
+    for (const emp of employees) {
+      const roleName = String(emp.role?.name || '').toLowerCase();
+      if (!roleName) continue;
+      const isDev = roleName.includes('developer') || roleName.includes('dev');
+      const isSales = !isDev && (roleName.includes('sales') || roleName.includes('business development') || roleName.includes('bde'));
+      const existedLastMonth = emp.createdAt && new Date(emp.createdAt) < firstDayThisMonth;
 
-    employeesLastMonth.forEach(emp => {
-      if (emp.role && emp.role.name) {
-        const roleName = emp.role.name.toLowerCase();
-        if (roleName.includes('developer') || roleName.includes('dev')) {
-          developersLastMonth++;
-        } else if (roleName.includes('sales') || roleName.includes('business development') || roleName.includes('bde')) {
-          salesLastMonth++;
-        }
+      if (isDev) {
+        developers++;
+        if (existedLastMonth) developersLastMonth++;
+      } else if (isSales) {
+        sales++;
+        if (existedLastMonth) salesLastMonth++;
       }
-    });
+    }
 
-    // New Joinees (Joined in last 30 days)
-    const thirtyDaysAgo = new Date();
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-    const newJoinees = await User.countDocuments({ createdAt: { $gte: thirtyDaysAgo } });
-    const newJoineesLastMonth = await User.countDocuments({
-      createdAt: {
-        $gte: new Date(thirtyDaysAgo.getFullYear(), thirtyDaysAgo.getMonth() - 1, thirtyDaysAgo.getDate()),
-        $lt: firstDayThisMonth
-      }
-    });
-
-    // Calculate percentage changes
     const calculateChange = (current, previous) => {
       if (previous === 0) return current > 0 ? 100 : 0;
       return Math.round(((current - previous) / previous) * 100);
@@ -177,7 +188,7 @@ router.get('/', auth, async (req, res) => {
     const limit = req.query.limit ? parseInt(req.query.limit) : 100; // Default 100, allows override
     const skip = (page - 1) * limit;
 
-    // OPTIMIZATION: Status filter support
+    // OPTIMIZATION: Status & Branch filter support
     const statusFilter = req.query.status;
     let statusQuery = {};
     if (statusFilter === 'active') {
@@ -185,12 +196,20 @@ router.get('/', auth, async (req, res) => {
     } else if (statusFilter === 'inactive') {
       statusQuery.isActive = false;
     }
+    if (req.query.branch && req.query.branch !== 'all' && req.query.branch !== '') {
+      if (req.query.branch === 'unassigned') {
+        statusQuery.$or = [{ branch: null }, { branch: { $exists: false } }];
+      } else {
+        statusQuery.branch = req.query.branch;
+      }
+    }
     // If 'all' or empty, no status filter applied
 
     if (isFullAccess) {
       const employees = await User.find(statusQuery)
         .select('-password +initialPassword') // Include initialPassword for credential management
         .populate('role', 'name permissions')
+        .populate('branch', 'branchName branchCode city state')
         .populate('assignedManager', 'firstName lastName employeeId designation')
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -203,8 +222,9 @@ router.get('/', auth, async (req, res) => {
     // For other roles (e.g. Sales Team, Team Leader, Sales Head, Manager) who need employee list for assignment dropdowns
     // return sanitized active employee list without sensitive HR/salary/banking data
     const employees = await User.find({ isActive: true, ...statusQuery })
-      .select('firstName lastName employeeId designation role isActive email phone department officialEmail joiningDate dateOfBirth dob isManager assignedManager profileImage')
+      .select('firstName lastName employeeId designation role branch isActive email phone department officialEmail joiningDate dateOfBirth dob isManager assignedManager profileImage')
       .populate('role', 'name')
+      .populate('branch', 'branchName branchCode city state')
       .populate('assignedManager', 'firstName lastName employeeId')
       .sort({ firstName: 1 })
       .skip(skip)
@@ -234,7 +254,7 @@ const formatExportDate = (d) => {
 // Helper to query employees for export respecting all active filters
 const getExportEmployees = async (req) => {
   const params = req.method === 'POST' ? req.body : req.query;
-  const { ids, status, role, department, search, quickFilter } = params || {};
+  const { ids, status, role, department, branch, search, quickFilter } = params || {};
 
   const queryObj = {};
 
@@ -263,19 +283,37 @@ const getExportEmployees = async (req) => {
       queryObj.department = department;
     }
 
+    if (branch && branch !== 'all' && branch !== '') {
+      if (branch === 'unassigned') {
+        queryObj.$and = [
+          ...(queryObj.$and || []),
+          { $or: [{ branch: null }, { branch: { $exists: false } }] }
+        ];
+      } else {
+        queryObj.branch = branch;
+      }
+    }
+
     if (search && String(search).trim() !== '') {
       const q = String(search).trim();
       const regex = new RegExp(q, 'i');
-      queryObj.$or = [
-        { firstName: regex },
-        { lastName: regex },
-        { employeeId: regex },
-        { email: regex },
-        { officialEmail: regex },
-        { phone: regex },
-        { department: regex },
-        { designation: regex }
-      ];
+      const searchCond = {
+        $or: [
+          { firstName: regex },
+          { lastName: regex },
+          { employeeId: regex },
+          { email: regex },
+          { officialEmail: regex },
+          { phone: regex },
+          { department: regex },
+          { designation: regex }
+        ]
+      };
+      if (queryObj.$and) {
+        queryObj.$and.push(searchCond);
+      } else {
+        queryObj.$or = searchCond.$or;
+      }
     }
 
     if (quickFilter === 'developers' || quickFilter === 'sales') {
@@ -295,6 +333,7 @@ const getExportEmployees = async (req) => {
   const employees = await User.find(queryObj)
     .select('-password +initialPassword') // Include initialPassword for credential management
     .populate('role')
+    .populate('branch', 'branchName branchCode city state')
     .populate('assignedManager', 'firstName lastName employeeId designation')
     .sort({ employeeId: 1, createdAt: -1 });
 
@@ -319,6 +358,10 @@ const exportEmployeesToExcel = async (req, res) => {
 
       const formatDoc = (docPath) => (docPath && String(docPath).trim().length > 0 ? 'Uploaded' : 'Not Uploaded');
 
+      const branchDisplay = emp.branch && typeof emp.branch === 'object'
+        ? `${emp.branch.branchName || ''}${emp.branch.branchCode ? ` (${emp.branch.branchCode})` : ''}`.trim() || 'N/A'
+        : 'N/A';
+
       return {
         '#': i + 1,
         'Employee ID': emp.employeeId || 'N/A',
@@ -327,6 +370,7 @@ const exportEmployeesToExcel = async (req, res) => {
         'Full Name': `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || 'N/A',
         'Status': emp.isActive ? 'Active' : 'Inactive',
         'Role': emp.role?.name || 'N/A',
+        'Branch': branchDisplay,
         'Department': emp.department || 'N/A',
         'Designation': emp.designation || 'N/A',
         'Reporting Manager': managerName,
@@ -372,6 +416,7 @@ const exportEmployeesToExcel = async (req, res) => {
       { wch: 22 }, // Full Name
       { wch: 10 }, // Status
       { wch: 18 }, // Role
+      { wch: 26 }, // Branch
       { wch: 20 }, // Department
       { wch: 22 }, // Designation
       { wch: 24 }, // Reporting Manager
@@ -580,7 +625,11 @@ const exportEmployeesToPDF = async (req, res) => {
       doc.fillColor(GREEN_DARK).font('Helvetica-Bold').fontSize(9)
         .text(empTitle, marginL + 10, cardY + 6.5);
 
-      const jobSub = `${emp.designation || 'N/A'}  ·  ${emp.role?.name || 'N/A'}  ·  Dept: ${emp.department || 'N/A'}`;
+      const branchDisplay = emp.branch && typeof emp.branch === 'object'
+        ? `${emp.branch.branchName || ''}${emp.branch.branchCode ? ` (${emp.branch.branchCode})` : ''}`.trim() || 'N/A'
+        : 'N/A';
+
+      const jobSub = `${emp.designation || 'N/A'}  ·  ${emp.role?.name || 'N/A'}  ·  Branch: ${branchDisplay}  ·  Dept: ${emp.department || 'N/A'}`;
       doc.fillColor(TEXT_MUTED).font('Helvetica-Bold').fontSize(8)
         .text(jobSub, marginL + 250, cardY + 7.5);
 
@@ -637,6 +686,7 @@ const exportEmployeesToPDF = async (req, res) => {
 
       lY = innerY + 16;
       renderField('Employee ID', emp.employeeId, col2X, lY, 245); lY += 14;
+      renderField('Branch', emp.branch && typeof emp.branch === 'object' ? `${emp.branch.branchName || ''}${emp.branch.branchCode ? ` (${emp.branch.branchCode})` : ''}`.trim() : 'N/A', col2X, lY, 245); lY += 14;
       renderField('Department', emp.department, col2X, lY, 245); lY += 14;
       renderField('Designation', emp.designation, col2X, lY, 245); lY += 14;
       renderField('Role / Access', emp.role?.name, col2X, lY, 245); lY += 14;
@@ -734,6 +784,7 @@ const exportEmployeesToWord = async (req, res) => {
           new TableCell({ children: [new Paragraph({ text: 'Name', bold: true })] }),
           new TableCell({ children: [new Paragraph({ text: 'Email', bold: true })] }),
           new TableCell({ children: [new Paragraph({ text: 'Role', bold: true })] }),
+          new TableCell({ children: [new Paragraph({ text: 'Branch', bold: true })] }),
           new TableCell({ children: [new Paragraph({ text: 'Department', bold: true })] }),
           new TableCell({ children: [new Paragraph({ text: 'Designation', bold: true })] }),
           new TableCell({ children: [new Paragraph({ text: 'Phone', bold: true })] }),
@@ -749,6 +800,7 @@ const exportEmployeesToWord = async (req, res) => {
           new TableCell({ children: [new Paragraph(`${emp.firstName || ''} ${emp.lastName || ''}`.trim() || 'N/A')] }),
           new TableCell({ children: [new Paragraph(emp.officialEmail || emp.email || 'N/A')] }),
           new TableCell({ children: [new Paragraph(emp.role ? emp.role.name : 'N/A')] }),
+          new TableCell({ children: [new Paragraph(emp.branch && typeof emp.branch === 'object' ? `${emp.branch.branchName || ''}${emp.branch.branchCode ? ` (${emp.branch.branchCode})` : ''}`.trim() || 'N/A' : 'N/A')] }),
           new TableCell({ children: [new Paragraph(emp.department || 'N/A')] }),
           new TableCell({ children: [new Paragraph(emp.designation || 'N/A')] }),
           new TableCell({ children: [new Paragraph(emp.phone || 'N/A')] }),
@@ -1084,7 +1136,8 @@ router.get('/:id', auth, checkPermission('employees', 'read'), async (req, res) 
   try {
     const employee = await User.findById(req.params.id)
       .select('-password +initialPassword') // Include initialPassword for credential management
-      .populate('role');
+      .populate('role')
+      .populate('branch', 'branchName branchCode city state');
 
     if (!employee) {
       return res.status(404).json({ message: 'Employee not found' });
@@ -1119,6 +1172,13 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
       }
       if (data.isManager) {
         data.assignedManager = null;
+      }
+      if (data.branch === '' || data.branch === 'null' || data.branch === 'undefined' || !data.branch) {
+        return res.status(400).json({ message: 'Branch is required' });
+      }
+      const validBranch = await Branch.exists({ _id: data.branch });
+      if (!validBranch) {
+        return res.status(400).json({ message: 'Selected branch was not found' });
       }
 
       // Upload employee KYC/education files to Cloudflare R2 if provided
@@ -1191,7 +1251,8 @@ router.post('/', auth, checkPermission('employees', 'create'), (req, res) => {
 
       const employeeData = await User.findById(employee._id)
         .select('-password +initialPassword') // Exclude hashed password but include initialPassword
-        .populate('role');
+        .populate('role')
+        .populate('branch', 'branchName branchCode city state');
 
       logEmployeeAudit({
         employee: employeeData,
@@ -1279,6 +1340,15 @@ router.put('/:id', auth, checkPermission('employees', 'update'), async (req, res
     if (updateData.isManager) {
       updateData.assignedManager = null;
     }
+    if (Object.prototype.hasOwnProperty.call(req.body, 'branch')) {
+      if (updateData.branch === '' || updateData.branch === 'null' || updateData.branch === 'undefined' || !updateData.branch) {
+        return res.status(400).json({ message: 'Branch is required' });
+      }
+      const validBranch = await Branch.exists({ _id: updateData.branch });
+      if (!validBranch) {
+        return res.status(400).json({ message: 'Selected branch was not found' });
+      }
+    }
 
     const existingEmployee = await User.findById(req.params.id)
       .populate('role')
@@ -1365,7 +1435,7 @@ router.put('/:id', auth, checkPermission('employees', 'update'), async (req, res
       req.params.id,
       updateData,
       { new: true, runValidators: true }
-    ).select('-password +initialPassword').populate('role'); // Include initialPassword
+    ).select('-password +initialPassword').populate('role').populate('branch', 'branchName branchCode city state'); // Include initialPassword
 
     // Async write audit logs
     if (isDeactivating) {

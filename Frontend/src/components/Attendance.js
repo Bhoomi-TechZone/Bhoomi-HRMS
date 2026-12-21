@@ -877,38 +877,50 @@ function Attendance() {
     return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
-  const getLocationLabel = (location) => {
+  const getLocationLabel = (location, employee = null) => {
     if (!location || (!location.latitude && !location.longitude)) {
       return 'N/A';
     }
 
-    // Office coordinates
-    const OFFICE_LAT = 28.62886;
-    const OFFICE_LNG = 77.38141;
-    const OFFICE_RADIUS = 50; // 50 meters
+    const empBranch = employee?.branch && typeof employee.branch === 'object' ? employee.branch : null;
+    const hasBranchCoords =
+      empBranch &&
+      empBranch.latitude !== null &&
+      empBranch.latitude !== undefined &&
+      empBranch.longitude !== null &&
+      empBranch.longitude !== undefined &&
+      Number.isFinite(Number(empBranch.latitude)) &&
+      Number.isFinite(Number(empBranch.longitude));
 
-    // Calculate distance
-    const getDistanceMeters = (lat1, lng1, lat2, lng2) => {
-      const R = 6371000; // Earth radius in meters
-      const toRad = (d) => (d * Math.PI) / 180;
-      const dLat = toRad(lat2 - lat1);
-      const dLng = toRad(lng2 - lng1);
-      const a =
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
-        Math.sin(dLng / 2) * Math.sin(dLng / 2);
-      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    };
+    if (hasBranchCoords) {
+      const branchLat = Number(empBranch.latitude);
+      const branchLng = Number(empBranch.longitude);
+      const branchRadius = Number.isFinite(Number(empBranch.radiusMeters)) && Number(empBranch.radiusMeters) >= 10
+        ? Number(empBranch.radiusMeters)
+        : 40;
 
-    const distance = getDistanceMeters(
-      location.latitude,
-      location.longitude,
-      OFFICE_LAT,
-      OFFICE_LNG
-    );
+      const getDistanceMeters = (lat1, lng1, lat2, lng2) => {
+        const R = 6371000;
+        const toRad = (d) => (d * Math.PI) / 180;
+        const dLat = toRad(lat2 - lat1);
+        const dLng = toRad(lng2 - lng1);
+        const a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+          Math.sin(dLng / 2) * Math.sin(dLng / 2);
+        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      };
 
-    if (distance <= OFFICE_RADIUS) {
-      return 'Office';
+      const distance = getDistanceMeters(
+        location.latitude,
+        location.longitude,
+        branchLat,
+        branchLng
+      );
+
+      if (distance <= branchRadius) {
+        return 'Office';
+      }
     }
 
     return location.address || `${location.latitude.toFixed(4)}, ${location.longitude.toFixed(4)}`;
@@ -3589,10 +3601,10 @@ function Attendance() {
                       <td style={{
                         padding: "11px 14px",
                         fontSize: "12px",
-                        color: getLocationLabel(record.location) === 'Office' ? "#10b981" : "#64748b",
-                        fontWeight: getLocationLabel(record.location) === 'Office' ? 600 : 500,
+                        color: getLocationLabel(record.location, record.employee) === 'Office' ? "#10b981" : "#64748b",
+                        fontWeight: getLocationLabel(record.location, record.employee) === 'Office' ? 600 : 500,
                       }}>
-                        {getLocationLabel(record.location)}
+                        {getLocationLabel(record.location, record.employee)}
                       </td>
                       <td style={{ padding: "11px 14px" }}>
                         <span

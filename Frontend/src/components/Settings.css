@@ -1,3 +1,31 @@
+/* Employee-style 2-column Profile & Company layout */
+.profile-settings-layout {
+    display: grid;
+    grid-template-columns: 300px 1fr;
+    gap: 40px;
+    align-items: flex-start;
+}
+
+.profile-settings-main {
+    min-width: 0;
+}
+
+.profile-section-heading {
+    font-size: 20px;
+    font-weight: 600;
+    color: #1f2937;
+    margin: 0 0 20px;
+    border-bottom: 2px solid #e5e7eb;
+    padding-bottom: 8px;
+}
+
+@media (max-width: 960px) {
+    .profile-settings-layout {
+        grid-template-columns: 1fr;
+        gap: 24px;
+    }
+}
+
 /* Settings Container */
 .settings-container {
     padding: 0;

@@ -516,6 +516,10 @@ export default function BranchManagement({ embedded = false }) {
       }
       setShowFormModal(false);
       await fetchBranches();
+      try {
+        window.dispatchEvent(new CustomEvent('branches:updated'));
+        localStorage.setItem('branchesUpdatedAt', String(Date.now()));
+      } catch (_) {}
     } catch (err) {
       console.error('Error saving branch:', err);
       setFormError(err?.response?.data?.message || 'Failed to save branch. Please check your inputs.');
@@ -532,6 +536,10 @@ export default function BranchManagement({ embedded = false }) {
       await api.delete(`/branches/${branch._id}`);
       setAlertMsg({ text: `Branch "${branch.branchName}" deleted.`, type: 'success' });
       await fetchBranches();
+      try {
+        window.dispatchEvent(new CustomEvent('branches:updated'));
+        localStorage.setItem('branchesUpdatedAt', String(Date.now()));
+      } catch (_) {}
     } catch (err) {
       console.error('Error deleting branch:', err);
       setAlertMsg({ text: err?.response?.data?.message || 'Failed to delete branch.', type: 'error' });
