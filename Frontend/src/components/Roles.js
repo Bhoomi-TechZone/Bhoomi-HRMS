@@ -60,7 +60,7 @@ function Roles() {
   };
 
   const modules = [
-    'broadcasts', 'goals', 'projects', 'assignments', 'assets', 'vendor-management', 'leaves',
+    'broadcasts', 'meetings', 'goals', 'projects', 'assignments', 'assets', 'vendor-management', 'leaves',
     'employees', 'roles', 'accounts', 'leads', 'clients', 'deals', 'pipeline', 'ai-chats',
     'payroll', 'attendance', 'activities',
     'biometric-logs', 'documents', 'my-payslips', 'my-documents',
@@ -69,6 +69,7 @@ function Roles() {
 
   const moduleDisplayNames = {
     'broadcasts': 'Announcements',
+    'meetings': 'Meetings',
     'assignments': 'Assignments',
     'goals': 'Tasks',
     'clients': 'Clients',
@@ -165,6 +166,9 @@ function Roles() {
       }
       handleCloseModal();
       fetchRoles(true);
+      if (editMode && (user?.role?._id === editingRoleId || user?.role === editingRoleId)) {
+        refreshUser();
+      }
     } catch (error) {
       alert(error.response?.data?.message || (editMode ? 'Error updating role' : 'Error creating role'));
     }

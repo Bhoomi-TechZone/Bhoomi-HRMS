@@ -47,6 +47,43 @@ app.set("socketio", io);
 const jwt = require("jsonwebtoken");
 const User = require("./models/User");
 
+// Active NexMeet live room participants keyed by meetingId -> Map<socketId, peerMeta>
+const activeMeetingRooms = new Map();
+app.set("activeMeetingRooms", activeMeetingRooms);
+const Meeting = require("./models/Meeting");
+const { finalizeEndedMeeting } = require("./utils/meetingLifecycle");
+
+async function handleMeetingRoomExit(meetingId, socket) {
+  if (!meetingId || !socket) return;
+  const mid = String(meetingId);
+  const peersMap = activeMeetingRooms.get(mid);
+  if (!peersMap || !peersMap.has(socket.id)) return;
+
+  const leavingPeer = peersMap.get(socket.id);
+  peersMap.delete(socket.id);
+  socket.to(`meeting:${mid}`).emit('meeting:peer-left', {
+    meetingId: mid,
+    socketId: socket.id,
+    userId: leavingPeer?.userId,
+  });
+
+  if (leavingPeer?.userId) {
+    await Meeting.findByIdAndUpdate(mid, { $pull: { activeUsers: leavingPeer.userId } }).catch(() => { });
+  }
+
+  if (peersMap.size === 0) {
+    activeMeetingRooms.delete(mid);
+    try {
+      const m = await Meeting.findById(mid).select('status sessionStarted linkExpired activeUsers').lean();
+      if (m && m.status === 'upcoming' && m.sessionStarted && (!m.activeUsers || m.activeUsers.length === 0)) {
+        await finalizeEndedMeeting(mid, { nextStatus: 'completed', io });
+      }
+    } catch (err) {
+      console.error('[Meetings Socket] Auto-end on empty room error:', err.message);
+    }
+  }
+}
+
 // Socket.IO authentication middleware
 io.use(async (socket, next) => {
   try {
@@ -170,8 +207,99 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('disconnect', () => {
+  // --- NexMeet Live Room Signaling & Presence ---
+  socket.on('meeting:join-room', ({ meetingId, micOn = false, camOn = false, handRaised = false, screenSharing = false } = {}) => {
+    if (!meetingId) return;
+    const mid = String(meetingId);
+    socket.join(`meeting:${mid}`);
+
+    if (!activeMeetingRooms.has(mid)) {
+      activeMeetingRooms.set(mid, new Map());
+    }
+    const peersMap = activeMeetingRooms.get(mid);
+    const peerPayload = {
+      socketId: socket.id,
+      userId: String(socket.user._id),
+      name: `${socket.user.firstName || ''} ${socket.user.lastName || ''}`.trim() || socket.user.email || 'Participant',
+      role: socket.user.designation || socket.user.department || 'Employee',
+      email: socket.user.officialEmail || socket.user.email || '',
+      profileImage: socket.user.profileImage || '',
+      micOn: Boolean(micOn),
+      camOn: Boolean(camOn),
+      handRaised: Boolean(handRaised),
+      screenSharing: Boolean(screenSharing),
+    };
+    peersMap.set(socket.id, peerPayload);
+
+    const otherPeers = Array.from(peersMap.values()).filter((p) => p.socketId !== socket.id);
+    socket.emit('meeting:room-peers', { meetingId: mid, peers: otherPeers });
+    socket.to(`meeting:${mid}`).emit('meeting:peer-joined', { meetingId: mid, peer: peerPayload });
+  });
+
+  socket.on('meeting:leave-room', async ({ meetingId } = {}) => {
+    if (!meetingId) return;
+    socket.leave(`meeting:${String(meetingId)}`);
+    await handleMeetingRoomExit(meetingId, socket);
+  });
+
+  socket.on('meeting:state-update', ({ meetingId, micOn, camOn, handRaised, screenSharing } = {}) => {
+    if (!meetingId) return;
+    const mid = String(meetingId);
+    const peersMap = activeMeetingRooms.get(mid);
+    if (peersMap && peersMap.has(socket.id)) {
+      const curr = peersMap.get(socket.id);
+      const updated = {
+        ...curr,
+        ...(micOn !== undefined ? { micOn: Boolean(micOn) } : {}),
+        ...(camOn !== undefined ? { camOn: Boolean(camOn) } : {}),
+        ...(handRaised !== undefined ? { handRaised: Boolean(handRaised) } : {}),
+        ...(screenSharing !== undefined ? { screenSharing: Boolean(screenSharing) } : {}),
+      };
+      peersMap.set(socket.id, updated);
+      io.to(`meeting:${mid}`).emit('meeting:peer-state', { meetingId: mid, peer: updated });
+    }
+  });
+
+  socket.on('meeting:mute-all', ({ meetingId } = {}) => {
+    if (!meetingId) return;
+    const mid = String(meetingId);
+    const peersMap = activeMeetingRooms.get(mid);
+    if (peersMap) {
+      for (const [sid, peer] of peersMap.entries()) {
+        if (sid !== socket.id) {
+          peersMap.set(sid, { ...peer, micOn: false });
+        }
+      }
+    }
+    socket.to(`meeting:${mid}`).emit('meeting:force-mute', {
+      meetingId: mid,
+      byName: `${socket.user.firstName || ''} ${socket.user.lastName || ''}`.trim() || 'Host',
+    });
+  });
+
+  socket.on('meeting:signal', ({ meetingId, targetSocketId, signal } = {}) => {
+    if (!meetingId || !targetSocketId || !signal) return;
+    io.to(targetSocketId).emit('meeting:signal', {
+      meetingId: String(meetingId),
+      fromSocketId: socket.id,
+      fromUserId: String(socket.user._id),
+      signal,
+    });
+  });
+
+  socket.on('disconnect', async () => {
     console.log(`[Socket.IO] Socket Disconnected for employee: ${employeeId} (${socket.id})`);
+
+    // Remove socket from any active NexMeet meeting rooms and auto-end if empty
+    const joinedRoomIds = [];
+    for (const [meetingId, peersMap] of activeMeetingRooms.entries()) {
+      if (peersMap.has(socket.id)) {
+        joinedRoomIds.push(meetingId);
+      }
+    }
+    for (const mid of joinedRoomIds) {
+      await handleMeetingRoomExit(mid, socket);
+    }
 
     // Check if this was the last active connection for the employee
     const room = io.sockets.adapter.rooms.get(`employee:${employeeId}`);
@@ -246,12 +374,12 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 /* ================= SERVER ================= */
 
-const PORT = process.env.PORT || 5000;
+const PORT = process.env.PORT;
 
 /* ================= DATABASE ================= */
 
 mongoose
-  .connect(process.env.MONGODB_URI || "mongodb://localhost:27017/TechHRMS")
+  .connect(process.env.MONGODB_URI)
   .then(() => {
     /* ================= CRON WORKERS ================= */
     try {
@@ -284,11 +412,17 @@ mongoose
       console.error("[Worker] Birthday notification worker error:", err.message);
     }
 
+    try {
+      require("./cron/meetingReminderWorker")(io);
+    } catch (err) {
+      console.error("[Worker] Meeting reminder worker error:", err.message);
+    }
+
     // 🧹 Selfie Cleanup Cron (every 6 hours)
     try {
       const cron = require('node-cron');
       const { cleanupOldSelfies } = require('./cron/selfieCleanupWorker');
-      
+
       cron.schedule('0 */6 * * *', async () => {
         console.log('\n🧹 Scheduled selfie cleanup starting...');
         try {
@@ -298,7 +432,7 @@ mongoose
           console.error('❌ Scheduled selfie cleanup failed:', error);
         }
       });
-      
+
       console.log('✅ Selfie cleanup cron initialized (runs every 6 hours)');
     } catch (err) {
       console.error("[Worker] Selfie cleanup worker error:", err.message);
@@ -325,6 +459,7 @@ app.use("/api/auth", require("./routes/auth"));
 app.use("/api/users", require("./routes/users"));
 app.use("/api/roles", require("./routes/roles"));
 app.use("/api/broadcasts", require("./routes/broadcasts"));
+app.use("/api/meetings", require("./routes/meetings"));
 app.use("/api/projects", require("./routes/projects"));
 app.use("/api/invoices", require("./routes/invoices"));
 app.use("/api/goals", require("./routes/goals"));

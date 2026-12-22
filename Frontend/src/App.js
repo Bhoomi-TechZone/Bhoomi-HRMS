@@ -54,6 +54,7 @@ import MarketingLeads from "./components/MarketingLeads";
 import Activities from "./components/Activities";
 import VendorManagement from "./components/VendorManagement";
 import AIChats from "./components/AIChats";
+import Meetings from "./components/Meetings";
 import { ROUTES } from "./utils/routeUtils";
 
 // Wrapper component to show correct leads page based on role
@@ -284,6 +285,14 @@ function AppContent() {
           element={
             <PermissionRoute module="broadcasts">
               <Broadcasts />
+            </PermissionRoute>
+          }
+        />
+        <Route
+          path="/operations/meetings/overview"
+          element={
+            <PermissionRoute module="meetings">
+              <Meetings />
             </PermissionRoute>
           }
         />
@@ -584,6 +593,7 @@ function AppContent() {
 
         <Route path="/calendar" element={<Navigate to={ROUTES.OPERATIONS.CALENDAR} replace />} />
         <Route path="/broadcasts" element={<Navigate to={ROUTES.OPERATIONS.BROADCASTS} replace />} />
+        <Route path="/meetings" element={<Navigate to={ROUTES.OPERATIONS.MEETINGS} replace />} />
         <Route path="/assets" element={<Navigate to={ROUTES.OPERATIONS.ASSETS} replace />} />
         <Route path="/activities" element={<Navigate to={ROUTES.OPERATIONS.ACTIVITIES} replace />} />
         <Route path="/vendor-management" element={<Navigate to={ROUTES.OPERATIONS.VENDOR_MANAGEMENT} replace />} />

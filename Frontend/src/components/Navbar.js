@@ -12,7 +12,7 @@ import {
   FileText, Shield, Wallet,
   Fingerprint, Landmark, Settings, Building2,
   LogOut, User, Menu, X, Handshake, Mail, TrendingUp, Activity, Bell, GitBranch,
-  ChevronsLeft, ChevronsRight, Store, Bot, ChevronRight, ChevronDown
+  ChevronsLeft, ChevronsRight, Store, Bot, ChevronRight, ChevronDown, Video
 } from "lucide-react";
 
 function Navbar() {
@@ -649,8 +649,7 @@ function Navbar() {
             )}
 
             {/* COMMUNICATIONS SECTION */}
-            {(hasPermission('broadcasts', 'read') || hasPermission('activities', 'read') || hasPermission('ai-chats', 'read')) && (
-              <div className="nav-section">
+            <div className="nav-section">
                 {showSectionHeaders && (
                   <button
                     type="button"
@@ -681,6 +680,18 @@ function Navbar() {
                         <Megaphone size={18} />
                         {unreadAnnouncementNotificationsCount > 0 && <span className="nav-badge">{unreadAnnouncementNotificationsCount}</span>}
                         <span className="nav-label">Announcements</span>
+                      </Link>
+                    )}
+
+                    {hasPermission('meetings', 'read') && (
+                      <Link
+                        to={buildSemanticUrl(ROUTES.OPERATIONS.MEETINGS)}
+                        onClick={handleLinkClick}
+                        className={`nav-item ${isRouteActive(ROUTES.OPERATIONS.MEETINGS, ["/meetings"])}`}
+                        title="Meetings"
+                      >
+                        <Video size={18} />
+                        <span className="nav-label">Meetings</span>
                       </Link>
                     )}
 
@@ -718,8 +729,7 @@ function Navbar() {
                     )}
                   </div>
                 )}
-              </div>
-            )}
+            </div>
 
             {/* ADMINISTRATION SECTION */}
             {(hasPermission('roles', 'read') || isAdmin) && (

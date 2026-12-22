@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
-  Bell, Check, BellRing, Trash2, Megaphone, Briefcase, 
+  Bell, Check, BellRing, Trash2, Megaphone, Briefcase, Video,
   Target, Umbrella, Info, Circle, DollarSign, Users, Building, CheckSquare, UserCheck, Calendar, Cake, Clock
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -16,6 +16,7 @@ const getIconForType = (type, title = '') => {
   }
   switch(type) {
     case 'Announcement': return <Megaphone size={16} color="#3b82f6" />;
+    case 'Meeting': return <Video size={16} color="#166534" />;
     case 'Attendance': return <Clock size={16} color="#15803d" />;
     case 'Project': return <Briefcase size={16} color="#8b5cf6" />;
     case 'Task': return <CheckSquare size={16} color="#10b981" />;

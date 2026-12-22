@@ -2,7 +2,7 @@ const Notification = require('../models/Notification');
 
 // Allowed enum types from Notification model
 const VALID_TYPES = new Set([
-  'Task', 'Leave', 'Attendance', 'Announcement', 'Project', 'General',
+  'Task', 'Leave', 'Attendance', 'Announcement', 'Meeting', 'Project', 'General',
   'Deal', 'Contact', 'Company', 'CRM', 'Client', 'Follow-up', 'Followup',
   'Lead', 'Payment', 'Invoice', 'Proposal', 'Birthday'
 ]);

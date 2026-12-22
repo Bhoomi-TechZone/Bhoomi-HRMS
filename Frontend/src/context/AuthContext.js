@@ -292,19 +292,23 @@ export const AuthProvider = ({ children }) => {
     const targetModule = String(module || '').toLowerCase().trim();
     const targetAction = String(action || '').toLowerCase().trim();
 
-    if (roleName === 'admin' || roleName === 'super admin' || roleName === 'director') return true;
+    const isPrivilegedRole = roleName === 'admin' || roleName === 'super admin' || roleName === 'director';
 
-    // Check specific role permissions configured in database
-    if (user.role.permissions && Array.isArray(user.role.permissions) && user.role.permissions.length > 0) {
+    // Check explicit module permissions configured in database first (applies to Admin too when configured)
+    if (Array.isArray(user.role.permissions) && user.role.permissions.length > 0) {
       const modulePermission = user.role.permissions.find(
         p => p.module && p.module.toLowerCase().trim() === targetModule
       );
       if (modulePermission && Array.isArray(modulePermission.actions)) {
-        if (modulePermission.actions.map(a => a.toLowerCase().trim()).includes(targetAction)) {
+        if (isPrivilegedRole && targetModule === 'roles') {
           return true;
         }
+        return modulePermission.actions.map(a => a.toLowerCase().trim()).includes(targetAction);
       }
     }
+
+    // Fallback: privileged roles retain full access for modules without explicit entries
+    if (isPrivilegedRole) return true;
 
     // Sales, executives, telecallers, and BDEs should always have read permission on leads
     if (targetModule === 'leads' && targetAction === 'read') {

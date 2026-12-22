@@ -44,6 +44,7 @@ export const ROUTES = {
   OPERATIONS: {
     CALENDAR: '/operations/calendar/overview',
     BROADCASTS: '/operations/broadcasts/overview',
+    MEETINGS: '/operations/meetings/overview',
     ASSETS: '/operations/assets/overview',
     ACTIVITIES: '/operations/activities/overview',
     VENDOR_MANAGEMENT: '/operations/vendor-management/overview',
@@ -147,6 +148,7 @@ export const NAV_ROUTE_QUERIES = {
   [ROUTES.FINANCE.PAYMENTS]: { ref: 'sidebar', tab: 'payments' },
   [ROUTES.OPERATIONS.CALENDAR]: { ref: 'sidebar', view: 'month' },
   [ROUTES.OPERATIONS.BROADCASTS]: { ref: 'sidebar', tab: 'announcements' },
+  [ROUTES.OPERATIONS.MEETINGS]: { ref: 'sidebar', tab: 'all', view: 'list' },
   [ROUTES.OPERATIONS.ASSETS]: { ref: 'sidebar', tab: 'assigned', view: 'table' },
   [ROUTES.OPERATIONS.ACTIVITIES]: { ref: 'sidebar', tab: 'timeline', filter: 'all' },
   [ROUTES.OPERATIONS.VENDOR_MANAGEMENT]: { ref: 'sidebar', tab: 'all' },

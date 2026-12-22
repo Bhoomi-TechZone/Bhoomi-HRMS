@@ -161,12 +161,26 @@ router.get('/stats', auth, checkPermission('employees', 'read'), async (req, res
   }
 });
 
-// Get all employees for dropdowns (basic info, auth only)
+// Get all employees for dropdowns (supports optional ?branch=<id|unassigned|all> filter)
 router.get('/list', auth, async (req, res) => {
   try {
-    const employees = await User.find({ isActive: true })
-      .select('firstName lastName employeeId designation role isActive email phone department officialEmail joiningDate dateOfBirth dob isManager assignedManager profileImage')
+    const mongoose = require('mongoose');
+    const branchParam = String(req.query.branch || '').trim();
+    const filter = { isActive: true };
+
+    if (branchParam === 'unassigned') {
+      filter.$or = [{ branch: null }, { branch: { $exists: false } }];
+    } else if (branchParam && branchParam !== 'all') {
+      if (!mongoose.isValidObjectId(branchParam)) {
+        return res.json([]);
+      }
+      filter.branch = branchParam;
+    }
+
+    const employees = await User.find(filter)
+      .select('firstName lastName employeeId designation role branch isActive email phone department officialEmail joiningDate dateOfBirth dob isManager assignedManager profileImage')
       .populate('role', 'name')
+      .populate('branch', 'branchName branchCode city')
       .populate('assignedManager', 'firstName lastName employeeId')
       .sort({ firstName: 1 });
     res.json(employees);
