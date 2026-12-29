@@ -83,18 +83,36 @@ async function deleteFromR2(key) {
     }
 }
 
+function isR2Configured() {
+    return Boolean(
+        R2_BUCKET &&
+        process.env.CLOUDFLARE_R2_ACCOUNT_ID &&
+        process.env.CLOUDFLARE_R2_ACCESS_KEY_ID &&
+        process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY &&
+        process.env.CLOUDFLARE_R2_ENDPOINT
+    );
+}
+
 /**
  * Generate signed URL for temporary access to private files
  * @param {string} key - The file key/path in R2
  * @param {number} expiresIn - URL expiration time in seconds (default: 3600)
+ * @param {object} options - Optional ResponseContentType / ResponseContentDisposition
  * @returns {Promise<string>}
  */
-async function getSignedUrlForR2(key, expiresIn = 3600) {
+async function getSignedUrlForR2(key, expiresIn = 3600, options = {}) {
     try {
-        const command = new GetObjectCommand({
+        const commandInput = {
             Bucket: R2_BUCKET,
             Key: key,
-        });
+        };
+        if (options.responseContentType) {
+            commandInput.ResponseContentType = options.responseContentType;
+        }
+        if (options.responseContentDisposition) {
+            commandInput.ResponseContentDisposition = options.responseContentDisposition;
+        }
+        const command = new GetObjectCommand(commandInput);
 
         const signedUrl = await getSignedUrl(r2Client, command, { expiresIn });
         return signedUrl;
@@ -336,15 +354,8 @@ function buildContentDisposition(disposition, filename) {
     return `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`;
 }
 
-/**
- * Stream a stored document (Cloudflare R2 first, optional local filesystem fallback)
- * directly through the Express response to avoid cross-origin XHR redirect/CORS failures.
- */
-async function streamStoredDocument(res, document, { disposition = 'inline', resolveLocalPath } = {}) {
-    const fallbackName = document.filepath ? path.basename(String(document.filepath).split('?')[0]) : 'document';
-    const filename = document.filename || fallbackName || 'document';
-    const mimeType = resolveDocumentMimeType(document.mimetype, filename);
-
+function resolveDocumentR2Key(document) {
+    if (!document) return null;
     let r2Key = document.r2Key || null;
     if (!r2Key && /^https?:\/\//i.test(String(document.filepath || ''))) {
         r2Key = extractKeyFromUrl(document.filepath);
@@ -352,15 +363,63 @@ async function streamStoredDocument(res, document, { disposition = 'inline', res
     if (r2Key && R2_BUCKET && r2Key.startsWith(`${R2_BUCKET}/`)) {
         r2Key = r2Key.slice(R2_BUCKET.length + 1);
     }
+    return r2Key || null;
+}
 
-    if (r2Key) {
+async function getDocumentPreviewPayload(document, { expiresIn = 900 } = {}) {
+    const fallbackName = document?.filepath ? path.basename(String(document.filepath).split('?')[0]) : 'document';
+    const filename = document?.filename || fallbackName || 'document';
+    const mimeType = resolveDocumentMimeType(document?.mimetype, filename);
+    const r2Key = resolveDocumentR2Key(document);
+
+    if (r2Key && isR2Configured()) {
         try {
-            const buffer = await getBufferFromR2(r2Key);
+            const url = await getSignedUrlForR2(r2Key, expiresIn, {
+                responseContentType: mimeType,
+                responseContentDisposition: buildContentDisposition('inline', filename),
+            });
+            return { direct: true, url, mimetype: mimeType, filename };
+        } catch (err) {
+            console.warn(`R2 presign failed for key "${r2Key}":`, err.message);
+        }
+    }
+    return { direct: false, url: null, mimetype: mimeType, filename };
+}
+
+/**
+ * Stream a stored document (Cloudflare R2 first, optional local filesystem fallback)
+ * directly through the Express response using streaming pipe when available.
+ */
+async function streamStoredDocument(res, document, { disposition = 'inline', resolveLocalPath } = {}) {
+    const fallbackName = document.filepath ? path.basename(String(document.filepath).split('?')[0]) : 'document';
+    const filename = document.filename || fallbackName || 'document';
+    const mimeType = resolveDocumentMimeType(document.mimetype, filename);
+
+    const r2Key = resolveDocumentR2Key(document);
+
+    if (r2Key && isR2Configured()) {
+        try {
+            const command = new GetObjectCommand({
+                Bucket: R2_BUCKET,
+                Key: r2Key,
+            });
+            const r2Response = await r2Client.send(command);
             res.setHeader('Content-Type', mimeType);
             res.setHeader('Content-Disposition', buildContentDisposition(disposition, filename));
-            res.setHeader('Content-Length', buffer.length);
+            if (r2Response.ContentLength) {
+                res.setHeader('Content-Length', r2Response.ContentLength);
+            }
             res.setHeader('Cache-Control', 'private, max-age=3600');
-            return res.send(buffer);
+
+            if (r2Response.Body && typeof r2Response.Body.pipe === 'function') {
+                return r2Response.Body.pipe(res);
+            }
+            if (typeof r2Response.Body?.transformToByteArray === 'function') {
+                const byteArray = await r2Response.Body.transformToByteArray();
+                const buffer = Buffer.from(byteArray);
+                res.setHeader('Content-Length', buffer.length);
+                return res.send(buffer);
+            }
         } catch (r2Err) {
             console.warn(`R2 read failed for key "${r2Key}":`, r2Err.message);
             // Fall through to local path check if legacy file also exists locally
@@ -391,5 +450,7 @@ module.exports = {
     uploadMultipleR2Middleware,
     extractKeyFromUrl,
     resolveDocumentMimeType,
+    resolveDocumentR2Key,
+    getDocumentPreviewPayload,
     streamStoredDocument,
 };

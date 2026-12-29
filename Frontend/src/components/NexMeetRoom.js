@@ -21,6 +21,9 @@ import {
   Clock,
   SlidersHorizontal,
   Wifi,
+  Loader2,
+  UserCheck,
+  UserX,
 } from 'lucide-react';
 import { Room, RoomEvent, Track, VideoPresets } from 'livekit-client';
 import api from '../api/axios';
@@ -59,7 +62,13 @@ function LiveKitMediaElement({ track, isAudio = false, muted = false, className 
   useEffect(() => {
     const el = elRef.current;
     if (!track || !el) return undefined;
+    el.autoplay = true;
+    el.playsInline = true;
+    el.muted = muted;
     track.attach(el);
+    if (typeof el.play === 'function') {
+      el.play().catch(() => {});
+    }
     return () => {
       try {
         track.detach(el);
@@ -67,7 +76,7 @@ function LiveKitMediaElement({ track, isAudio = false, muted = false, className 
         // Ignore cleanup errors if element already unmounted
       }
     };
-  }, [track]);
+  }, [track, muted]);
 
   if (!track) return null;
   if (isAudio) {
@@ -83,6 +92,9 @@ function StreamMediaElement({ stream, isAudio = false, muted = false, className 
     const el = elRef.current;
     if (!el) return;
     el.srcObject = stream || null;
+    if (stream && typeof el.play === 'function') {
+      el.play().catch(() => {});
+    }
   }, [stream]);
 
   if (!stream) return null;
@@ -95,6 +107,7 @@ function StreamMediaElement({ stream, isAudio = false, muted = false, className 
 function NexMeetRoom({
   meeting,
   currentUser,
+  initialAdmissionStatus = 'admitted',
   branches = [],
   resolveParticipantProfile,
   onAddParticipants,
@@ -103,6 +116,7 @@ function NexMeetRoom({
   onLeave,
 }) {
   const { socket } = useAuth();
+  const [admissionStatus, setAdmissionStatus] = useState(initialAdmissionStatus); // admitted | waiting | rejected
   const [elapsedSec, setElapsedSec] = useState(0);
   const [micOn, setMicOn] = useState(false);
   const [camOn, setCamOn] = useState(false);
@@ -112,6 +126,7 @@ function NexMeetRoom({
   const [hostControlsOn, setHostControlsOn] = useState(true);
   const [mediaNotice, setMediaNotice] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [admittingUserId, setAdmittingUserId] = useState('');
 
   // SFU / WebRTC runtime state
   const [transportMode, setTransportMode] = useState('connecting'); // connecting | livekit | p2p
@@ -148,16 +163,27 @@ function NexMeetRoom({
   const iceServersRef = useRef([{ urls: 'stun:stun.l.google.com:19302' }]);
   const sidebarOpenRef = useRef(sidebarOpen);
   const sidebarTabRef = useRef(sidebarTab);
+  const onLeaveRef = useRef(onLeave);
+  const camOnRef = useRef(camOn);
+  const micOnRef = useRef(micOn);
+
+  useEffect(() => {
+    setAdmissionStatus(initialAdmissionStatus);
+  }, [initialAdmissionStatus, meeting?.id]);
 
   useEffect(() => {
     sidebarOpenRef.current = sidebarOpen;
     sidebarTabRef.current = sidebarTab;
   }, [sidebarOpen, sidebarTab]);
 
-  const onLeaveRef = useRef(onLeave);
   useEffect(() => {
     onLeaveRef.current = onLeave;
   }, [onLeave]);
+
+  useEffect(() => {
+    camOnRef.current = camOn;
+    micOnRef.current = micOn;
+  }, [camOn, micOn]);
 
   const currentUserName = useMemo(() => {
     const full = `${currentUser?.firstName || ''} ${currentUser?.lastName || ''}`.trim();
@@ -169,11 +195,34 @@ function NexMeetRoom({
     [currentUser]
   );
 
-  // Call duration timer
+  const isHost = useMemo(
+    () => Boolean(myUserId && String(meeting?.host || '') === myUserId),
+    [meeting?.host, myUserId]
+  );
+
+  const canEndForAll = isHost;
+
+  // Bind local preview video whenever camOn turns true or view transitions from Waiting -> Admitted
   useEffect(() => {
+    if (camOn && localStreamRef.current && localVideoRef.current && !localLivekitVideoTrack) {
+      localVideoRef.current.srcObject = localStreamRef.current;
+      localVideoRef.current.play?.().catch(() => {});
+    }
+  }, [camOn, admissionStatus, localLivekitVideoTrack, screenSharing]);
+
+  useEffect(() => {
+    if (screenSharing && screenStreamRef.current && screenVideoRef.current && !localLivekitScreenTrack) {
+      screenVideoRef.current.srcObject = screenStreamRef.current;
+      screenVideoRef.current.play?.().catch(() => {});
+    }
+  }, [screenSharing, localLivekitScreenTrack]);
+
+  // Call duration timer (starts once admitted into meeting)
+  useEffect(() => {
+    if (admissionStatus !== 'admitted') return undefined;
     const id = setInterval(() => setElapsedSec((prev) => prev + 1), 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [admissionStatus]);
 
   // Sync messages when meeting prop updates
   useEffect(() => {
@@ -218,6 +267,81 @@ function NexMeetRoom({
 
   useEffect(() => () => stopAllMedia(), [stopAllMedia]);
 
+  // Waiting Room listener + polling until Host admits or declines
+  useEffect(() => {
+    if (admissionStatus !== 'waiting' || !meeting?.id) return undefined;
+    let cancelled = false;
+
+    const completeAdmission = async () => {
+      if (cancelled) return;
+      try {
+        const res = await api.post(`/meetings/${meeting.id}/join`);
+        if (cancelled) return;
+        const updated = res?.data?.meeting;
+        if (updated) onMeetingSync?.(updated);
+        if (res?.data?.admissionStatus === 'admitted') {
+          setAdmissionStatus('admitted');
+        }
+      } catch (err) {
+        if (err?.response?.status === 410 && !cancelled) {
+          stopAllMedia();
+          onLeaveRef.current?.(false);
+        }
+      }
+    };
+
+    const handleAdmitted = ({ meetingId }) => {
+      if (meetingId === meeting.id) completeAdmission();
+    };
+
+    const handleDenied = ({ meetingId }) => {
+      if (meetingId === meeting.id && !cancelled) {
+        setAdmissionStatus('rejected');
+      }
+    };
+
+    const handleEndedWhileWaiting = ({ meetingId }) => {
+      if (meetingId === meeting.id && !cancelled) {
+        stopAllMedia();
+        onLeaveRef.current?.(false);
+      }
+    };
+
+    if (socket) {
+      socket.on('meeting:admission-granted', handleAdmitted);
+      socket.on('meeting:admission-denied', handleDenied);
+      socket.on('meeting:ended', handleEndedWhileWaiting);
+    }
+
+    const pollTimer = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await api.get(`/meetings/${meeting.id}/lobby-status`);
+        const next = res?.data?.admissionStatus;
+        if (next === 'admitted') {
+          await completeAdmission();
+        } else if (next === 'rejected') {
+          setAdmissionStatus('rejected');
+        } else if (next === 'expired') {
+          stopAllMedia();
+          onLeaveRef.current?.(false);
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 3500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+      if (socket) {
+        socket.off('meeting:admission-granted', handleAdmitted);
+        socket.off('meeting:admission-denied', handleDenied);
+        socket.off('meeting:ended', handleEndedWhileWaiting);
+      }
+    };
+  }, [admissionStatus, meeting?.id, socket, onMeetingSync, stopAllMedia]);
+
   // Snapshot LiveKit remote & local track states cleanly into React state
   const syncLivekitState = useCallback((room) => {
     if (!room) return;
@@ -226,28 +350,52 @@ function NexMeetRoom({
       const camPub = rp.getTrackPublication(Track.Source.Camera);
       const micPub = rp.getTrackPublication(Track.Source.Microphone);
       const screenPub = rp.getTrackPublication(Track.Source.ScreenShare);
+
+      const camVideoTrack = camPub?.videoTrack || (camPub?.track?.kind === 'video' ? camPub.track : null);
+      const micAudioTrack = micPub?.audioTrack || (micPub?.track?.kind === 'audio' ? micPub.track : null);
+      const screenVideoTrack = screenPub?.videoTrack || (screenPub?.track?.kind === 'video' ? screenPub.track : null);
+
       return {
         identity: rp.identity,
         name: meta.name || rp.name || 'Employee',
         role: meta.role || 'Employee',
         email: meta.email || '',
         profileImage: meta.profileImage || '',
-        camTrack: camPub?.isSubscribed && !camPub?.isMuted ? camPub.videoTrack : null,
-        micTrack: micPub?.isSubscribed ? micPub.audioTrack : null,
-        screenTrack: screenPub?.isSubscribed ? screenPub.videoTrack : null,
+        camTrack: camVideoTrack && !camPub?.isMuted ? camVideoTrack : null,
+        micTrack: micAudioTrack || null,
+        screenTrack: screenVideoTrack || null,
         micOn: Boolean(micPub && !micPub.isMuted),
-        camOn: Boolean(camPub && !camPub.isMuted),
+        camOn: Boolean(camVideoTrack && !camPub?.isMuted),
       };
     });
     setLivekitParticipants(remotes);
 
     const localCamPub = room.localParticipant?.getTrackPublication(Track.Source.Camera);
     const localScreenPub = room.localParticipant?.getTrackPublication(Track.Source.ScreenShare);
-    setLocalLivekitVideoTrack(localCamPub && !localCamPub.isMuted ? localCamPub.videoTrack : null);
-    setLocalLivekitScreenTrack(localScreenPub ? localScreenPub.videoTrack : null);
+    const localCamTrack = localCamPub?.videoTrack || (localCamPub?.track?.kind === 'video' ? localCamPub.track : null);
+    const localScreenTrack = localScreenPub?.videoTrack || (localScreenPub?.track?.kind === 'video' ? localScreenPub.track : null);
+    setLocalLivekitVideoTrack(localCamTrack && !localCamPub?.isMuted ? localCamTrack : null);
+    setLocalLivekitScreenTrack(localScreenTrack || null);
   }, []);
 
-  // Create RTCPeerConnection helper for P2P fallback when LiveKit env vars are not yet configured
+  // Renegotiate an RTCPeerConnection cleanly whenever local tracks are added or removed
+  const renegotiatePeer = useCallback(async (targetSocketId, pc) => {
+    if (!socket || !meeting?.id || !targetSocketId || !pc) return;
+    if (pc.signalingState !== 'stable') return;
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('meeting:signal', {
+        meetingId: meeting.id,
+        targetSocketId,
+        signal: { type: 'offer', sdp: pc.localDescription },
+      });
+    } catch {
+      // Ignore transient renegotiation failure
+    }
+  }, [socket, meeting?.id]);
+
+  // Create RTCPeerConnection helper for P2P fallback mode
   const createPeerConnection = useCallback((targetSocketId, shouldOffer) => {
     if (!socket || !meeting?.id || !targetSocketId) return null;
     if (peerConnectionsRef.current.has(targetSocketId)) {
@@ -262,6 +410,11 @@ function NexMeetRoom({
         pc.addTrack(track, localStreamRef.current);
       });
     }
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((track) => {
+        pc.addTrack(track, screenStreamRef.current);
+      });
+    }
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
@@ -274,10 +427,13 @@ function NexMeetRoom({
     };
 
     pc.ontrack = (event) => {
-      const [stream] = event.streams;
-      if (stream) {
-        setRemoteStreamsBySocket((prev) => ({ ...prev, [targetSocketId]: stream }));
-      }
+      const stream = event.streams?.[0] || new MediaStream([event.track]);
+      setRemoteStreamsBySocket((prev) => {
+        const current = Array.isArray(prev[targetSocketId]) ? prev[targetSocketId] : [];
+        const exists = current.some((s) => s.id === stream.id);
+        const nextList = exists ? [...current] : [...current, stream];
+        return { ...prev, [targetSocketId]: nextList };
+      });
     };
 
     pc.onconnectionstatechange = () => {
@@ -291,30 +447,25 @@ function NexMeetRoom({
     };
 
     if (shouldOffer) {
-      pc.createOffer()
-        .then((offer) => pc.setLocalDescription(offer).then(() => offer))
-        .then((offer) => {
-          socket.emit('meeting:signal', {
-            meetingId: meeting.id,
-            targetSocketId,
-            signal: { type: 'offer', sdp: offer },
-          });
-        })
-        .catch(() => {});
+      renegotiatePeer(targetSocketId, pc);
     }
 
     return pc;
-  }, [socket, meeting?.id]);
+  }, [socket, meeting?.id, renegotiatePeer]);
 
-  // Connect to LiveKit SFU (if configured) + Socket.IO room signaling & live sync
+  // Connect to LiveKit SFU + Socket.IO room once admitted
   useEffect(() => {
-    if (!meeting?.id) return undefined;
+    if (admissionStatus !== 'admitted' || !meeting?.id) return undefined;
     let cancelled = false;
-
     const meetingId = meeting.id;
 
     if (socket) {
-      socket.emit('meeting:join-room', { meetingId, micOn: false, camOn: false, handRaised: false });
+      socket.emit('meeting:join-room', {
+        meetingId,
+        micOn: micOnRef.current,
+        camOn: camOnRef.current,
+        handRaised: false,
+      });
     }
 
     api.post(`/meetings/${meetingId}/token`)
@@ -342,12 +493,16 @@ function NexMeetRoom({
           room
             .on(RoomEvent.ParticipantConnected, refresh)
             .on(RoomEvent.ParticipantDisconnected, refresh)
+            .on(RoomEvent.TrackPublished, refresh)
+            .on(RoomEvent.TrackUnpublished, refresh)
             .on(RoomEvent.TrackSubscribed, refresh)
             .on(RoomEvent.TrackUnsubscribed, refresh)
+            .on(RoomEvent.TrackSubscriptionStatusChanged, refresh)
             .on(RoomEvent.TrackMuted, refresh)
             .on(RoomEvent.TrackUnmuted, refresh)
             .on(RoomEvent.LocalTrackPublished, refresh)
             .on(RoomEvent.LocalTrackUnpublished, refresh)
+            .on(RoomEvent.ConnectionStateChanged, refresh)
             .on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
               if (!cancelled) {
                 setActiveSpeakerIds(new Set(speakers.map((s) => s.identity)));
@@ -362,6 +517,19 @@ function NexMeetRoom({
             room.disconnect();
             return;
           }
+
+          // Stop pre-join local stream tracks before handing off camera/mic publishing to LiveKit
+          if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach((t) => t.stop());
+            localStreamRef.current = null;
+          }
+          if (camOnRef.current) {
+            await room.localParticipant.setCameraEnabled(true).catch(() => setCamOn(false));
+          }
+          if (micOnRef.current) {
+            await room.localParticipant.setMicrophoneEnabled(true).catch(() => setMicOn(false));
+          }
+
           setTransportMode('livekit');
           syncLivekitState(room);
         } else {
@@ -373,6 +541,10 @@ function NexMeetRoom({
         if (err?.response?.status === 410) {
           stopAllMedia();
           onLeaveRef.current?.(false);
+          return;
+        }
+        if (err?.response?.status === 403 && err?.response?.data?.waitingForHost) {
+          setAdmissionStatus('waiting');
           return;
         }
         setTransportMode('p2p');
@@ -392,11 +564,11 @@ function NexMeetRoom({
         lkRoomRef.current = null;
       }
     };
-  }, [meeting?.id, socket, syncLivekitState, stopAllMedia]);
+  }, [admissionStatus, meeting?.id, socket, syncLivekitState, stopAllMedia]);
 
   // Socket.IO room event listeners (live peer state, P2P fallback signaling, chat push, mute-all)
   useEffect(() => {
-    if (!socket || !meeting?.id) return undefined;
+    if (admissionStatus !== 'admitted' || !socket || !meeting?.id) return undefined;
 
     const handleRoomPeers = ({ meetingId, peers }) => {
       if (meetingId !== meeting.id) return;
@@ -460,16 +632,26 @@ function NexMeetRoom({
       if (!pc) return;
       try {
         if (signal.type === 'offer' && signal.sdp) {
-          await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+          // Handle polite glare cleanly if both peers offered concurrently
+          if (pc.signalingState !== 'stable') {
+            await Promise.all([
+              pc.setLocalDescription({ type: 'rollback' }).catch(() => {}),
+              pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)),
+            ]);
+          } else {
+            await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+          }
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           socket.emit('meeting:signal', {
             meetingId: meeting.id,
             targetSocketId: fromSocketId,
-            signal: { type: 'answer', sdp: answer },
+            signal: { type: 'answer', sdp: pc.localDescription },
           });
         } else if (signal.type === 'answer' && signal.sdp) {
-          await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+          if (pc.signalingState === 'have-local-offer') {
+            await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+          }
         } else if (signal.type === 'candidate' && signal.candidate) {
           await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
         }
@@ -500,10 +682,19 @@ function NexMeetRoom({
       }
     };
 
+    const handleLobbyUpdated = ({ meetingId, waitingUsers, meeting: updated }) => {
+      if (meetingId !== meeting.id) return;
+      if (updated?.id === meeting.id) {
+        onMeetingSync?.(updated);
+      } else if (Array.isArray(waitingUsers)) {
+        onMeetingSync?.({ ...meeting, waitingUsers });
+      }
+    };
+
     const handleMeetingEnded = ({ meetingId }) => {
       if (meetingId === meeting.id) {
         stopAllMedia();
-        onLeave?.(false);
+        onLeaveRef.current?.(false);
       }
     };
 
@@ -515,6 +706,7 @@ function NexMeetRoom({
     socket.on('meeting:signal', handleSignal);
     socket.on('meeting:chat-message', handleLiveChat);
     socket.on('meeting:updated', handleMeetingUpdated);
+    socket.on('meeting:lobby-updated', handleLobbyUpdated);
     socket.on('meeting:ended', handleMeetingEnded);
 
     return () => {
@@ -526,9 +718,10 @@ function NexMeetRoom({
       socket.off('meeting:signal', handleSignal);
       socket.off('meeting:chat-message', handleLiveChat);
       socket.off('meeting:updated', handleMeetingUpdated);
+      socket.off('meeting:lobby-updated', handleLobbyUpdated);
       socket.off('meeting:ended', handleMeetingEnded);
     };
-  }, [socket, meeting?.id, myUserId, createPeerConnection, onMeetingSync, stopAllMedia, onLeave]);
+  }, [admissionStatus, socket, meeting, myUserId, createPeerConnection, onMeetingSync, stopAllMedia]);
 
   // Dynamically fetch real employees for selected branch when Add People opens or branch changes
   useEffect(() => {
@@ -554,10 +747,10 @@ function NexMeetRoom({
   }, [showAddPeople, addBranchId]);
 
   const emitLocalState = useCallback((patch) => {
-    if (socket && meeting?.id) {
+    if (admissionStatus === 'admitted' && socket && meeting?.id) {
       socket.emit('meeting:state-update', { meetingId: meeting.id, ...patch });
     }
-  }, [socket, meeting?.id]);
+  }, [admissionStatus, socket, meeting?.id]);
 
   const handleToggleCam = async () => {
     setMediaNotice('');
@@ -583,6 +776,19 @@ function NexMeetRoom({
           localStreamRef.current.removeTrack(t);
         });
       }
+      peerConnectionsRef.current.forEach((pc, sid) => {
+        let removed = false;
+        pc.getSenders().forEach((sender) => {
+          if (sender.track && sender.track.kind === 'video') {
+            const isScreen = screenStreamRef.current?.getVideoTracks().some((st) => st.id === sender.track.id);
+            if (!isScreen) {
+              pc.removeTrack(sender);
+              removed = true;
+            }
+          }
+        });
+        if (removed) renegotiatePeer(sid, pc);
+      });
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = null;
       }
@@ -603,21 +809,23 @@ function NexMeetRoom({
       } else {
         stream.getVideoTracks().forEach((t) => localStreamRef.current.addTrack(t));
       }
-      peerConnectionsRef.current.forEach((pc) => {
-        const videoTrack = localStreamRef.current.getVideoTracks()[0];
-        if (videoTrack) {
-          const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-          if (sender) sender.replaceTrack(videoTrack).catch(() => {});
-          else pc.addTrack(videoTrack, localStreamRef.current);
-        }
-      });
+      const videoTrack = localStreamRef.current.getVideoTracks()[0];
+      if (videoTrack) {
+        peerConnectionsRef.current.forEach((pc, sid) => {
+          const sender = pc.getSenders().find((s) => (
+            s.track?.kind === 'video'
+            && !screenStreamRef.current?.getVideoTracks().some((st) => st.id === s.track?.id)
+          ));
+          if (sender) {
+            sender.replaceTrack(videoTrack).catch(() => {});
+          } else {
+            pc.addTrack(videoTrack, localStreamRef.current);
+            renegotiatePeer(sid, pc);
+          }
+        });
+      }
       setCamOn(true);
       emitLocalState({ camOn: true });
-      requestAnimationFrame(() => {
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = localStreamRef.current;
-        }
-      });
     } catch {
       setMediaNotice('Camera permission blocked or no camera device detected. Showing profile avatar instead.');
       setCamOn(false);
@@ -648,6 +856,16 @@ function NexMeetRoom({
           localStreamRef.current.removeTrack(t);
         });
       }
+      peerConnectionsRef.current.forEach((pc, sid) => {
+        let removed = false;
+        pc.getSenders().forEach((sender) => {
+          if (sender.track?.kind === 'audio') {
+            pc.removeTrack(sender);
+            removed = true;
+          }
+        });
+        if (removed) renegotiatePeer(sid, pc);
+      });
       setMicOn(false);
       emitLocalState({ micOn: false });
       return;
@@ -665,14 +883,18 @@ function NexMeetRoom({
       } else {
         localStreamRef.current = audioStream;
       }
-      peerConnectionsRef.current.forEach((pc) => {
-        const audioTrack = localStreamRef.current.getAudioTracks()[0];
-        if (audioTrack) {
+      const audioTrack = localStreamRef.current.getAudioTracks()[0];
+      if (audioTrack) {
+        peerConnectionsRef.current.forEach((pc, sid) => {
           const sender = pc.getSenders().find((s) => s.track?.kind === 'audio');
-          if (sender) sender.replaceTrack(audioTrack).catch(() => {});
-          else pc.addTrack(audioTrack, localStreamRef.current);
-        }
-      });
+          if (sender) {
+            sender.replaceTrack(audioTrack).catch(() => {});
+          } else {
+            pc.addTrack(audioTrack, localStreamRef.current);
+            renegotiatePeer(sid, pc);
+          }
+        });
+      }
       setMicOn(true);
       emitLocalState({ micOn: true });
     } catch {
@@ -680,6 +902,25 @@ function NexMeetRoom({
       setMicOn(false);
     }
   };
+
+  const stopP2PScreenShare = useCallback(() => {
+    const oldTracks = screenStreamRef.current?.getTracks() || [];
+    const oldIds = new Set(oldTracks.map((t) => t.id));
+    oldTracks.forEach((t) => t.stop());
+    screenStreamRef.current = null;
+    peerConnectionsRef.current.forEach((pc, sid) => {
+      let removed = false;
+      pc.getSenders().forEach((sender) => {
+        if (sender.track && oldIds.has(sender.track.id)) {
+          pc.removeTrack(sender);
+          removed = true;
+        }
+      });
+      if (removed) renegotiatePeer(sid, pc);
+    });
+    setScreenSharing(false);
+    emitLocalState({ screenSharing: false, screenStreamId: '' });
+  }, [emitLocalState, renegotiatePeer]);
 
   const handleToggleScreenShare = async () => {
     setMediaNotice('');
@@ -698,12 +939,7 @@ function NexMeetRoom({
     }
 
     if (!nextScreen) {
-      if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach((t) => t.stop());
-        screenStreamRef.current = null;
-      }
-      setScreenSharing(false);
-      emitLocalState({ screenSharing: false });
+      stopP2PScreenShare();
       return;
     }
 
@@ -718,18 +954,15 @@ function NexMeetRoom({
       const [videoTrack] = stream.getVideoTracks();
       if (videoTrack) {
         videoTrack.onended = () => {
-          screenStreamRef.current = null;
-          setScreenSharing(false);
-          emitLocalState({ screenSharing: false });
+          stopP2PScreenShare();
         };
+        peerConnectionsRef.current.forEach((pc, sid) => {
+          pc.addTrack(videoTrack, stream);
+          renegotiatePeer(sid, pc);
+        });
       }
       setScreenSharing(true);
-      emitLocalState({ screenSharing: true });
-      requestAnimationFrame(() => {
-        if (screenVideoRef.current) {
-          screenVideoRef.current.srcObject = stream;
-        }
-      });
+      emitLocalState({ screenSharing: true, screenStreamId: stream.id });
     } catch {
       setScreenSharing(false);
     }
@@ -749,18 +982,43 @@ function NexMeetRoom({
     }
   };
 
+  const handleAdmitParticipant = async (userId, admitAll = false) => {
+    if (!meeting?.id) return;
+    setAdmittingUserId(admitAll ? 'all' : userId);
+    try {
+      const res = await api.post(`/meetings/${meeting.id}/admit`, admitAll ? { admitAll: true } : { userId });
+      if (res?.data?.meeting) {
+        onMeetingSync?.(res.data.meeting);
+      }
+    } catch (err) {
+      setMediaNotice(err?.response?.data?.message || 'Unable to admit participant.');
+    } finally {
+      setAdmittingUserId('');
+    }
+  };
+
+  const handleRejectParticipant = async (userId) => {
+    if (!meeting?.id || !userId) return;
+    setAdmittingUserId(userId);
+    try {
+      const res = await api.post(`/meetings/${meeting.id}/reject`, { userId });
+      if (res?.data?.meeting) {
+        onMeetingSync?.(res.data.meeting);
+      }
+    } catch (err) {
+      setMediaNotice(err?.response?.data?.message || 'Unable to decline participant.');
+    } finally {
+      setAdmittingUserId('');
+    }
+  };
+
   const handleLeaveCall = (endForAll = false) => {
-    if (socket && meeting?.id) {
+    if (admissionStatus === 'admitted' && socket && meeting?.id) {
       socket.emit('meeting:leave-room', { meetingId: meeting.id });
     }
     stopAllMedia();
     onLeave?.(Boolean(endForAll));
   };
-
-  const roleNameLower = String(currentUser?.role?.name || '').toLowerCase().trim();
-  const canEndForAll = String(meeting?.host || '') === myUserId
-    || ['admin', 'super admin', 'director'].includes(roleNameLower)
-    || Boolean(currentUser?.isAdmin);
 
   const handleCopyInvite = () => {
     if (!meeting?.meetingLink) return;
@@ -799,6 +1057,11 @@ function NexMeetRoom({
     return raw.map((p) => (resolveParticipantProfile ? resolveParticipantProfile(p) : p));
   }, [meeting, resolveParticipantProfile]);
 
+  const waitingLobbyUsers = useMemo(
+    () => (Array.isArray(meeting?.waitingUsers) ? meeting.waitingUsers : []),
+    [meeting?.waitingUsers]
+  );
+
   const handStateByUserId = useMemo(() => {
     const map = new Map();
     socketPeers.forEach((sp) => {
@@ -809,7 +1072,7 @@ function NexMeetRoom({
 
   // Unified list of live remote peers currently connected in room (either LiveKit SFU or Socket.IO P2P)
   const liveConnectedPeers = useMemo(() => {
-    if (transportMode === 'livekit' && livekitParticipants.length > 0) {
+    if (transportMode === 'livekit') {
       return livekitParticipants.map((lp) => {
         const peerState = handStateByUserId.get(String(lp.identity));
         return {
@@ -826,29 +1089,44 @@ function NexMeetRoom({
           livekitCamTrack: lp.camTrack,
           livekitMicTrack: lp.micTrack,
           livekitScreenTrack: lp.screenTrack,
-          p2pStream: null,
+          p2pCamStream: null,
+          p2pAudioStream: null,
+          p2pScreenStream: null,
         };
       });
     }
 
     return socketPeers
       .filter((sp) => String(sp.userId) !== myUserId)
-      .map((sp) => ({
-        key: sp.socketId,
-        userId: sp.userId,
-        name: sp.name,
-        role: sp.role,
-        email: sp.email,
-        profileImage: sp.profileImage,
-        micOn: Boolean(sp.micOn),
-        camOn: Boolean(sp.camOn),
-        handRaised: Boolean(sp.handRaised),
-        isSpeaking: false,
-        livekitCamTrack: null,
-        livekitMicTrack: null,
-        livekitScreenTrack: null,
-        p2pStream: remoteStreamsBySocket[sp.socketId] || null,
-      }));
+      .map((sp) => {
+        const streams = Array.isArray(remoteStreamsBySocket[sp.socketId]) ? remoteStreamsBySocket[sp.socketId] : [];
+        const p2pScreenStream = sp.screenSharing && sp.screenStreamId
+          ? streams.find((s) => s.id === sp.screenStreamId) || null
+          : null;
+        const p2pCamStream = streams.find((s) => (
+          s.id !== sp.screenStreamId && s.getVideoTracks().some((t) => t.readyState === 'live')
+        )) || null;
+        const p2pAudioStream = streams.find((s) => s.getAudioTracks().some((t) => t.readyState === 'live')) || null;
+
+        return {
+          key: sp.socketId,
+          userId: sp.userId,
+          name: sp.name,
+          role: sp.role,
+          email: sp.email,
+          profileImage: sp.profileImage,
+          micOn: Boolean(sp.micOn),
+          camOn: Boolean(sp.camOn && p2pCamStream),
+          handRaised: Boolean(sp.handRaised),
+          isSpeaking: false,
+          livekitCamTrack: null,
+          livekitMicTrack: null,
+          livekitScreenTrack: null,
+          p2pCamStream,
+          p2pAudioStream,
+          p2pScreenStream,
+        };
+      });
   }, [transportMode, livekitParticipants, socketPeers, handStateByUserId, activeSpeakerIds, remoteStreamsBySocket, myUserId]);
 
   const connectedUserIdSet = useMemo(
@@ -857,7 +1135,7 @@ function NexMeetRoom({
   );
 
   const remoteScreenShare = useMemo(
-    () => liveConnectedPeers.find((p) => p.livekitScreenTrack),
+    () => liveConnectedPeers.find((p) => p.livekitScreenTrack || p.p2pScreenStream),
     [liveConnectedPeers]
   );
 
@@ -908,6 +1186,114 @@ function NexMeetRoom({
   };
 
   if (!meeting) return null;
+
+  // Waiting / Declined Lobby Screen for non-host participants until Host admits them
+  if (admissionStatus !== 'admitted') {
+    const isRejected = admissionStatus === 'rejected';
+    return (
+      <div className="nexmeet-room-overlay" role="dialog" aria-label={`Waiting room for ${meeting.title}`}>
+        <header className="nexmeet-room-topbar">
+          <div className="nexmeet-room-brand-left">
+            <div className="nexmeet-room-logo">
+              <Video size={18} strokeWidth={2} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div className="nexmeet-room-heading">{meeting.title}</div>
+              <div className="nexmeet-room-submeta">
+                <span>Host: {meeting.hostName}</span>
+                <span>·</span>
+                <span>NexMeet Lobby</span>
+              </div>
+            </div>
+          </div>
+
+          <button type="button" className="nexmeet-top-leave-btn" onClick={() => handleLeaveCall(false)}>
+            <PhoneOff size={14} />
+            <span>Leave Lobby</span>
+          </button>
+        </header>
+
+        <div className="nexmeet-waiting-stage">
+          <div className="nexmeet-waiting-card">
+            <div className="nexmeet-waiting-preview">
+              {camOn ? (
+                <video ref={localVideoRef} autoPlay playsInline muted className="nexmeet-tile-video" />
+              ) : (
+                <div className="nexmeet-tile-center">
+                  <UserAvatar
+                    user={currentUser}
+                    name={currentUserName}
+                    size={86}
+                    bg="#166534"
+                    color="#ffffff"
+                  />
+                  <span className="nexmeet-tile-role">{currentUserName}</span>
+                </div>
+              )}
+
+              {!isRejected && (
+                <div className="nexmeet-waiting-controls">
+                  <button
+                    type="button"
+                    className={`nexmeet-ctrl-btn ${micOn ? 'active-state' : 'danger-state'}`}
+                    onClick={handleToggleMic}
+                    title={micOn ? 'Mute microphone' : 'Unmute microphone'}
+                  >
+                    {micOn ? <Mic size={17} /> : <MicOff size={17} />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`nexmeet-ctrl-btn ${camOn ? 'active-state' : 'danger-state'}`}
+                    onClick={handleToggleCam}
+                    title={camOn ? 'Turn off camera' : 'Turn on camera'}
+                  >
+                    {camOn ? <Video size={17} /> : <VideoOff size={17} />}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="nexmeet-waiting-info">
+              <div className={`nexmeet-waiting-status-pill ${isRejected ? 'rejected' : ''}`}>
+                {isRejected ? <UserX size={15} /> : <Loader2 size={15} className="meetings-btn-spin" />}
+                <span>{isRejected ? 'Request Declined' : 'Waiting for Host Approval'}</span>
+              </div>
+
+              <div>
+                <h2 style={{ margin: 0, fontSize: '21px', fontWeight: 700, color: '#0f172a', lineHeight: 1.3 }}>
+                  {isRejected
+                    ? 'You were not admitted to this meeting'
+                    : 'Asking to join this NexMeet call...'}
+                </h2>
+                <p style={{ margin: '8px 0 0', fontSize: '13.5px', color: '#475569', lineHeight: 1.6 }}>
+                  {isRejected
+                    ? `The host (${meeting.hostName}) declined this join request. Contact the organizer if you need access.`
+                    : `Please wait while ${meeting.hostName} reviews your request. You will enter the call automatically as soon as you are admitted.`}
+                </p>
+              </div>
+
+              {mediaNotice && (
+                <div className="nexmeet-media-notice">
+                  <span>{mediaNotice}</span>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
+                <button
+                  type="button"
+                  className="meetings-btn-secondary"
+                  onClick={() => handleLeaveCall(false)}
+                >
+                  <PhoneOff size={14} style={{ color: '#dc2626' }} />
+                  <span>{isRejected ? 'Back to Meetings' : 'Cancel & Leave'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="nexmeet-room-overlay" role="dialog" aria-label={`NexMeet room for ${meeting.title}`}>
@@ -971,6 +1357,60 @@ function NexMeetRoom({
       {/* Main Workspace: Stage + White Right Sidebar */}
       <div className="nexmeet-room-main">
         <section className="nexmeet-stage-wrap">
+          {/* Host Approval Floating Banner when attendees are waiting in lobby */}
+          {isHost && waitingLobbyUsers.length > 0 && (
+            <div className="nexmeet-lobby-banner">
+              <div className="nexmeet-lobby-banner-left">
+                <UserAvatar
+                  src={waitingLobbyUsers[0].profileImage}
+                  name={waitingLobbyUsers[0].name}
+                  size={34}
+                  bg="#fef3c7"
+                  color="#b45309"
+                />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#0f172a' }}>
+                    {waitingLobbyUsers.length === 1
+                      ? `${waitingLobbyUsers[0].name} wants to join this meeting`
+                      : `${waitingLobbyUsers[0].name} and ${waitingLobbyUsers.length - 1} more waiting to join`}
+                  </div>
+                  <div style={{ fontSize: '12px', color: '#64748b' }}>
+                    {[waitingLobbyUsers[0].role, waitingLobbyUsers[0].email].filter(Boolean).join(' · ') || 'Waiting in lobby'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="nexmeet-lobby-banner-actions">
+                {waitingLobbyUsers.length > 1 && (
+                  <button
+                    type="button"
+                    className="nexmeet-admit-btn"
+                    disabled={Boolean(admittingUserId)}
+                    onClick={() => handleAdmitParticipant(null, true)}
+                  >
+                    Admit All ({waitingLobbyUsers.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="nexmeet-deny-btn"
+                  disabled={admittingUserId === waitingLobbyUsers[0].user}
+                  onClick={() => handleRejectParticipant(waitingLobbyUsers[0].user)}
+                >
+                  Decline
+                </button>
+                <button
+                  type="button"
+                  className="nexmeet-admit-btn"
+                  disabled={admittingUserId === waitingLobbyUsers[0].user}
+                  onClick={() => handleAdmitParticipant(waitingLobbyUsers[0].user)}
+                >
+                  {admittingUserId === waitingLobbyUsers[0].user ? 'Admitting...' : 'Admit'}
+                </button>
+              </div>
+            </div>
+          )}
+
           {mediaNotice && (
             <div className="nexmeet-media-notice">
               <span>{mediaNotice}</span>
@@ -990,6 +1430,8 @@ function NexMeetRoom({
                 <LiveKitMediaElement track={localLivekitScreenTrack} muted className="nexmeet-screenshare-video" />
               ) : remoteScreenShare?.livekitScreenTrack ? (
                 <LiveKitMediaElement track={remoteScreenShare.livekitScreenTrack} muted className="nexmeet-screenshare-video" />
+              ) : remoteScreenShare?.p2pScreenStream ? (
+                <StreamMediaElement stream={remoteScreenShare.p2pScreenStream} muted className="nexmeet-screenshare-video" />
               ) : (
                 <video ref={screenVideoRef} autoPlay playsInline muted className="nexmeet-screenshare-video" />
               )}
@@ -1044,14 +1486,13 @@ function NexMeetRoom({
             {/* Live Connected Remote Participants (SFU or P2P streams) */}
             {liveConnectedPeers.map((peer, idx) => {
               const pal = AVATAR_PALETTE[idx % AVATAR_PALETTE.length];
-              const hasRemoteVideo = Boolean(peer.livekitCamTrack || (peer.camOn && peer.p2pStream));
               return (
                 <div key={peer.key} className={`nexmeet-tile${peer.isSpeaking ? ' speaking' : ''}`}>
                   {peer.livekitMicTrack && (
                     <LiveKitMediaElement track={peer.livekitMicTrack} isAudio />
                   )}
-                  {peer.p2pStream && !peer.livekitCamTrack && (
-                    <StreamMediaElement stream={peer.p2pStream} isAudio />
+                  {peer.p2pAudioStream && !peer.livekitMicTrack && (
+                    <StreamMediaElement stream={peer.p2pAudioStream} isAudio />
                   )}
 
                   {peer.livekitCamTrack ? (
@@ -1060,9 +1501,9 @@ function NexMeetRoom({
                       muted
                       className="nexmeet-tile-video remote"
                     />
-                  ) : hasRemoteVideo && peer.p2pStream ? (
+                  ) : peer.p2pCamStream ? (
                     <StreamMediaElement
-                      stream={peer.p2pStream}
+                      stream={peer.p2pCamStream}
                       muted
                       className="nexmeet-tile-video remote"
                     />
@@ -1206,6 +1647,56 @@ function NexMeetRoom({
                 </div>
 
                 <div className="nexmeet-sidebar-body">
+                  {/* Host Waiting Room Approvals inside People sidebar */}
+                  {isHost && waitingLobbyUsers.length > 0 && (
+                    <div>
+                      <div className="nexmeet-section-caption" style={{ color: '#b45309' }}>
+                        Waiting for Approval ({waitingLobbyUsers.length})
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        {waitingLobbyUsers.map((w, idx) => (
+                          <div key={w.user || idx} className="nexmeet-lobby-card-row">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                              <UserAvatar
+                                src={w.profileImage}
+                                name={w.name}
+                                size={30}
+                                bg="#fef3c7"
+                                color="#b45309"
+                              />
+                              <div style={{ minWidth: 0 }}>
+                                <div className="nexmeet-roster-name">{w.name}</div>
+                                <div className="nexmeet-roster-sub">{w.email || w.role || 'Waiting'}</div>
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="nexmeet-deny-btn"
+                                style={{ padding: '4px 8px' }}
+                                title="Decline"
+                                disabled={admittingUserId === w.user}
+                                onClick={() => handleRejectParticipant(w.user)}
+                              >
+                                <UserX size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="nexmeet-admit-btn"
+                                style={{ padding: '4px 9px' }}
+                                title="Admit"
+                                disabled={admittingUserId === w.user}
+                                onClick={() => handleAdmitParticipant(w.user)}
+                              >
+                                <UserCheck size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {showAddPeople && (
                     <div className="nexmeet-add-people-panel">
                       <div style={{ display: 'flex', gap: '6px' }}>
@@ -1297,7 +1788,7 @@ function NexMeetRoom({
                       <div className="nexmeet-roster-info">
                         <div className="nexmeet-roster-name">{currentUserName} (You)</div>
                         <div className="nexmeet-roster-sub">
-                          {String(meeting.host) === myUserId ? 'Meeting host' : (currentUser?.designation || 'Participant')}
+                          {isHost ? 'Meeting host' : (currentUser?.designation || 'Participant')}
                         </div>
                       </div>
                       <div className="nexmeet-roster-icons">
@@ -1467,7 +1958,7 @@ function NexMeetRoom({
           <button
             type="button"
             className="nexmeet-endcall-btn"
-            onClick={handleLeaveCall}
+            onClick={() => handleLeaveCall(false)}
             title="Leave call"
           >
             <PhoneOff size={18} />

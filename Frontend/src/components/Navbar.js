@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import api from "../api/axios";
 import { useAuth } from "../context/AuthContext";
 import { ROUTES, buildSemanticUrl } from "../utils/routeUtils";
@@ -12,7 +12,7 @@ import {
   FileText, Shield, Wallet,
   Fingerprint, Landmark, Settings, Building2,
   LogOut, User, Menu, X, Handshake, Mail, TrendingUp, Activity, Bell, GitBranch,
-  ChevronsLeft, ChevronsRight, Store, Bot, ChevronRight, ChevronDown, Video
+  ChevronsLeft, ChevronsRight, Store, Bot, ChevronRight, ChevronDown, Video, Search
 } from "lucide-react";
 
 function Navbar() {
@@ -30,8 +30,10 @@ function Navbar() {
   const communicationsBadgeCount = unreadAnnouncementNotificationsCount + unreadNotificationsCount;
 
   const location = useLocation();
+  const navigate = useNavigate();
   const [isOpen, setIsOpen] = useState(false);
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const [sidebarSearch, setSidebarSearch] = useState("");
   const [unviewedBroadcasts, setUnviewedBroadcasts] = useState(0);
 
   // Dropdown states for each section
@@ -101,11 +103,51 @@ function Navbar() {
     setIsOpen(false);
   };
 
+  const activeSearch = showSectionHeaders ? sidebarSearch.trim().toLowerCase() : "";
+
+  const matchesSearchItem = (item, sectionTitle = "") => {
+    if (!activeSearch) return true;
+    if (sectionTitle && sectionTitle.toLowerCase().includes(activeSearch)) return true;
+    const searchableText = [
+      item.label,
+      item.title,
+      ...(item.keywords || []),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return searchableText.includes(activeSearch);
+  };
+
+  const filterSectionItems = (items, sectionTitle = "") =>
+    items.filter((item) => item.visible !== false && matchesSearchItem(item, sectionTitle));
+
+  const overviewItems = [
+    {
+      to: buildSemanticUrl(ROUTES.DASHBOARD.OVERVIEW),
+      label: "Dashboard",
+      title: "Dashboard",
+      icon: <LayoutDashboard size={18} />,
+      isActive: Boolean(isRouteActive(ROUTES.DASHBOARD.OVERVIEW, ["/"])),
+      visible: true,
+    },
+    {
+      to: buildSemanticUrl(ROUTES.OPERATIONS.CALENDAR),
+      label: "Calendar",
+      title: "Calendar",
+      icon: <Calendar size={18} />,
+      isActive: Boolean(isRouteActive(ROUTES.OPERATIONS.CALENDAR, ["/calendar"])),
+      visible: hasPermission('calendar', 'read'),
+    },
+  ];
+
   const recruitmentLinks = [
     {
       to: buildSemanticUrl(ROUTES.RECRUITMENT.DASHBOARD),
       rawPath: ROUTES.RECRUITMENT.DASHBOARD,
       label: "Dashboard",
+      title: "Dashboard",
+      keywords: ["recruitment"],
       icon: <LayoutDashboard size={15} />,
       activePaths: [ROUTES.RECRUITMENT.DASHBOARD, "/recruitment/dashboard"]
     },
@@ -113,6 +155,7 @@ function Navbar() {
       to: buildSemanticUrl(ROUTES.RECRUITMENT.JOBS),
       rawPath: ROUTES.RECRUITMENT.JOBS,
       label: "Job Listings",
+      title: "Job Listings",
       icon: <Briefcase size={15} />,
       activePaths: [ROUTES.RECRUITMENT.JOBS, ROUTES.RECRUITMENT.CREATE_JOB, "/recruitment/jobs", "/recruitment/add-job", "/recruitment/create-job"]
     },
@@ -120,6 +163,7 @@ function Navbar() {
       to: buildSemanticUrl(ROUTES.RECRUITMENT.APPLICATIONS),
       rawPath: ROUTES.RECRUITMENT.APPLICATIONS,
       label: "Job Applications",
+      title: "Job Applications",
       icon: <Users size={15} />,
       activePaths: [ROUTES.RECRUITMENT.APPLICATIONS, "/recruitment/job-applications", "/recruitment/pipeline"]
     },
@@ -127,6 +171,7 @@ function Navbar() {
       to: buildSemanticUrl(ROUTES.RECRUITMENT.INTERVIEWS),
       rawPath: ROUTES.RECRUITMENT.INTERVIEWS,
       label: "Interview Schedule",
+      title: "Interview Schedule",
       icon: <Calendar size={15} />,
       activePaths: [ROUTES.RECRUITMENT.INTERVIEWS, "/recruitment/interview-schedule", "/recruitment/schedule-interview"]
     },
@@ -134,10 +179,384 @@ function Navbar() {
       to: buildSemanticUrl(ROUTES.RECRUITMENT.CANDIDATES),
       rawPath: ROUTES.RECRUITMENT.CANDIDATES,
       label: "Candidate Database",
+      title: "Candidate Database",
       icon: <UserCog size={15} />,
       activePaths: [ROUTES.RECRUITMENT.CANDIDATES, "/recruitment/candidate-database", "/recruitment/add-candidate"]
     },
   ];
+
+  const collapsibleSections = [
+    {
+      key: "crm",
+      title: "CRM",
+      icon: <Handshake size={16} />,
+      badge: crmBadgeCount,
+      visible: hasPermission('leads', 'read') || hasPermission('clients', 'read') || hasPermission('deals', 'read') || hasPermission('pipeline', 'read'),
+      items: [
+        {
+          to: buildSemanticUrl(ROUTES.CRM.LEADS),
+          label: "Leads",
+          title: "Leads",
+          icon: <UserCog size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.CRM.LEADS, ["/leads"])),
+          visible: hasPermission('leads', 'read') || hasPermission('leads', 'create'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.CRM.CLIENTS),
+          label: "Clients",
+          title: "Contacts / Clients",
+          keywords: ["contacts"],
+          icon: <Handshake size={18} />,
+          badge: unreadClientNotificationsCount,
+          isActive: Boolean(isRouteActive(ROUTES.CRM.CLIENTS, ["/clients"])),
+          visible: hasPermission('clients', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.CRM.DEALS),
+          label: "Deals",
+          title: "Deals",
+          icon: <TrendingUp size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.CRM.DEALS, ["/deals"])),
+          visible: hasPermission('deals', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.CRM.PIPELINE),
+          label: "Pipeline",
+          title: "Pipeline",
+          icon: <GitBranch size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.CRM.PIPELINE, ["/pipeline"])),
+          visible: hasPermission('pipeline', 'read'),
+        },
+      ],
+    },
+    {
+      key: "hr",
+      title: "HR",
+      icon: <Users size={16} />,
+      badge: hrBadgeCount,
+      visible: hasPermission('employees', 'read') || hasPermission('attendance', 'read') || hasPermission('leaves', 'read') || hasPermission('biometric-logs', 'read'),
+      items: [
+        {
+          to: buildSemanticUrl(ROUTES.WORKFORCE.EMPLOYEES),
+          label: "Employees",
+          title: "Employees",
+          icon: <Users size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.WORKFORCE.EMPLOYEES, ["/employees"])),
+          visible: hasPermission('employees', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.WORKFORCE.ATTENDANCE),
+          label: "Attendance",
+          title: "Attendance",
+          icon: <Clock size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.WORKFORCE.ATTENDANCE, ["/attendance"])),
+          visible: hasPermission('attendance', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.WORKFORCE.LEAVES),
+          label: "Leaves",
+          title: "Leaves",
+          icon: <Umbrella size={18} />,
+          badge: unreadLeaveNotificationsCount,
+          isActive: Boolean(isRouteActive(ROUTES.WORKFORCE.LEAVES, ["/leaves"])),
+          visible: hasPermission('leaves', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.WORKFORCE.BIOMETRIC_LOGS),
+          label: "Biometric Logs",
+          title: "Biometric Logs",
+          icon: <Fingerprint size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.WORKFORCE.BIOMETRIC_LOGS, ["/biometric-attendance"])),
+          visible: hasPermission("biometric-logs", "read"),
+        },
+      ],
+    },
+    {
+      key: "recruitment",
+      title: "RECRUITMENT",
+      icon: <Building2 size={16} />,
+      badge: 0,
+      visible: hasPermission('recruitment', 'read'),
+      items: recruitmentLinks.map((link) => ({
+        ...link,
+        isActive: link.activePaths.some(p => location.pathname === p || location.pathname.startsWith(p)),
+        visible: true,
+      })),
+    },
+    {
+      key: "projects",
+      title: "PROJECTS",
+      icon: <Package size={16} />,
+      badge: projectsBadgeCount,
+      visible: hasPermission('projects', 'read') || hasPermission('assignments', 'read') || hasPermission('goals', 'read'),
+      items: [
+        {
+          to: buildSemanticUrl(ROUTES.PROJECTS.OVERVIEW),
+          label: "Projects",
+          title: "Projects",
+          icon: <Package size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.PROJECTS.OVERVIEW, ["/projects"])),
+          visible: hasPermission('projects', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.ASSIGNMENTS.OVERVIEW),
+          label: "Assignments",
+          title: "Assignments",
+          icon: <Briefcase size={18} />,
+          badge: unreadAssignmentNotificationsCount,
+          isActive: Boolean(isRouteActive(ROUTES.ASSIGNMENTS.OVERVIEW, ["/assignments"])),
+          visible: hasPermission('assignments', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.TASKS.GOALS),
+          label: "Tasks",
+          title: "Tasks",
+          keywords: ["goals"],
+          icon: <Target size={18} />,
+          badge: unreadTaskNotificationsCount,
+          isActive: Boolean(isRouteActive(ROUTES.TASKS.GOALS, ["/goals"])),
+          visible: hasPermission('goals', 'read'),
+        },
+      ],
+    },
+    {
+      key: "finance",
+      title: "FINANCE",
+      icon: <Wallet size={16} />,
+      badge: 0,
+      visible: hasPermission('accounts', 'read') || hasPermission('payroll', 'read') || hasPermission('my-payslips', 'read'),
+      items: [
+        {
+          to: buildSemanticUrl(ROUTES.FINANCE.PAYMENTS),
+          label: "Accounts",
+          title: "Accounts",
+          keywords: ["payments", "client payments"],
+          icon: <Wallet size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.FINANCE.PAYMENTS, ["/client-payments"])),
+          visible: hasPermission('accounts', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.FINANCE.PAYROLL),
+          label: "Payroll",
+          title: "Payroll",
+          icon: <Wallet size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.FINANCE.PAYROLL, ["/payroll"])),
+          visible: hasPermission("payroll", "read"),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.FINANCE.MY_PAYSLIPS),
+          label: "Salary Slip",
+          title: "Salary Slip",
+          keywords: ["payslips", "payroll"],
+          icon: <Landmark size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.FINANCE.MY_PAYSLIPS, ["/finance", "/my-payroll"])),
+          visible: hasPermission("my-payslips", "read"),
+        },
+      ],
+    },
+    {
+      key: "resources",
+      title: "RESOURCES",
+      icon: <Store size={16} />,
+      badge: 0,
+      visible: hasPermission('vendor-management', 'read') || hasPermission('assets', 'read'),
+      items: [
+        {
+          to: buildSemanticUrl(ROUTES.OPERATIONS.VENDOR_MANAGEMENT),
+          label: "Vendors",
+          title: "Vendors",
+          icon: <Store size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.OPERATIONS.VENDOR_MANAGEMENT, ["/vendor-management", "/vendors", "/operations/vendor-management"])),
+          visible: hasPermission('vendor-management', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.OPERATIONS.ASSETS),
+          label: "Assets",
+          title: "Assets",
+          icon: <Package size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.OPERATIONS.ASSETS, ["/assets"])),
+          visible: hasPermission('assets', 'read'),
+        },
+      ],
+    },
+    {
+      key: "documents",
+      title: "DOCUMENTS",
+      icon: <FolderOpen size={16} />,
+      badge: 0,
+      visible: hasPermission('documents', 'read') || hasPermission('my-documents', 'read') || hasPermission('proposals', 'read') || hasPermission('letters', 'read'),
+      items: [
+        {
+          to: buildSemanticUrl(
+            ROUTES.DOCUMENTS.REPOSITORY,
+            hasPermission('documents', 'read') ? {} : { tab: 'my' }
+          ),
+          label: "Documents",
+          title: "Documents",
+          keywords: ["my documents", "client documents"],
+          icon: <FolderOpen size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.DOCUMENTS.REPOSITORY, ["/documents", "/my-documents", "/documents/personal"])),
+          visible: hasPermission('documents', 'read') || hasPermission('my-documents', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.DOCUMENTS.PROPOSALS),
+          label: "Proposals",
+          title: "Proposals",
+          icon: <FileText size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.DOCUMENTS.PROPOSALS, ["/proposals"])),
+          visible: hasPermission('proposals', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.DOCUMENTS.LETTERS),
+          label: "Letters",
+          title: "Letters",
+          icon: <Mail size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.DOCUMENTS.LETTERS, ["/letters"])),
+          visible: hasPermission('letters', 'read'),
+        },
+      ],
+    },
+    {
+      key: "communications",
+      title: "COMMUNICATIONS",
+      icon: <Megaphone size={16} />,
+      badge: communicationsBadgeCount,
+      visible: true,
+      items: [
+        {
+          to: buildSemanticUrl(ROUTES.OPERATIONS.BROADCASTS),
+          label: "Announcements",
+          title: "Announcements",
+          keywords: ["broadcasts"],
+          icon: <Megaphone size={18} />,
+          badge: unreadAnnouncementNotificationsCount,
+          isActive: Boolean(isRouteActive(ROUTES.OPERATIONS.BROADCASTS, ["/broadcasts"])),
+          visible: hasPermission('broadcasts', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.OPERATIONS.MEETINGS),
+          label: "Meetings",
+          title: "Meetings",
+          keywords: ["nexmeet"],
+          icon: <Video size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.OPERATIONS.MEETINGS, ["/meetings"])),
+          visible: hasPermission('meetings', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.SYSTEM.NOTIFICATIONS),
+          label: "Notifications",
+          title: "Notifications",
+          icon: <Bell size={18} />,
+          badge: unreadNotificationsCount,
+          isActive: Boolean(isRouteActive(ROUTES.SYSTEM.NOTIFICATIONS, ["/notifications"])),
+          visible: true,
+        },
+        {
+          to: buildSemanticUrl(ROUTES.AI.CHATS),
+          label: "AI Chats",
+          title: "AI Chats",
+          icon: <Bot size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.AI.CHATS, ["/ai-chats"])),
+          visible: hasPermission('ai-chats', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.OPERATIONS.ACTIVITIES),
+          label: "Activities",
+          title: "Activities",
+          icon: <Activity size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.OPERATIONS.ACTIVITIES, ["/activities"])),
+          visible: hasPermission('activities', 'read'),
+        },
+      ],
+    },
+    {
+      key: "administration",
+      title: "ADMINISTRATION",
+      icon: <Shield size={16} />,
+      badge: 0,
+      visible: hasPermission('roles', 'read') || isAdmin,
+      items: [
+        {
+          to: buildSemanticUrl(ROUTES.WORKFORCE.ROLES),
+          label: "User & Roles",
+          title: "User & Roles",
+          keywords: ["roles"],
+          icon: <Shield size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.WORKFORCE.ROLES, ["/roles"])),
+          visible: hasPermission('roles', 'read'),
+        },
+        {
+          to: buildSemanticUrl(ROUTES.SYSTEM.BRANCHES),
+          label: "Branch",
+          title: "Branch",
+          keywords: ["branches"],
+          icon: <Building2 size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.SYSTEM.BRANCHES, ["/branches"])),
+          visible: isAdmin,
+        },
+        {
+          to: buildSemanticUrl(ROUTES.SYSTEM.SETTINGS),
+          label: "Settings",
+          title: "Settings",
+          icon: <Settings size={18} />,
+          isActive: Boolean(isRouteActive(ROUTES.SYSTEM.SETTINGS, ["/settings"])),
+          visible: isAdmin,
+        },
+      ],
+    },
+  ];
+
+  const visibleOverviewItems = filterSectionItems(overviewItems, "OVERVIEW");
+  const visibleCollapsibleSections = collapsibleSections
+    .filter((section) => section.visible)
+    .map((section) => ({
+      ...section,
+      filteredItems: filterSectionItems(section.items, section.title),
+    }))
+    .filter((section) => !activeSearch || section.filteredItems.length > 0);
+
+  const profileNavItem = {
+    to: buildSemanticUrl(ROUTES.SYSTEM.PROFILE),
+    label: "Profile",
+    title: "Profile",
+    icon: <User size={20} />,
+    isActive: Boolean(isRouteActive(ROUTES.SYSTEM.PROFILE, ["/profile"])),
+    visible: !isAdmin,
+  };
+  const showProfileNavItem = profileNavItem.visible && matchesSearchItem(profileNavItem);
+
+  const allMatchedLinks = [
+    ...visibleOverviewItems,
+    ...visibleCollapsibleSections.flatMap((section) => section.filteredItems),
+    ...(showProfileNavItem ? [profileNavItem] : []),
+  ];
+
+  const handleSidebarSearchKeyDown = (e) => {
+    if (e.key === "Escape") {
+      setSidebarSearch("");
+      return;
+    }
+    if (e.key === "Enter" && activeSearch && allMatchedLinks.length > 0) {
+      e.preventDefault();
+      navigate(allMatchedLinks[0].to);
+      setIsOpen(false);
+    }
+  };
+
+  const renderNavLink = (item, extraStyle) => (
+    <Link
+      key={`${item.to}-${item.label}`}
+      to={item.to}
+      onClick={handleLinkClick}
+      className={`nav-item ${item.isActive ? "nav-item-active" : ""}`}
+      title={item.title || item.label}
+      style={extraStyle}
+    >
+      {item.icon}
+      {item.badge > 0 && <span className="nav-badge">{item.badge}</span>}
+      <span className="nav-label">{item.label}</span>
+    </Link>
+  );
 
   return (
     <>
@@ -196,611 +615,74 @@ function Navbar() {
                   <div className="nav-section-header-left">
                     <span className="nav-section-label-text nav-section-label-visible">OVERVIEW</span>
                   </div>
+                  <div className="navbar-overview-search">
+                    <Search size={12} className="navbar-overview-search-icon" />
+                    <input
+                      type="text"
+                      className="navbar-overview-search-input"
+                      placeholder="Search..."
+                      aria-label="Search navigation"
+                      value={sidebarSearch}
+                      onChange={(e) => setSidebarSearch(e.target.value)}
+                      onKeyDown={handleSidebarSearchKeyDown}
+                    />
+                    {sidebarSearch && (
+                      <button
+                        type="button"
+                        className="navbar-overview-search-clear"
+                        onClick={() => setSidebarSearch("")}
+                        title="Clear search"
+                        aria-label="Clear search"
+                      >
+                        <X size={10} />
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
-              <div className="nav-section-items">
-                <Link
-                  to={buildSemanticUrl(ROUTES.DASHBOARD.OVERVIEW)}
-                  onClick={handleLinkClick}
-                  className={`nav-item ${isRouteActive(ROUTES.DASHBOARD.OVERVIEW, ["/"])}`}
-                  title="Dashboard"
-                >
-                  <LayoutDashboard size={18} /><span className="nav-label">Dashboard</span>
-                </Link>
-
-                {hasPermission('calendar', 'read') && (
-                  <Link
-                    to={buildSemanticUrl(ROUTES.OPERATIONS.CALENDAR)}
-                    onClick={handleLinkClick}
-                    className={`nav-item ${isRouteActive(ROUTES.OPERATIONS.CALENDAR, ["/calendar"])}`}
-                    title="Calendar"
-                  >
-                    <Calendar size={18} /><span className="nav-label">Calendar</span>
-                  </Link>
-                )}
-              </div>
+              {visibleOverviewItems.length > 0 && (
+                <div className="nav-section-items">
+                  {visibleOverviewItems.map((item) => renderNavLink(item))}
+                </div>
+              )}
             </div>
 
-            {/* CRM SECTION */}
-            {(hasPermission('leads', 'read') || hasPermission('clients', 'read') || hasPermission('deals', 'read') || hasPermission('pipeline', 'read')) && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('crm')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Handshake size={16} />
-                      <span className="nav-section-label-text">CRM</span>
-                    </div>
-                    {crmBadgeCount > 0 && <span className="nav-section-badge">{crmBadgeCount}</span>}
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.crm ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.crm) && (
-                  <div className="nav-section-items">
-                    {(hasPermission('leads', 'read') || hasPermission('leads', 'create')) && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.CRM.LEADS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.CRM.LEADS, ["/leads"])}`}
-                        title="Leads"
-                      >
-                        <UserCog size={18} /><span className="nav-label">Leads</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('clients', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.CRM.CLIENTS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.CRM.CLIENTS, ["/clients"])}`}
-                        title="Contacts / Clients"
-                      >
-                        <Handshake size={18} />
-                        {unreadClientNotificationsCount > 0 && <span className="nav-badge">{unreadClientNotificationsCount}</span>}
-                        <span className="nav-label">Clients</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('deals', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.CRM.DEALS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.CRM.DEALS, ["/deals"])}`}
-                        title="Deals"
-                      >
-                        <TrendingUp size={18} /><span className="nav-label">Deals</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('pipeline', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.CRM.PIPELINE)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.CRM.PIPELINE, ["/pipeline"])}`}
-                        title="Pipeline"
-                      >
-                        <GitBranch size={18} /><span className="nav-label">Pipeline</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* HR SECTION */}
-            {(hasPermission('employees', 'read') || hasPermission('attendance', 'read') || hasPermission('leaves', 'read') || hasPermission('biometric-logs', 'read')) && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('hr')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Users size={16} />
-                      <span className="nav-section-label-text">HR</span>
-                    </div>
-                    {hrBadgeCount > 0 && <span className="nav-section-badge">{hrBadgeCount}</span>}
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.hr ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.hr) && (
-                  <div className="nav-section-items">
-                    {hasPermission('employees', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.WORKFORCE.EMPLOYEES)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.WORKFORCE.EMPLOYEES, ["/employees"])}`}
-                        title="Employees"
-                      >
-                        <Users size={18} /><span className="nav-label">Employees</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('attendance', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.WORKFORCE.ATTENDANCE)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.WORKFORCE.ATTENDANCE, ["/attendance"])}`}
-                        title="Attendance"
-                      >
-                        <Clock size={18} /><span className="nav-label">Attendance</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('leaves', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.WORKFORCE.LEAVES)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.WORKFORCE.LEAVES, ["/leaves"])}`}
-                        title="Leaves"
-                      >
-                        <Umbrella size={18} />
-                        {unreadLeaveNotificationsCount > 0 && <span className="nav-badge">{unreadLeaveNotificationsCount}</span>}
-                        <span className="nav-label">Leaves</span>
-                      </Link>
-                    )}
-
-                    {hasPermission("biometric-logs", "read") && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.WORKFORCE.BIOMETRIC_LOGS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.WORKFORCE.BIOMETRIC_LOGS, ["/biometric-attendance"])}`}
-                        title="Biometric Logs"
-                      >
-                        <Fingerprint size={18} /><span className="nav-label">Biometric Logs</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* RECRUITMENT SECTION */}
-            {hasPermission('recruitment', 'read') && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('recruitment')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Building2 size={16} />
-                      <span className="nav-section-label-text">RECRUITMENT</span>
-                    </div>
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.recruitment ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.recruitment) && (
-                  <div className="nav-section-items">
-                    {recruitmentLinks.map((link) => (
-                      <Link
-                        key={link.to}
-                        to={link.to}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${link.activePaths.some(p => location.pathname === p || location.pathname.startsWith(p)) ? "nav-item-active" : ""}`}
-                        title={link.label}
-                      >
-                        {link.icon}
-                        <span className="nav-label">{link.label}</span>
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* PROJECTS SECTION */}
-            {(hasPermission('projects', 'read') || hasPermission('assignments', 'read') || hasPermission('goals', 'read')) && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('projects')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Package size={16} />
-                      <span className="nav-section-label-text">PROJECTS</span>
-                    </div>
-                    {projectsBadgeCount > 0 && <span className="nav-section-badge">{projectsBadgeCount}</span>}
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.projects ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.projects) && (
-                  <div className="nav-section-items">
-                    {hasPermission('projects', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.PROJECTS.OVERVIEW)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.PROJECTS.OVERVIEW, ["/projects"])}`}
-                        title="Projects"
-                      >
-                        <Package size={18} /><span className="nav-label">Projects</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('assignments', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.ASSIGNMENTS.OVERVIEW)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.ASSIGNMENTS.OVERVIEW, ["/assignments"])}`}
-                        title="Assignments"
-                      >
-                        <Briefcase size={18} />
-                        {unreadAssignmentNotificationsCount > 0 && <span className="nav-badge">{unreadAssignmentNotificationsCount}</span>}
-                        <span className="nav-label">Assignments</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('goals', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.TASKS.GOALS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.TASKS.GOALS, ["/goals"])}`}
-                        title="Tasks"
-                      >
-                        <Target size={18} />
-                        {unreadTaskNotificationsCount > 0 && <span className="nav-badge">{unreadTaskNotificationsCount}</span>}
-                        <span className="nav-label">Tasks</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* FINANCE SECTION */}
-            {(hasPermission('accounts', 'read') || hasPermission('payroll', 'read') || hasPermission('my-payslips', 'read')) && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('finance')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Wallet size={16} />
-                      <span className="nav-section-label-text">FINANCE</span>
-                    </div>
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.finance ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.finance) && (
-                  <div className="nav-section-items">
-                    {hasPermission('accounts', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.FINANCE.PAYMENTS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.FINANCE.PAYMENTS, ["/client-payments"])}`}
-                        title="Accounts"
-                      >
-                        <Wallet size={18} /><span className="nav-label">Accounts</span>
-                      </Link>
-                    )}
-
-                    {hasPermission("payroll", "read") && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.FINANCE.PAYROLL)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.FINANCE.PAYROLL, ["/payroll"])}`}
-                        title="Payroll"
-                      >
-                        <Wallet size={18} /><span className="nav-label">Payroll</span>
-                      </Link>
-                    )}
-
-                    {hasPermission("my-payslips", "read") && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.FINANCE.MY_PAYSLIPS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.FINANCE.MY_PAYSLIPS, ["/finance", "/my-payroll"])}`}
-                        title="Salary Slip"
-                      >
-                        <Landmark size={18} /><span className="nav-label">Salary Slip</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* RESOURCES SECTION */}
-            {(hasPermission('vendor-management', 'read') || hasPermission('assets', 'read')) && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('resources')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Store size={16} />
-                      <span className="nav-section-label-text">RESOURCES</span>
-                    </div>
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.resources ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.resources) && (
-                  <div className="nav-section-items">
-                    {hasPermission('vendor-management', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.OPERATIONS.VENDOR_MANAGEMENT)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.OPERATIONS.VENDOR_MANAGEMENT, ["/vendor-management", "/vendors", "/operations/vendor-management"])}`}
-                        title="Vendors"
-                      >
-                        <Store size={18} /><span className="nav-label">Vendors</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('assets', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.OPERATIONS.ASSETS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.OPERATIONS.ASSETS, ["/assets"])}`}
-                        title="Assets"
-                      >
-                        <Package size={18} /><span className="nav-label">Assets</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* DOCUMENTS SECTION */}
-            {(hasPermission('documents', 'read') || hasPermission('my-documents', 'read') || hasPermission('proposals', 'read') || hasPermission('letters', 'read')) && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('documents')}
-                  >
-                    <div className="nav-section-header-left">
-                      <FolderOpen size={16} />
-                      <span className="nav-section-label-text">DOCUMENTS</span>
-                    </div>
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.documents ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.documents) && (
-                  <div className="nav-section-items">
-                    {hasPermission('documents', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.DOCUMENTS.REPOSITORY)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.DOCUMENTS.REPOSITORY, ["/documents"])}`}
-                        title="Documents"
-                      >
-                        <FolderOpen size={18} /><span className="nav-label">Documents</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('my-documents', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.DOCUMENTS.PERSONAL)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.DOCUMENTS.PERSONAL, ["/my-documents"])}`}
-                        title="My Documents"
-                      >
-                        <FileText size={18} /><span className="nav-label">My Documents</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('proposals', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.DOCUMENTS.PROPOSALS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.DOCUMENTS.PROPOSALS, ["/proposals"])}`}
-                        title="Proposals"
-                      >
-                        <FileText size={18} /><span className="nav-label">Proposals</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('letters', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.DOCUMENTS.LETTERS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.DOCUMENTS.LETTERS, ["/letters"])}`}
-                        title="Letters"
-                      >
-                        <Mail size={18} /><span className="nav-label">Letters</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* COMMUNICATIONS SECTION */}
-            <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('communications')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Megaphone size={16} />
-                      <span className="nav-section-label-text">COMMUNICATIONS</span>
-                    </div>
-                    {communicationsBadgeCount > 0 && <span className="nav-section-badge">{communicationsBadgeCount}</span>}
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.communications ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
-
-                {(!showSectionHeaders || openSections.communications) && (
-                  <div className="nav-section-items">
-                    {hasPermission('broadcasts', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.OPERATIONS.BROADCASTS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.OPERATIONS.BROADCASTS, ["/broadcasts"])}`}
-                        title="Announcements"
-                      >
-                        <Megaphone size={18} />
-                        {unreadAnnouncementNotificationsCount > 0 && <span className="nav-badge">{unreadAnnouncementNotificationsCount}</span>}
-                        <span className="nav-label">Announcements</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('meetings', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.OPERATIONS.MEETINGS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.OPERATIONS.MEETINGS, ["/meetings"])}`}
-                        title="Meetings"
-                      >
-                        <Video size={18} />
-                        <span className="nav-label">Meetings</span>
-                      </Link>
-                    )}
-
-                    <Link
-                      to={buildSemanticUrl(ROUTES.SYSTEM.NOTIFICATIONS)}
-                      onClick={handleLinkClick}
-                      className={`nav-item ${isRouteActive(ROUTES.SYSTEM.NOTIFICATIONS, ["/notifications"])}`}
-                      title="Notifications"
+            {visibleCollapsibleSections.map((section) => {
+              const isSectionOpen = !showSectionHeaders || Boolean(activeSearch) || openSections[section.key];
+              return (
+                <div className="nav-section" key={section.key}>
+                  {showSectionHeaders && (
+                    <button
+                      type="button"
+                      className="nav-section-header"
+                      onClick={() => toggleSection(section.key)}
                     >
-                      <Bell size={18} />
-                      {unreadNotificationsCount > 0 && <span className="nav-badge">{unreadNotificationsCount}</span>}
-                      <span className="nav-label">Notifications</span>
-                    </Link>
+                      <div className="nav-section-header-left">
+                        {section.icon}
+                        <span className="nav-section-label-text">{section.title}</span>
+                      </div>
+                      {section.badge > 0 && <span className="nav-section-badge">{section.badge}</span>}
+                      <ChevronRight
+                        size={14}
+                        className={`nav-section-arrow ${isSectionOpen ? 'open' : ''}`}
+                      />
+                    </button>
+                  )}
 
-                    {hasPermission('ai-chats', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.AI.CHATS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.AI.CHATS, ["/ai-chats"])}`}
-                        title="AI Chats"
-                      >
-                        <Bot size={18} /><span className="nav-label">AI Chats</span>
-                      </Link>
-                    )}
-
-                    {hasPermission('activities', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.OPERATIONS.ACTIVITIES)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.OPERATIONS.ACTIVITIES, ["/activities"])}`}
-                        title="Activities"
-                      >
-                        <Activity size={18} /><span className="nav-label">Activities</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-            </div>
-
-            {/* ADMINISTRATION SECTION */}
-            {(hasPermission('roles', 'read') || isAdmin) && (
-              <div className="nav-section">
-                {showSectionHeaders && (
-                  <button
-                    type="button"
-                    className="nav-section-header"
-                    onClick={() => toggleSection('administration')}
-                  >
-                    <div className="nav-section-header-left">
-                      <Shield size={16} />
-                      <span className="nav-section-label-text">ADMINISTRATION</span>
+                  {isSectionOpen && (
+                    <div className="nav-section-items">
+                      {section.filteredItems.map((item) => renderNavLink(item))}
                     </div>
-                    <ChevronRight
-                      size={14}
-                      className={`nav-section-arrow ${openSections.administration ? 'open' : ''}`}
-                    />
-                  </button>
-                )}
+                  )}
+                </div>
+              );
+            })}
 
-                {(!showSectionHeaders || openSections.administration) && (
-                  <div className="nav-section-items">
-                    {hasPermission('roles', 'read') && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.WORKFORCE.ROLES)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.WORKFORCE.ROLES, ["/roles"])}`}
-                        title="User & Roles"
-                      >
-                        <Shield size={18} /><span className="nav-label">User & Roles</span>
-                      </Link>
-                    )}
+            {showProfileNavItem && renderNavLink(profileNavItem, { marginTop: '10px' })}
 
-                    {isAdmin && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.SYSTEM.BRANCHES)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.SYSTEM.BRANCHES, ["/branches"])}`}
-                        title="Branch"
-                      >
-                        <Building2 size={18} /><span className="nav-label">Branch</span>
-                      </Link>
-                    )}
-
-                    {isAdmin && (
-                      <Link
-                        to={buildSemanticUrl(ROUTES.SYSTEM.SETTINGS)}
-                        onClick={handleLinkClick}
-                        className={`nav-item ${isRouteActive(ROUTES.SYSTEM.SETTINGS, ["/settings"])}`}
-                        title="Settings"
-                      >
-                        <Settings size={18} /><span className="nav-label">Settings</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {!isAdmin && (
-              <Link
-                to={buildSemanticUrl(ROUTES.SYSTEM.PROFILE)}
-                onClick={handleLinkClick}
-                className={`nav-item ${isRouteActive(ROUTES.SYSTEM.PROFILE, ["/profile"])}`}
-                title="Profile"
-                style={{ marginTop: '10px' }}
-              >
-                <User size={20} />
-                <span className="nav-label">Profile</span>
-              </Link>
+            {activeSearch && allMatchedLinks.length === 0 && (
+              <div className="navbar-search-empty">No matching menu</div>
             )}
           </div>
 

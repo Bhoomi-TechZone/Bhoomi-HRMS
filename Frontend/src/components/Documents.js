@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
 import { useContextualQueryState } from '../utils/routeUtils';
 import api from '../api/axios';
+import MyDocuments from './MyDocuments';
 import './Payroll.css';
 import '../index.css';
 
@@ -216,11 +217,13 @@ const getFileIconSvg = (fileName = '', mime = '') => {
 
 function Documents() {
   const { hasPermission } = useAuth();
+  const canReadEmployeeAndClient = hasPermission('documents', 'read');
+  const canReadMyDocuments = hasPermission('my-documents', 'read') || canReadEmployeeAndClient;
 
   // Contextual Query State: URL as single source of truth (?ref=sidebar&tab=employee&filter=all&page=1)
   const [{ tab: queryTab, filter: statusFilter, search: searchTerm, page: employeeCurrentPage, clientPage: clientCurrentPage, clientFilter, clientSearch: clientSearchTerm }, setQueryState] = useContextualQueryState({
     ref: 'sidebar',
-    tab: 'employee',
+    tab: canReadEmployeeAndClient ? 'employee' : 'my',
     filter: 'all',
     search: '',
     page: 1,
@@ -229,7 +232,9 @@ function Documents() {
     clientSearch: '',
   });
 
-  const activeTab = queryTab === 'client' ? 'client' : 'employee';
+  const activeTab = !canReadEmployeeAndClient
+    ? 'my'
+    : (queryTab === 'client' ? 'client' : ((queryTab === 'my' || queryTab === 'personal') ? 'my' : 'employee'));
 
   const setActiveTab = useCallback((tab) => setQueryState({ tab }), [setQueryState]);
   const setStatusFilter = useCallback((filter) => setQueryState({ filter, page: 1 }), [setQueryState]);
@@ -241,13 +246,26 @@ function Documents() {
 
   // Pagination Constants & State
   const ITEMS_PER_PAGE = 8;
+  const MAX_DOCUMENT_FILE_SIZE = 5 * 1024 * 1024; // 5MB limit
 
-  // Employee Documents State
-  const [documents, setDocuments] = useState([]);
-  const [filteredDocuments, setFilteredDocuments] = useState([]);
+  // Employee Documents State (Grouped server pagination + on-demand employee/preview loading)
+  const [employeeGroups, setEmployeeGroups] = useState([]);
+  const [employeePagination, setEmployeePagination] = useState({ totalGroups: 0, page: 1, limit: ITEMS_PER_PAGE, totalPages: 1 });
+  const [docStats, setDocStats] = useState({ total: 0, pending: 0, approved: 0, rejected: 0, clientTotal: 0 });
+  const [docSparklines, setDocSparklines] = useState({ total: [0, 0, 0, 0, 0, 0], pending: [0, 0, 0, 0, 0, 0], approved: [0, 0, 0, 0, 0, 0], rejected: [0, 0, 0, 0, 0, 0] });
+  const [debouncedSearchTerm, setDebouncedSearchTerm] = useState(searchTerm || '');
   const [employees, setEmployees] = useState([]);
+  const [employeesLoaded, setEmployeesLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [employeeModalLoading, setEmployeeModalLoading] = useState(false);
   const [employeeFilter, setEmployeeFilter] = useState('all');
+  const [myDocsCount, setMyDocsCount] = useState(null);
+  const [openClientActionMenuId, setOpenClientActionMenuId] = useState(null);
+  const employeeDocsCacheRef = useRef(new Map());
+  const previewCacheRef = useRef(new Map());
+  const previewAbortRef = useRef(null);
+  const groupedAbortRef = useRef(null);
+  const clientLoadedRef = useRef(false);
   const [showStatusDropdown, setShowStatusDropdown] = useState(false);
   const [statusSearchText, setStatusSearchText] = useState('');
   const [showEmployeeDropdown, setShowEmployeeDropdown] = useState(false);
@@ -327,55 +345,130 @@ function Documents() {
   const canDelete = hasPermission('documents', 'delete');
   const canApprove = hasPermission('documents', 'update');
 
-  const fetchDocuments = async () => {
+  const fetchDocuments = useCallback(async () => {
+    if (!canReadEmployeeAndClient) {
+      setLoading(false);
+      return;
+    }
+    if (groupedAbortRef.current) {
+      groupedAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    groupedAbortRef.current = controller;
+
     setLoading(true);
     try {
-      const response = await api.get('/documents');
-      setDocuments(response.data || []);
+      const response = await api.get('/documents/grouped', {
+        params: {
+          page: employeeCurrentPage,
+          limit: ITEMS_PER_PAGE,
+          status: statusFilter,
+          employeeId: employeeFilter,
+          search: debouncedSearchTerm,
+        },
+        signal: controller.signal,
+      });
+      const data = response.data || {};
+      setEmployeeGroups(Array.isArray(data.groups) ? data.groups : []);
+      if (data.pagination) {
+        setEmployeePagination(data.pagination);
+      }
+      if (data.stats) {
+        setDocStats(data.stats);
+      }
+      if (data.sparklines) {
+        setDocSparklines(data.sparklines);
+      }
     } catch (error) {
-      console.error('Error fetching documents:', error);
+      if (error?.name !== 'CanceledError' && error?.code !== 'ERR_CANCELED') {
+        console.error('Error fetching grouped documents:', error);
+      }
     } finally {
-      setLoading(false);
+      if (groupedAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
-  };
+  }, [canReadEmployeeAndClient, employeeCurrentPage, statusFilter, employeeFilter, debouncedSearchTerm]);
 
-  const fetchEmployees = async () => {
+  const fetchEmployees = useCallback(async () => {
+    if (employeesLoaded) return;
     try {
       const response = await api.get('/employees/list');
       const list = Array.isArray(response.data) ? response.data : [];
       setEmployees(list.filter(emp => emp && emp.isActive !== false));
+      setEmployeesLoaded(true);
     } catch (error) {
       console.error('Error fetching employees:', error);
     }
-  };
+  }, [employeesLoaded]);
 
-  const fetchClientDocuments = async () => {
+  const fetchClientDocuments = useCallback(async () => {
     setClientLoading(true);
     try {
       const response = await api.get('/client-documents');
-      setClientDocuments(response.data || []);
+      const list = response.data || [];
+      setClientDocuments(list);
+      setDocStats(prev => ({ ...prev, clientTotal: list.length }));
     } catch (error) {
       console.error('Error fetching client documents:', error);
     } finally {
       setClientLoading(false);
     }
-  };
+  }, []);
 
-  const fetchClients = async () => {
+  const fetchClients = useCallback(async () => {
     try {
       const response = await api.get('/clients');
       setClients(response.data || []);
     } catch (error) {
       console.error('Error fetching clients:', error);
     }
-  };
+  }, []);
 
+  // Debounce search input cleanly so typing doesn't spam requests
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchTerm(searchTerm || '');
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
+
+  // Fetch lightweight grouped page immediately when employee filters/page change
   useEffect(() => {
     fetchDocuments();
-    fetchEmployees();
-    fetchClientDocuments();
-    fetchClients();
-  }, []);
+  }, [fetchDocuments]);
+
+  // Lazily load employees list only when needed (dropdown or upload modal)
+  useEffect(() => {
+    if (showEmployeeDropdown || showUploadModal) {
+      fetchEmployees();
+    }
+  }, [showEmployeeDropdown, showUploadModal, fetchEmployees]);
+
+  // Lazily load client documents & clients ONLY when Client Documents tab or upload modal is opened
+  useEffect(() => {
+    if (canReadEmployeeAndClient && (activeTab === 'client' || showClientUploadModal) && !clientLoadedRef.current) {
+      clientLoadedRef.current = true;
+      fetchClientDocuments();
+      fetchClients();
+    }
+  }, [canReadEmployeeAndClient, activeTab, showClientUploadModal, fetchClientDocuments, fetchClients]);
+
+  // Fetch personal documents count once when user has my-documents access so tab badge stays accurate
+  useEffect(() => {
+    if (!canReadMyDocuments) return;
+    let isMounted = true;
+    api.get('/documents/my-documents')
+      .then((res) => {
+        if (!isMounted) return;
+        const list = Array.isArray(res.data) ? res.data : [];
+        setMyDocsCount(list.length);
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, [canReadMyDocuments]);
 
   useEffect(() => {
     const handleOutsideClick = (e) => {
@@ -387,25 +480,11 @@ function Documents() {
       if (!e.target.closest('.custom-client-dropdown')) setShowClientDropdown(false);
       if (!e.target.closest('.custom-client-category-dropdown')) setShowClientCategoryDropdown(false);
       if (!e.target.closest('.custom-upload-client-dropdown')) setShowUploadClientDropdown(false);
+      if (!e.target.closest('.doc-action-kebab')) setOpenClientActionMenuId(null);
     };
     document.addEventListener('mousedown', handleOutsideClick);
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, []);
-
-  // Filter Employee Documents & reset page
-  useEffect(() => {
-    const filtered = documents.filter((doc) => {
-      const matchesStatus = statusFilter === 'all' || doc.status === statusFilter;
-      const targetUser = doc.user || doc.uploadedBy;
-      const matchesEmployee = employeeFilter === 'all' || targetUser?._id === employeeFilter;
-      const text = `${doc.title || ''} ${doc.description || ''} ${doc.category || ''}`.toLowerCase();
-      const matchesSearch = !searchTerm || text.includes(searchTerm.toLowerCase());
-      return matchesStatus && matchesEmployee && matchesSearch;
-    });
-
-    setFilteredDocuments(filtered);
-    setEmployeeCurrentPage(1);
-  }, [documents, statusFilter, searchTerm, employeeFilter]);
 
   // Filter Client Documents & reset page
   useEffect(() => {
@@ -470,41 +549,71 @@ function Documents() {
   };
 
   const closeViewDocument = () => {
-    if (viewDocumentUrl) {
-      URL.revokeObjectURL(viewDocumentUrl);
-      setViewDocumentUrl(null);
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
     }
+    setViewDocumentUrl(null);
     setViewDocument(null);
     setViewDocumentMime('');
+    setViewLoading(false);
   };
 
   const closeViewClientDocument = () => {
-    if (viewClientDocUrl) {
-      URL.revokeObjectURL(viewClientDocUrl);
-      setViewClientDocUrl(null);
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
     }
+    setViewClientDocUrl(null);
     setViewClientDocument(null);
     setViewClientDocMime('');
+    setViewClientDocLoading(false);
   };
 
-  const handleView = async (doc) => {
-    setViewDocument(doc);
-    setViewLoading(true);
-
-    if (viewDocumentUrl) {
-      URL.revokeObjectURL(viewDocumentUrl);
-      setViewDocumentUrl(null);
+  const loadSingleDocumentPreview = async (doc, baseEndpoint, { setUrl, setMime, setIsLoading }) => {
+    if (!doc?._id) return;
+    const cacheKey = `${baseEndpoint}:${doc._id}`;
+    const cached = previewCacheRef.current.get(cacheKey);
+    if (cached) {
+      setMime(cached.mime);
+      setUrl(cached.url);
+      setIsLoading(false);
+      return;
     }
 
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
+    setIsLoading(true);
+    setUrl(null);
+
     try {
-      let response;
+      // 1. Check fast Cloudflare R2 presigned URL first (loads straight from edge without Express buffering)
       try {
-        response = await api.get(`/documents/${doc._id}/preview`, { responseType: 'blob' });
-      } catch (previewErr) {
-        response = await api.get(`/documents/${doc._id}/download`, { responseType: 'blob' });
+        const urlRes = await api.get(`${baseEndpoint}/${doc._id}/preview-url`, { signal: controller.signal });
+        if (urlRes.data?.direct && urlRes.data?.url) {
+          const directMime = urlRes.data.mimetype || doc.mimetype || 'application/octet-stream';
+          previewCacheRef.current.set(cacheKey, { url: urlRes.data.url, mime: directMime, isObjectUrl: false });
+          setMime(directMime);
+          setUrl(urlRes.data.url);
+          return;
+        }
+      } catch (urlErr) {
+        if (urlErr?.name === 'CanceledError' || urlErr?.code === 'ERR_CANCELED') throw urlErr;
       }
 
-      // If backend returned JSON error disguised as a blob
+      // 2. Stream via Express fallback for legacy local files
+      let response;
+      try {
+        response = await api.get(`${baseEndpoint}/${doc._id}/preview`, { responseType: 'blob', signal: controller.signal });
+      } catch (previewErr) {
+        if (previewErr?.name === 'CanceledError' || previewErr?.code === 'ERR_CANCELED') throw previewErr;
+        response = await api.get(`${baseEndpoint}/${doc._id}/download`, { responseType: 'blob', signal: controller.signal });
+      }
+
       if (response.data && response.data.type === 'application/json') {
         const text = await response.data.text();
         try {
@@ -516,58 +625,39 @@ function Documents() {
       }
 
       const mimeType = response.headers['content-type'] || response.data?.type || doc.mimetype || 'application/octet-stream';
-      setViewDocumentMime(mimeType);
-
       const blobUrl = URL.createObjectURL(new Blob([response.data], { type: mimeType }));
-      setViewDocumentUrl(blobUrl);
+      previewCacheRef.current.set(cacheKey, { url: blobUrl, mime: mimeType, isObjectUrl: true });
+      setMime(mimeType);
+      setUrl(blobUrl);
     } catch (error) {
-      console.error('View document error:', error);
-      setViewDocumentUrl(null);
-      setViewDocumentMime('');
+      if (error?.name !== 'CanceledError' && error?.code !== 'ERR_CANCELED') {
+        console.error('View document error:', error);
+        setUrl(null);
+        setMime('');
+      }
     } finally {
-      setViewLoading(false);
+      if (previewAbortRef.current === controller) {
+        setIsLoading(false);
+      }
     }
   };
 
-  const handleViewClientDoc = async (doc) => {
+  const handleView = (doc) => {
+    setViewDocument(doc);
+    loadSingleDocumentPreview(doc, '/documents', {
+      setUrl: setViewDocumentUrl,
+      setMime: setViewDocumentMime,
+      setIsLoading: setViewLoading,
+    });
+  };
+
+  const handleViewClientDoc = (doc) => {
     setViewClientDocument(doc);
-    setViewClientDocLoading(true);
-
-    if (viewClientDocUrl) {
-      URL.revokeObjectURL(viewClientDocUrl);
-      setViewClientDocUrl(null);
-    }
-
-    try {
-      let response;
-      try {
-        response = await api.get(`/client-documents/${doc._id}/preview`, { responseType: 'blob' });
-      } catch (previewErr) {
-        response = await api.get(`/client-documents/${doc._id}/download`, { responseType: 'blob' });
-      }
-
-      if (response.data && response.data.type === 'application/json') {
-        const text = await response.data.text();
-        try {
-          const json = JSON.parse(text);
-          throw new Error(json.message || 'Error loading client document preview');
-        } catch (_) {
-          throw new Error(text);
-        }
-      }
-
-      const mimeType = response.headers['content-type'] || response.data?.type || doc.mimetype || 'application/octet-stream';
-      setViewClientDocMime(mimeType);
-
-      const blobUrl = URL.createObjectURL(new Blob([response.data], { type: mimeType }));
-      setViewClientDocUrl(blobUrl);
-    } catch (error) {
-      console.error('View client doc error:', error);
-      setViewClientDocUrl(null);
-      setViewClientDocMime('');
-    } finally {
-      setViewClientDocLoading(false);
-    }
+    loadSingleDocumentPreview(doc, '/client-documents', {
+      setUrl: setViewClientDocUrl,
+      setMime: setViewClientDocMime,
+      setIsLoading: setViewClientDocLoading,
+    });
   };
 
   const handleOpenClientDetails = async (clientObj) => {
@@ -591,10 +681,39 @@ function Documents() {
     }
   };
 
-  const handleViewEmployee = (employee, docs) => {
+  const handleViewEmployee = async (employee, empIdArg) => {
+    const targetEmpId = empIdArg || employee?._id;
     setSelectedEmployee(employee);
-    setSelectedEmployeeDocs(docs || []);
     setShowEmployeeModal(true);
+
+    if (!targetEmpId || targetEmpId === 'unknown') {
+      setSelectedEmployeeDocs([]);
+      return;
+    }
+
+    const cacheKey = `${targetEmpId}:${statusFilter}`;
+    const cached = employeeDocsCacheRef.current.get(cacheKey);
+    if (cached) {
+      setSelectedEmployeeDocs(cached);
+      setEmployeeModalLoading(false);
+      return;
+    }
+
+    setSelectedEmployeeDocs([]);
+    setEmployeeModalLoading(true);
+    try {
+      const res = await api.get(`/documents/employee/${targetEmpId}`, {
+        params: statusFilter !== 'all' ? { status: statusFilter } : {},
+      });
+      const docs = Array.isArray(res.data?.documents) ? res.data.documents : [];
+      employeeDocsCacheRef.current.set(cacheKey, docs);
+      setSelectedEmployeeDocs(docs);
+    } catch (error) {
+      console.error('Error fetching employee documents:', error);
+      setSelectedEmployeeDocs([]);
+    } finally {
+      setEmployeeModalLoading(false);
+    }
   };
 
   const handleViewClientGroupDocs = (client, docs) => {
@@ -621,6 +740,7 @@ function Documents() {
       await api.put(`/documents/my-documents/${editingDocument._id}`, editFormData);
       setShowEditModal(false);
       setEditingDocument(null);
+      employeeDocsCacheRef.current.clear();
       fetchDocuments();
       alert('Document updated successfully!');
     } catch (error) {
@@ -634,6 +754,13 @@ function Documents() {
 
     try {
       await api.delete(`/documents/${id}`);
+      employeeDocsCacheRef.current.clear();
+      previewCacheRef.current.delete(`/documents:${id}`);
+      setSelectedEmployeeDocs((prev) => {
+        const remaining = prev.filter((d) => d._id !== id);
+        if (remaining.length === 0) setShowEmployeeModal(false);
+        return remaining;
+      });
       alert('Document deleted successfully.');
       fetchDocuments();
     } catch (error) {
@@ -686,6 +813,7 @@ function Documents() {
         rejectionReason
       });
       const updatedDocument = response.data;
+      employeeDocsCacheRef.current.clear();
       fetchDocuments();
       setSelectedEmployeeDocs((prevDocs) => prevDocs.map((doc) =>
         doc._id === documentId ? { ...doc, status: updatedDocument.status, rejectionReason: updatedDocument.rejectionReason } : doc
@@ -701,16 +829,26 @@ function Documents() {
   };
 
   useEffect(() => {
+    const cacheMap = previewCacheRef.current;
     return () => {
-      if (viewDocumentUrl) URL.revokeObjectURL(viewDocumentUrl);
-      if (viewClientDocUrl) URL.revokeObjectURL(viewClientDocUrl);
+      cacheMap.forEach((entry) => {
+        if (entry?.isObjectUrl && entry.url) {
+          try { URL.revokeObjectURL(entry.url); } catch (e) {}
+        }
+      });
+      cacheMap.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
       clientStagedFiles.forEach(item => {
         if (item.previewUrl) {
           try { URL.revokeObjectURL(item.previewUrl); } catch (e) {}
         }
       });
     };
-  }, [viewDocumentUrl, viewClientDocUrl, clientStagedFiles]);
+  }, [clientStagedFiles]);
 
   const clearClientStagedFiles = () => {
     setClientStagedFiles(prev => {
@@ -726,7 +864,16 @@ function Documents() {
   const handleClientFilesSelect = (filesList) => {
     if (!filesList || filesList.length === 0) return;
     const incoming = Array.from(filesList);
-    const newItems = incoming.map((f, i) => {
+    const oversized = incoming.filter((f) => f.size > MAX_DOCUMENT_FILE_SIZE);
+    const validFiles = incoming.filter((f) => f.size <= MAX_DOCUMENT_FILE_SIZE);
+
+    if (oversized.length > 0) {
+      const names = oversized.map((f) => f.name).join(', ');
+      alert(`File size exceeds the 5MB maximum limit. Please choose files of 5MB or less.\nRejected: ${names}`);
+    }
+    if (validFiles.length === 0) return;
+
+    const newItems = validFiles.map((f, i) => {
       const isImg = f.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|svg)$/i.test(f.name);
       const isPdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
       const previewUrl = (isImg || isPdf) ? URL.createObjectURL(f) : null;
@@ -822,8 +969,8 @@ function Documents() {
       return;
     }
 
-    if (uploadFormData.file.size > 10 * 1024 * 1024) {
-      alert('File size must be 10MB or less');
+    if (uploadFormData.file.size > MAX_DOCUMENT_FILE_SIZE) {
+      alert('File size exceeds the 5MB maximum limit. Please select a file of 5MB or less.');
       return;
     }
 
@@ -849,6 +996,7 @@ function Documents() {
         subCategory: '',
         file: null
       });
+      employeeDocsCacheRef.current.clear();
       fetchDocuments();
     } catch (error) {
       alert(error.response?.data?.message || 'Error uploading document');
@@ -868,6 +1016,13 @@ function Documents() {
 
     if (clientStagedFiles.length === 0) {
       alert('Please choose at least one document to upload');
+      return;
+    }
+
+    const oversizedStaged = clientStagedFiles.filter((item) => item.file && item.file.size > MAX_DOCUMENT_FILE_SIZE);
+    if (oversizedStaged.length > 0) {
+      const names = oversizedStaged.map((item) => item.name).join(', ');
+      alert(`File size exceeds the 5MB maximum limit. Please remove oversized files: ${names}`);
       return;
     }
 
@@ -931,18 +1086,14 @@ function Documents() {
     }
   };
 
-  if (loading && clientLoading) {
-    return <div className="container" style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>Loading documents...</div>;
-  }
+  // Employee Statistics (computed on backend aggregation without downloading 500+ docs)
+  const totalDocuments = docStats.total || 0;
+  const pendingApproval = docStats.pending || 0;
+  const approvedDocuments = docStats.approved || 0;
+  const rejectedDocuments = docStats.rejected || 0;
 
-  // Employee Statistics
-  const totalDocuments = documents.length;
-  const pendingApproval = documents.filter(doc => doc.status === 'pending').length;
-  const approvedDocuments = documents.filter(doc => doc.status === 'approved').length;
-  const rejectedDocuments = documents.filter(doc => doc.status === 'rejected').length;
-
-  // Client Statistics
-  const totalClientDocs = clientDocuments.length;
+  // Client Statistics (shows server count on Employee tab until Client tab opens)
+  const totalClientDocs = clientLoadedRef.current ? clientDocuments.length : (docStats.clientTotal || 0);
   const aadharCount = clientDocuments.filter(doc => doc.category === 'Aadhar Card').length;
   const panCount = clientDocuments.filter(doc => doc.category === 'PAN Card').length;
   const agreementCount = clientDocuments.filter(doc => doc.category === 'Agreement').length;
@@ -956,6 +1107,18 @@ function Documents() {
       fontFamily: "'Inter','Poppins','Segoe UI',sans-serif",
       boxSizing: 'border-box'
     }}>
+      <style>{`
+        @keyframes docSkeletonShimmer {
+          0% { background-position: 200% 0; }
+          100% { background-position: -200% 0; }
+        }
+        .doc-skel-bar {
+          background: linear-gradient(90deg, #f1f5f9 25%, #e2e8f0 50%, #f1f5f9 75%);
+          background-size: 200% 100%;
+          animation: docSkeletonShimmer 1.35s ease-in-out infinite;
+          border-radius: 6px;
+        }
+      `}</style>
       <div style={{ maxWidth: '1400px', margin: '0 auto' }}>
 
         {/* ── Page Header ── */}
@@ -974,91 +1137,151 @@ function Documents() {
             <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#64748b' }}>
               {activeTab === 'employee'
                 ? 'View, approve and manage all employee verification documents'
-                : 'View, upload and organize all client identity & agreement documents'}
+                : activeTab === 'client'
+                  ? 'View, upload and organize all client identity & agreement documents'
+                  : 'Store, track, and manage your personal submitted documents in one place'}
             </p>
           </div>
         </div>
 
         {/* ── Professional Payroll-style Tab Bar ── */}
         <div className="payroll-tabs" style={{ display: 'flex', gap: '4px', marginBottom: '20px', borderBottom: '2px solid #e2e8f0', width: '100%' }}>
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'employee' ? 'active' : ''}`}
-            onClick={() => setActiveTab('employee')}
-            style={{
-              padding: '10px 20px',
-              border: 'none',
-              background: 'none',
-              fontSize: '14px',
-              fontWeight: activeTab === 'employee' ? 600 : 500,
-              color: activeTab === 'employee' ? '#1877f2' : '#64748b',
-              borderBottom: activeTab === 'employee' ? '3px solid #1877f2' : '3px solid transparent',
-              marginBottom: '-2px',
-              borderRadius: '8px 8px 0 0',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              transition: 'all 0.2s'
-            }}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-              <circle cx="9" cy="7" r="4" />
-              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-            </svg>
-            Employee Documents
-            <span style={{
-              padding: '2px 8px',
-              borderRadius: '12px',
-              fontSize: '11px',
-              fontWeight: 700,
-              background: activeTab === 'employee' ? 'rgba(24, 119, 242, 0.12)' : '#cbd5e1',
-              color: activeTab === 'employee' ? '#1877f2' : '#475569'
-            }}>
-              {totalDocuments}
-            </span>
-          </button>
+          {canReadEmployeeAndClient && (
+            <>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'employee' ? 'active' : ''}`}
+                onClick={() => setActiveTab('employee')}
+                style={{
+                  padding: '10px 20px',
+                  border: 'none',
+                  background: 'none',
+                  fontSize: '14px',
+                  fontWeight: activeTab === 'employee' ? 600 : 500,
+                  color: activeTab === 'employee' ? '#1877f2' : '#64748b',
+                  borderBottom: activeTab === 'employee' ? '3px solid #1877f2' : '3px solid transparent',
+                  marginBottom: '-2px',
+                  borderRadius: '8px 8px 0 0',
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  transition: 'all 0.2s'
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                </svg>
+                Employee Documents
+                <span style={{
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  background: activeTab === 'employee' ? 'rgba(24, 119, 242, 0.12)' : '#cbd5e1',
+                  color: activeTab === 'employee' ? '#1877f2' : '#475569'
+                }}>
+                  {totalDocuments}
+                </span>
+              </button>
 
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'client' ? 'active' : ''}`}
-            onClick={() => setActiveTab('client')}
-            style={{
-              padding: '10px 20px',
-              border: 'none',
-              background: 'none',
-              fontSize: '14px',
-              fontWeight: activeTab === 'client' ? 600 : 500,
-              color: activeTab === 'client' ? '#1877f2' : '#64748b',
-              borderBottom: activeTab === 'client' ? '3px solid #1877f2' : '3px solid transparent',
-              marginBottom: '-2px',
-              borderRadius: '8px 8px 0 0',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              transition: 'all 0.2s'
-            }}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="2" y="7" width="20" height="14" rx="2" ry="2" />
-              <path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16" />
-            </svg>
-            Client Documents
-            <span style={{
-              padding: '2px 8px',
-              borderRadius: '12px',
-              fontSize: '11px',
-              fontWeight: 700,
-              background: activeTab === 'client' ? 'rgba(24, 119, 242, 0.12)' : '#cbd5e1',
-              color: activeTab === 'client' ? '#1877f2' : '#475569'
-            }}>
-              {totalClientDocs}
-            </span>
-          </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'client' ? 'active' : ''}`}
+                onClick={() => setActiveTab('client')}
+                style={{
+                  padding: '10px 20px',
+                  border: 'none',
+                  background: 'none',
+                  fontSize: '14px',
+                  fontWeight: activeTab === 'client' ? 600 : 500,
+                  color: activeTab === 'client' ? '#1877f2' : '#64748b',
+                  borderBottom: activeTab === 'client' ? '3px solid #1877f2' : '3px solid transparent',
+                  marginBottom: '-2px',
+                  borderRadius: '8px 8px 0 0',
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  transition: 'all 0.2s'
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="2" y="7" width="20" height="14" rx="2" ry="2" />
+                  <path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16" />
+                </svg>
+                Client Documents
+                <span style={{
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  background: activeTab === 'client' ? 'rgba(24, 119, 242, 0.12)' : '#cbd5e1',
+                  color: activeTab === 'client' ? '#1877f2' : '#475569'
+                }}>
+                  {totalClientDocs}
+                </span>
+              </button>
+            </>
+          )}
+
+          {canReadMyDocuments && (
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === 'my' ? 'active' : ''}`}
+              onClick={() => setActiveTab('my')}
+              style={{
+                padding: '10px 20px',
+                border: 'none',
+                background: 'none',
+                fontSize: '14px',
+                fontWeight: activeTab === 'my' ? 600 : 500,
+                color: activeTab === 'my' ? '#1877f2' : '#64748b',
+                borderBottom: activeTab === 'my' ? '3px solid #1877f2' : '3px solid transparent',
+                marginBottom: '-2px',
+                borderRadius: '8px 8px 0 0',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                transition: 'all 0.2s'
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="16" y1="13" x2="8" y2="13" />
+                <line x1="16" y1="17" x2="8" y2="17" />
+              </svg>
+              My Documents
+              {myDocsCount !== null && (
+                <span style={{
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  background: activeTab === 'my' ? 'rgba(24, 119, 242, 0.12)' : '#cbd5e1',
+                  color: activeTab === 'my' ? '#1877f2' : '#475569'
+                }}>
+                  {myDocsCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
+
+        {/* ───────────────────────────────────────────────────────────── */}
+        {/* ── TAB 3: MY DOCUMENTS ───────────────────────────────────── */}
+        {/* ───────────────────────────────────────────────────────────── */}
+        {activeTab === 'my' && canReadMyDocuments && (
+          <MyDocuments
+            embedded
+            onDocumentsChange={(list) => setMyDocsCount(Array.isArray(list) ? list.length : 0)}
+          />
+        )}
 
         {/* ───────────────────────────────────────────────────────────── */}
         {/* ── TAB 1: EMPLOYEE DOCUMENTS ─────────────────────────────── */}
@@ -1074,13 +1297,12 @@ function Documents() {
                   background: 'white',
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
-                  border: '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
+                  border: statusFilter === 'all' ? '1.5px solid #166534' : '1px solid #e2e8f0',
+                  transition: 'border-color 0.2s',
                   position: 'relative',
-                  cursor: 'pointer'
+                  cursor: 'pointer',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -1109,7 +1331,7 @@ function Documents() {
                 </div>
                 <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '8px', position: 'relative', zIndex: 1 }}>
                   <span style={{ fontSize: '11px', color: '#94a3b8' }}>Total employee records</span>
-                  <Sparkline data={getDynamicSparklineData(documents)} color="#6366f1" />
+                  <Sparkline data={docSparklines.total} color="#6366f1" />
                 </div>
               </div>
 
@@ -1121,12 +1343,11 @@ function Documents() {
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
                   border: pendingApproval > 0 ? '1.5px solid #f59e0b' : '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
+                  transition: 'border-color 0.2s',
                   position: 'relative',
-                  cursor: 'pointer'
+                  cursor: 'pointer',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -1162,7 +1383,7 @@ function Documents() {
                 </div>
                 <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '8px', position: 'relative', zIndex: 1 }}>
                   <span style={{ fontSize: '11px', color: '#94a3b8' }}>Awaiting review</span>
-                  <Sparkline data={getDynamicSparklineData(documents, d => d.status === 'pending')} color="#f59e0b" />
+                  <Sparkline data={docSparklines.pending} color="#f59e0b" />
                 </div>
               </div>
 
@@ -1173,13 +1394,12 @@ function Documents() {
                   background: 'white',
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
-                  border: '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
+                  border: statusFilter === 'approved' ? '1.5px solid #10b981' : '1px solid #e2e8f0',
+                  transition: 'border-color 0.2s',
                   position: 'relative',
-                  cursor: 'pointer'
+                  cursor: 'pointer',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -1208,7 +1428,7 @@ function Documents() {
                 </div>
                 <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '8px', position: 'relative', zIndex: 1 }}>
                   <span style={{ fontSize: '11px', color: '#94a3b8' }}>Verified & accepted</span>
-                  <Sparkline data={getDynamicSparklineData(documents, d => d.status === 'approved')} color="#10b981" />
+                  <Sparkline data={docSparklines.approved} color="#10b981" />
                 </div>
               </div>
 
@@ -1219,13 +1439,12 @@ function Documents() {
                   background: 'white',
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
-                  border: '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
+                  border: statusFilter === 'rejected' ? '1.5px solid #ef4444' : '1px solid #e2e8f0',
+                  transition: 'border-color 0.2s',
                   position: 'relative',
-                  cursor: 'pointer'
+                  cursor: 'pointer',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -1255,7 +1474,7 @@ function Documents() {
                 </div>
                 <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '8px', position: 'relative', zIndex: 1 }}>
                   <span style={{ fontSize: '11px', color: '#94a3b8' }}>Returned for revision</span>
-                  <Sparkline data={getDynamicSparklineData(documents, d => d.status === 'rejected')} color="#ef4444" />
+                  <Sparkline data={docSparklines.rejected} color="#ef4444" />
                 </div>
               </div>
             </div>
@@ -1270,11 +1489,12 @@ function Documents() {
                       padding: '8px 14px',
                       fontSize: '12px',
                       fontWeight: 600,
-                      border: statusFilter === 'all' ? 'none' : '1px solid #e2e8f0',
+                      border: statusFilter === 'all' ? '1px solid #166534' : '1px solid #e2e8f0',
                       borderRadius: '8px',
-                      background: statusFilter === 'all' ? 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)' : '#fff',
+                      background: statusFilter === 'all' ? '#166534' : '#fff',
                       color: statusFilter === 'all' ? '#fff' : '#64748b',
                       cursor: 'pointer',
+                      boxShadow: 'none',
                       transition: 'all 0.2s'
                     }}
                   >
@@ -1286,11 +1506,12 @@ function Documents() {
                       padding: '8px 14px',
                       fontSize: '12px',
                       fontWeight: 600,
-                      border: statusFilter === 'pending' ? 'none' : '1px solid #e2e8f0',
+                      border: statusFilter === 'pending' ? '1px solid #f59e0b' : '1px solid #e2e8f0',
                       borderRadius: '8px',
                       background: statusFilter === 'pending' ? '#f59e0b' : '#fff',
                       color: statusFilter === 'pending' ? '#fff' : '#64748b',
                       cursor: 'pointer',
+                      boxShadow: 'none',
                       transition: 'all 0.2s'
                     }}
                   >
@@ -1302,11 +1523,12 @@ function Documents() {
                       padding: '8px 14px',
                       fontSize: '12px',
                       fontWeight: 600,
-                      border: statusFilter === 'approved' ? 'none' : '1px solid #e2e8f0',
+                      border: statusFilter === 'approved' ? '1px solid #10b981' : '1px solid #e2e8f0',
                       borderRadius: '8px',
                       background: statusFilter === 'approved' ? '#10b981' : '#fff',
                       color: statusFilter === 'approved' ? '#fff' : '#64748b',
                       cursor: 'pointer',
+                      boxShadow: 'none',
                       transition: 'all 0.2s'
                     }}
                   >
@@ -1318,11 +1540,12 @@ function Documents() {
                       padding: '8px 14px',
                       fontSize: '12px',
                       fontWeight: 600,
-                      border: statusFilter === 'rejected' ? 'none' : '1px solid #e2e8f0',
+                      border: statusFilter === 'rejected' ? '1px solid #ef4444' : '1px solid #e2e8f0',
                       borderRadius: '8px',
                       background: statusFilter === 'rejected' ? '#ef4444' : '#fff',
                       color: statusFilter === 'rejected' ? '#fff' : '#64748b',
                       cursor: 'pointer',
+                      boxShadow: 'none',
                       transition: 'all 0.2s'
                     }}
                   >
@@ -1333,22 +1556,22 @@ function Documents() {
                   <button
                     onClick={() => setShowUploadModal(true)}
                     style={{
-                      padding: '9px 18px',
+                      padding: '8px 16px',
                       fontSize: '13px',
                       fontWeight: 600,
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: '8px',
-                      border: 'none',
+                      border: '1px solid #166534',
                       borderRadius: '8px',
-                      background: 'linear-gradient(135deg, #3b775e 0%, #56a07a 100%)',
+                      background: '#166534',
                       color: '#fff',
                       cursor: 'pointer',
-                      boxShadow: '0 2px 6px rgba(59,119,94,0.3)',
-                      transition: 'all 0.2s'
+                      boxShadow: 'none',
+                      transition: 'background-color 0.2s'
                     }}
                   >
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                       <line x1="12" y1="5" x2="12" y2="19" />
                       <line x1="5" y1="12" x2="19" y2="12" />
                     </svg>
@@ -1365,7 +1588,7 @@ function Documents() {
               borderRadius: '12px',
               padding: '18px 20px',
               marginBottom: '20px',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.02)'
+              boxShadow: 'none'
             }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(200px, 100%), 1fr))', gap: '16px' }}>
                 <div>
@@ -1532,7 +1755,7 @@ function Documents() {
                       />
                       <div style={{ maxHeight: '180px', overflowY: 'auto' }}>
                         <div
-                          onClick={() => { setEmployeeFilter('all'); setShowEmployeeDropdown(false); setEmployeeSearchText(''); }}
+                          onClick={() => { setEmployeeFilter('all'); setEmployeeCurrentPage(1); setShowEmployeeDropdown(false); setEmployeeSearchText(''); }}
                           onMouseEnter={(e) => { if (employeeFilter !== 'all') e.currentTarget.style.background = '#f1f5f9'; }}
                           onMouseLeave={(e) => { if (employeeFilter !== 'all') e.currentTarget.style.background = 'transparent'; }}
                           style={{
@@ -1561,7 +1784,7 @@ function Documents() {
                           .map(emp => (
                             <div
                               key={emp._id}
-                              onClick={() => { setEmployeeFilter(emp._id); setShowEmployeeDropdown(false); setEmployeeSearchText(''); }}
+                              onClick={() => { setEmployeeFilter(emp._id); setEmployeeCurrentPage(1); setShowEmployeeDropdown(false); setEmployeeSearchText(''); }}
                               onMouseEnter={(e) => { if (employeeFilter !== emp._id) e.currentTarget.style.background = '#f1f5f9'; }}
                               onMouseLeave={(e) => { if (employeeFilter !== emp._id) e.currentTarget.style.background = 'transparent'; }}
                               style={{
@@ -1586,16 +1809,75 @@ function Documents() {
               </div>
             </div>
 
-            {/* Employee Documents Table with Pagination & Uploaded By Column */}
+            {/* Employee Documents Table with Server-Side Grouping & On-Demand Modal Fetch */}
             <div style={{
               background: '#fff',
               border: '1px solid #e2e8f0',
               borderRadius: '12px',
               overflow: 'hidden',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.02)',
+              boxShadow: 'none',
               marginBottom: '20px'
             }}>
-              {filteredDocuments.length === 0 ? (
+              {loading ? (
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '920px' }}>
+                    <thead>
+                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
+                        {['#', 'Document', 'Category', 'Employee', 'Uploaded By', 'Status', 'Uploaded Date', 'Actions'].map((label) => (
+                          <th
+                            key={label}
+                            style={{
+                              textAlign: label === 'Actions' ? 'center' : 'left',
+                              padding: '10px 14px',
+                              fontSize: '10.5px',
+                              fontWeight: 700,
+                              color: '#64748b',
+                              textTransform: 'uppercase',
+                              letterSpacing: '0.06em',
+                              whiteSpace: 'nowrap'
+                            }}
+                          >
+                            {label}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {Array.from({ length: 8 }, (_, idx) => (
+                        <tr key={`doc-skel-${idx}`} style={{ borderBottom: '1px solid #f1f5f9', background: idx % 2 === 0 ? '#fff' : '#fafcfd' }}>
+                          <td style={{ padding: '10px 14px', width: '42px' }}>
+                            <div className="doc-skel-bar" style={{ width: '16px', height: '13px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px', maxWidth: '300px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                              <div className="doc-skel-bar" style={{ width: '155px', height: '13px' }} />
+                              <div className="doc-skel-bar" style={{ width: '115px', height: '10px' }} />
+                            </div>
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '104px', height: '22px', borderRadius: '20px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '112px', height: '13px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '108px', height: '22px', borderRadius: '20px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '86px', height: '22px', borderRadius: '20px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '78px', height: '12px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px', textAlign: 'center' }}>
+                            <div className="doc-skel-bar" style={{ width: '30px', height: '30px', borderRadius: '8px', margin: '0 auto' }} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : employeeGroups.length === 0 ? (
                 <div style={{ padding: '48px', textAlign: 'center' }}>
                   <div style={{ width: '48px', height: '48px', borderRadius: '50%', background: '#f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px' }}>
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
@@ -1605,8 +1887,8 @@ function Documents() {
                 </div>
               ) : (
                 <>
-                  <div style={{ overflowX: 'auto' }}>
-                    <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '920px' }}>
+                  <div style={{ overflowX: 'auto', opacity: loading ? 0.65 : 1, transition: 'opacity 0.15s ease' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '900px', fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}>
                       <thead>
                         <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
                           {['#', 'Document', 'Category', 'Employee', 'Uploaded By', 'Status', 'Uploaded Date', 'Actions'].map((label) => (
@@ -1614,12 +1896,12 @@ function Documents() {
                               key={label}
                               style={{
                                 textAlign: label === 'Actions' ? 'center' : 'left',
-                                padding: '14px 18px',
-                                fontSize: '11px',
+                                padding: '10px 14px',
+                                fontSize: '10.5px',
                                 fontWeight: 700,
                                 color: '#64748b',
                                 textTransform: 'uppercase',
-                                letterSpacing: '0.05em',
+                                letterSpacing: '0.06em',
                                 whiteSpace: 'nowrap'
                               }}
                             >
@@ -1629,169 +1911,117 @@ function Documents() {
                         </tr>
                       </thead>
                       <tbody>
-                        {(() => {
-                          const grouped = filteredDocuments.reduce((acc, doc) => {
-                            const targetUser = doc.user || doc.uploadedBy;
-                            const id = targetUser?._id || 'unknown';
-                            if (!acc[id]) acc[id] = { employee: targetUser, docs: [] };
-                            acc[id].docs.push(doc);
-                            return acc;
-                          }, {});
+                        {employeeGroups.map((grp, gIdx) => {
+                          const globalIdx = ((employeeCurrentPage - 1) * ITEMS_PER_PAGE) + gIdx + 1;
+                          const pendingCount = grp.pendingCount || 0;
+                          const count = grp.totalCount || 0;
+                          const categories = Array.isArray(grp.categories) ? grp.categories : [];
+                          const uploaderName = grp.uploaderName || 'System';
 
-                          const groups = Object.values(grouped);
-                          if (groups.length === 0) {
-                            return (
-                              <tr>
-                                <td colSpan={8} style={{ padding: '28px', textAlign: 'center', color: '#64748b', fontSize: '13px' }}>No documents found</td>
-                              </tr>
-                            );
-                          }
+                          return (
+                            <tr key={grp.employeeId || gIdx} style={{ borderBottom: '1px solid #f1f5f9', background: gIdx % 2 === 0 ? '#fff' : '#fafcfd' }}>
+                              <td style={{ padding: '9px 14px', color: '#94a3b8', fontSize: '12px', fontWeight: 600, width: '40px' }}>{globalIdx}</td>
 
-                          const paginatedGroups = groups.slice((employeeCurrentPage - 1) * ITEMS_PER_PAGE, employeeCurrentPage * ITEMS_PER_PAGE);
-
-                          return paginatedGroups.map((grp, gIdx) => {
-                            const globalIdx = ((employeeCurrentPage - 1) * ITEMS_PER_PAGE) + gIdx + 1;
-                            const docs = grp.docs || [];
-                            const latest = docs.reduce((a, b) => new Date(a.createdAt) > new Date(b.createdAt) ? a : b, docs[0]);
-                            const pendingCount = docs.filter(d => d.status === 'pending').length;
-                            const count = docs.length;
-                            const first = docs[0] || {};
-                            const categories = Array.from(new Set(docs.map(d => d.category || 'Other')));
-                            const uploaderName = first.uploadedBy ? `${first.uploadedBy.firstName || ''} ${first.uploadedBy.lastName || ''}`.trim() || first.uploadedBy.email : 'System';
-
-                            return (
-                              <tr key={grp.employee?._id || gIdx} style={{ borderBottom: '1px solid #f1f5f9', background: gIdx % 2 === 0 ? '#fff' : '#fafcfd' }}>
-                                <td style={{ padding: '14px 18px', color: '#64748b', fontSize: '13px', width: '48px' }}>{globalIdx}</td>
-
-                                {/* Document Title & Description */}
-                                <td style={{ padding: '14px 18px', maxWidth: '300px' }}>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                                    <span style={{ fontWeight: 600, color: '#0f172a', fontSize: '13.5px' }}>
-                                      {first.title || 'Untitled document'}
-                                      {count > 1 && <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 700, color: '#6366f1', background: '#eef2ff', padding: '2px 7px', borderRadius: '10px' }}>+{count - 1} more</span>}
-                                    </span>
-                                    <span style={{ color: '#64748b', fontSize: '12px', lineHeight: 1.4, overflow: 'hidden', textOverflow: 'ellipsis' }}>{first.description || 'No description provided'}</span>
-                                  </div>
-                                </td>
-
-                                {/* Category */}
-                                <td style={{ padding: '14px 18px', color: '#334155', fontSize: '13px' }}>
-                                  {categories.length === 1 ? (
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '5px 12px', borderRadius: '20px', background: '#f1f5f9', color: '#475569', fontSize: '12px', fontWeight: 500 }}>
-                                      {getCategoryIconSvg(categories[0])} {categories[0]}
-                                    </span>
-                                  ) : 'Multiple Categories'}
-                                </td>
-
-                                {/* Employee */}
-                                <td style={{ padding: '14px 18px', color: '#0f172a', fontSize: '13px', fontWeight: 600 }}>
-                                  {grp.employee ? `${grp.employee.firstName} ${grp.employee.lastName}` : 'N/A'}
-                                </td>
-
-                                {/* Uploaded By */}
-                                <td style={{ padding: '14px 18px', color: '#334155', fontSize: '13px' }}>
-                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '5px 12px', borderRadius: '20px', background: '#f8fafc', border: '1px solid #e2e8f0', color: '#334155', fontSize: '12.5px', fontWeight: 500 }}>
-                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#64748b" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                                      <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                                      <circle cx="12" cy="7" r="4" />
-                                    </svg>
-                                    {uploaderName}
+                              {/* Document Title & Description */}
+                              <td style={{ padding: '9px 14px', maxWidth: '280px' }}>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                  <span style={{ fontWeight: 600, color: '#0f172a', fontSize: '13px', lineHeight: 1.3 }}>
+                                    {grp.firstTitle || 'Untitled document'}
+                                    {count > 1 && <span style={{ marginLeft: 7, fontSize: 10.5, fontWeight: 700, color: '#6366f1', background: '#eef2ff', padding: '1px 6px', borderRadius: '8px' }}>+{count - 1} more</span>}
                                   </span>
-                                </td>
+                                  <span style={{ color: '#64748b', fontSize: '11.5px', lineHeight: 1.3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{grp.firstDescription || 'No description provided'}</span>
+                                </div>
+                              </td>
 
-                                {/* Status */}
-                                <td style={{ padding: '14px 18px' }}>
-                                  <span style={{
+                              {/* Category */}
+                              <td style={{ padding: '9px 14px', color: '#334155', fontSize: '12px', whiteSpace: 'nowrap' }}>
+                                {categories.length === 1 ? (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '3px 9px', borderRadius: '20px', background: '#f1f5f9', color: '#475569', fontSize: '11.5px', fontWeight: 500 }}>
+                                    {getCategoryIconSvg(categories[0])} {categories[0]}
+                                  </span>
+                                ) : <span style={{ color: '#475569', fontSize: '12px', fontWeight: 500 }}>Multiple Categories</span>}
+                              </td>
+
+                              {/* Employee */}
+                              <td style={{ padding: '9px 14px', color: '#0f172a', fontSize: '12.5px', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                                {grp.employee ? `${grp.employee.firstName} ${grp.employee.lastName}` : 'N/A'}
+                              </td>
+
+                              {/* Uploaded By */}
+                              <td style={{ padding: '9px 14px', color: '#334155', fontSize: '12px' }}>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '3px 9px', borderRadius: '20px', background: '#f8fafc', border: '1px solid #e2e8f0', color: '#334155', fontSize: '11.5px', fontWeight: 500, whiteSpace: 'nowrap' }}>
+                                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#64748b" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                                    <circle cx="12" cy="7" r="4" />
+                                  </svg>
+                                  {uploaderName}
+                                </span>
+                              </td>
+
+                              {/* Status */}
+                              <td style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  padding: '3px 9px',
+                                  borderRadius: '20px',
+                                  background: pendingCount > 0 ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.1)',
+                                  color: pendingCount > 0 ? '#b45309' : '#047857',
+                                  fontSize: '11.5px',
+                                  fontWeight: 600
+                                }}>
+                                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: pendingCount > 0 ? '#f59e0b' : '#10b981' }} />
+                                  {pendingCount > 0 ? `Pending (${pendingCount})` : `Approved (${count})`}
+                                </span>
+                              </td>
+
+                              {/* Uploaded Date */}
+                              <td style={{ padding: '9px 14px', color: '#64748b', fontSize: '12px', whiteSpace: 'nowrap' }}>
+                                {grp.latestCreatedAt ? formatDocumentDate(grp.latestCreatedAt) : 'N/A'}
+                              </td>
+
+                              {/* Actions */}
+                              <td style={{ padding: '9px 14px', textAlign: 'center' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleViewEmployee(grp.employee, grp.employeeId)}
+                                  title={`View ${count} document${count > 1 ? 's' : ''}`}
+                                  style={{
+                                    width: '28px',
+                                    height: '28px',
+                                    padding: 0,
+                                    borderRadius: '999px',
+                                    border: 'none',
+                                    background: 'transparent',
+                                    color: '#16a34a',
+                                    cursor: 'pointer',
                                     display: 'inline-flex',
                                     alignItems: 'center',
-                                    gap: '6px',
-                                    padding: '5px 12px',
-                                    borderRadius: '20px',
-                                    background: pendingCount > 0 ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.1)',
-                                    color: pendingCount > 0 ? '#b45309' : '#047857',
-                                    fontSize: '12px',
-                                    fontWeight: 600
-                                  }}>
-                                    <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: pendingCount > 0 ? '#f59e0b' : '#10b981' }} />
-                                    {pendingCount > 0 ? `Pending (${pendingCount})` : `Approved (${count})`}
-                                  </span>
-                                </td>
-
-                                {/* Uploaded Date */}
-                                <td style={{ padding: '14px 18px', color: '#64748b', fontSize: '12.5px' }}>
-                                  {latest ? formatDocumentDate(latest.createdAt) : 'N/A'}
-                                </td>
-
-                                {/* Actions */}
-                                <td style={{ padding: '14px 18px', textAlign: 'center' }}>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleViewEmployee(grp.employee, docs)}
-                                    title={`View ${count} document${count > 1 ? 's' : ''}`}
-                                    style={{
-                                      width: '36px',
-                                      height: '36px',
-                                      borderRadius: '10px',
-                                      border: '1px solid #dbeafe',
-                                      background: '#eff6ff',
-                                      color: '#1d4ed8',
-                                      cursor: 'pointer',
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                      position: 'relative',
-                                      transition: 'all 0.2s',
-                                      boxShadow: '0 1px 2px rgba(0,0,0,0.04)'
-                                    }}
-                                    onMouseEnter={e => { e.currentTarget.style.background = '#3b82f6'; e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.borderColor = '#3b82f6'; }}
-                                    onMouseLeave={e => { e.currentTarget.style.background = '#eff6ff'; e.currentTarget.style.color = '#1d4ed8'; e.currentTarget.style.borderColor = '#dbeafe'; }}
-                                  >
-                                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                                      <circle cx="12" cy="12" r="3" />
-                                    </svg>
-                                    {count > 1 && (
-                                      <span style={{
-                                        position: 'absolute',
-                                        top: '-4px',
-                                        right: '-4px',
-                                        background: '#3b82f6',
-                                        color: '#ffffff',
-                                        fontSize: '10px',
-                                        fontWeight: '700',
-                                        width: '18px',
-                                        height: '18px',
-                                        borderRadius: '50%',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        border: '2px solid #ffffff',
-                                        boxShadow: '0 1px 3px rgba(0,0,0,0.15)'
-                                      }}>
-                                        {count}
-                                      </span>
-                                    )}
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          });
-                        })()}
+                                    justifyContent: 'center',
+                                    transition: 'background-color 0.15s ease',
+                                    boxShadow: 'none'
+                                  }}
+                                  onMouseEnter={e => { e.currentTarget.style.background = '#f0fdf4'; }}
+                                  onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
+                                >
+                                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                                    <circle cx="12" cy="12" r="3" />
+                                  </svg>
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
 
                   {/* Employee Pagination Footer */}
                   {(() => {
-                    const grouped = filteredDocuments.reduce((acc, doc) => {
-                      const targetUser = doc.user || doc.uploadedBy;
-                      const id = targetUser?._id || 'unknown';
-                      if (!acc[id]) acc[id] = { employee: targetUser, docs: [] };
-                      acc[id].docs.push(doc);
-                      return acc;
-                    }, {});
-                    const totalGroups = Object.values(grouped).length;
-                    const totalPages = Math.ceil(totalGroups / ITEMS_PER_PAGE) || 1;
+                    const totalGroups = employeePagination.totalGroups || 0;
+                    const totalPages = employeePagination.totalPages || 1;
 
                     if (totalGroups <= 0) return null;
 
@@ -1918,11 +2148,10 @@ function Documents() {
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
                   border: '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
-                  position: 'relative'
+                  transition: 'border-color 0.2s',
+                  position: 'relative',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -1962,11 +2191,10 @@ function Documents() {
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
                   border: '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
-                  position: 'relative'
+                  transition: 'border-color 0.2s',
+                  position: 'relative',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -2008,11 +2236,10 @@ function Documents() {
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
                   border: '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
-                  position: 'relative'
+                  transition: 'border-color 0.2s',
+                  position: 'relative',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -2052,11 +2279,10 @@ function Documents() {
                   padding: '16px 18px 12px',
                   borderRadius: '12px',
                   border: '1px solid #e2e8f0',
-                  transition: 'all 0.3s',
-                  position: 'relative'
+                  transition: 'border-color 0.2s',
+                  position: 'relative',
+                  boxShadow: 'none'
                 }}
-                onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(0,0,0,0.08)'}
-                onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
               >
                 <div style={{
                   position: 'absolute',
@@ -2100,11 +2326,12 @@ function Documents() {
                     padding: '8px 14px',
                     fontSize: '12px',
                     fontWeight: 600,
-                    border: clientCategoryFilter === 'all' ? 'none' : '1px solid #e2e8f0',
+                    border: clientCategoryFilter === 'all' ? '1px solid #166534' : '1px solid #e2e8f0',
                     borderRadius: '8px',
-                    background: clientCategoryFilter === 'all' ? 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)' : '#fff',
+                    background: clientCategoryFilter === 'all' ? '#166534' : '#fff',
                     color: clientCategoryFilter === 'all' ? '#fff' : '#64748b',
                     cursor: 'pointer',
+                    boxShadow: 'none',
                     transition: 'all 0.2s'
                   }}
                 >
@@ -2117,11 +2344,12 @@ function Documents() {
                     padding: '8px 14px',
                     fontSize: '12px',
                     fontWeight: 600,
-                    border: clientCategoryFilter === 'Aadhar Card' ? 'none' : '1px solid #e2e8f0',
+                    border: clientCategoryFilter === 'Aadhar Card' ? '1px solid #3b82f6' : '1px solid #e2e8f0',
                     borderRadius: '8px',
                     background: clientCategoryFilter === 'Aadhar Card' ? '#3b82f6' : '#fff',
                     color: clientCategoryFilter === 'Aadhar Card' ? '#fff' : '#64748b',
                     cursor: 'pointer',
+                    boxShadow: 'none',
                     transition: 'all 0.2s'
                   }}
                 >
@@ -2134,11 +2362,12 @@ function Documents() {
                     padding: '8px 14px',
                     fontSize: '12px',
                     fontWeight: 600,
-                    border: clientCategoryFilter === 'PAN Card' ? 'none' : '1px solid #e2e8f0',
+                    border: clientCategoryFilter === 'PAN Card' ? '1px solid #9333ea' : '1px solid #e2e8f0',
                     borderRadius: '8px',
                     background: clientCategoryFilter === 'PAN Card' ? '#9333ea' : '#fff',
                     color: clientCategoryFilter === 'PAN Card' ? '#fff' : '#64748b',
                     cursor: 'pointer',
+                    boxShadow: 'none',
                     transition: 'all 0.2s'
                   }}
                 >
@@ -2151,11 +2380,12 @@ function Documents() {
                     padding: '8px 14px',
                     fontSize: '12px',
                     fontWeight: 600,
-                    border: clientCategoryFilter === 'Agreement' ? 'none' : '1px solid #e2e8f0',
+                    border: clientCategoryFilter === 'Agreement' ? '1px solid #10b981' : '1px solid #e2e8f0',
                     borderRadius: '8px',
                     background: clientCategoryFilter === 'Agreement' ? '#10b981' : '#fff',
                     color: clientCategoryFilter === 'Agreement' ? '#fff' : '#64748b',
                     cursor: 'pointer',
+                    boxShadow: 'none',
                     transition: 'all 0.2s'
                   }}
                 >
@@ -2168,11 +2398,12 @@ function Documents() {
                     padding: '8px 14px',
                     fontSize: '12px',
                     fontWeight: 600,
-                    border: clientCategoryFilter === 'Receipts' ? 'none' : '1px solid #e2e8f0',
+                    border: clientCategoryFilter === 'Receipts' ? '1px solid #f59e0b' : '1px solid #e2e8f0',
                     borderRadius: '8px',
                     background: clientCategoryFilter === 'Receipts' ? '#f59e0b' : '#fff',
                     color: clientCategoryFilter === 'Receipts' ? '#fff' : '#64748b',
                     cursor: 'pointer',
+                    boxShadow: 'none',
                     transition: 'all 0.2s'
                   }}
                 >
@@ -2184,22 +2415,22 @@ function Documents() {
                 type="button"
                 onClick={handleOpenClientUploadModal}
                 style={{
-                  padding: '9px 18px',
+                  padding: '8px 16px',
                   fontSize: '13px',
                   fontWeight: 600,
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '8px',
-                  border: 'none',
+                  border: '1px solid #166534',
                   borderRadius: '8px',
-                  background: 'linear-gradient(135deg, #3b775e 0%, #56a07a 100%)',
+                  background: '#166534',
                   color: '#fff',
                   cursor: 'pointer',
-                  boxShadow: '0 2px 6px rgba(59,119,94,0.3)',
-                  transition: 'all 0.2s'
+                  boxShadow: 'none',
+                  transition: 'background-color 0.2s'
                 }}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                   <line x1="12" y1="5" x2="12" y2="19" />
                   <line x1="5" y1="12" x2="19" y2="12" />
                 </svg>
@@ -2214,7 +2445,7 @@ function Documents() {
               borderRadius: '12px',
               padding: '18px 20px',
               marginBottom: '20px',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.02)'
+              boxShadow: 'none'
             }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px' }}>
                 <div>
@@ -2435,11 +2666,67 @@ function Documents() {
               background: '#fff',
               border: '1px solid #e2e8f0',
               borderRadius: '12px',
-              overflow: 'hidden',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.02)',
+              overflow: 'visible',
+              boxShadow: 'none',
               marginBottom: '20px'
             }}>
-              {filteredClientDocuments.length === 0 ? (
+              {clientLoading && filteredClientDocuments.length === 0 ? (
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '900px' }}>
+                    <thead>
+                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
+                        {['#', 'Client', 'Document', 'Category', 'Uploaded By', 'Uploaded Date', 'Actions'].map((label) => (
+                          <th
+                            key={label}
+                            style={{
+                              textAlign: label === 'Actions' ? 'center' : 'left',
+                              padding: '10px 14px',
+                              fontSize: '10.5px',
+                              fontWeight: 700,
+                              color: '#64748b',
+                              textTransform: 'uppercase',
+                              letterSpacing: '0.06em',
+                              whiteSpace: 'nowrap'
+                            }}
+                          >
+                            {label}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {Array.from({ length: 6 }, (_, idx) => (
+                        <tr key={`client-skel-${idx}`} style={{ borderBottom: '1px solid #f1f5f9', background: idx % 2 === 0 ? '#fff' : '#fafcfd' }}>
+                          <td style={{ padding: '10px 14px', width: '42px' }}>
+                            <div className="doc-skel-bar" style={{ width: '16px', height: '13px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '125px', height: '13px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                              <div className="doc-skel-bar" style={{ width: '140px', height: '13px' }} />
+                              <div className="doc-skel-bar" style={{ width: '98px', height: '10px' }} />
+                            </div>
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '90px', height: '22px', borderRadius: '20px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '104px', height: '22px', borderRadius: '20px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px' }}>
+                            <div className="doc-skel-bar" style={{ width: '76px', height: '12px' }} />
+                          </td>
+                          <td style={{ padding: '10px 14px', textAlign: 'center' }}>
+                            <div className="doc-skel-bar" style={{ width: '30px', height: '30px', borderRadius: '8px', margin: '0 auto' }} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : filteredClientDocuments.length === 0 ? (
                 <div style={{ padding: '48px', textAlign: 'center' }}>
                   <div style={{ width: '48px', height: '48px', borderRadius: '50%', background: '#f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px' }}>
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" strokeWidth="2"><rect x="2" y="7" width="20" height="14" rx="2" ry="2" /><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16" /></svg>
@@ -2450,7 +2737,7 @@ function Documents() {
               ) : (
                 <>
                   <div style={{ overflowX: 'auto' }}>
-                    <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '860px' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '860px', fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}>
                       <thead>
                         <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
                           {['#', 'Client / Company', 'Document Title', 'Category', 'Uploaded By', 'Uploaded Date', 'Actions'].map((label) => (
@@ -2458,12 +2745,12 @@ function Documents() {
                               key={label}
                               style={{
                                 textAlign: label === 'Actions' ? 'center' : 'left',
-                                padding: '14px 18px',
-                                fontSize: '11px',
+                                padding: '10px 14px',
+                                fontSize: '10.5px',
                                 fontWeight: 700,
                                 color: '#64748b',
                                 textTransform: 'uppercase',
-                                letterSpacing: '0.05em',
+                                letterSpacing: '0.06em',
                                 whiteSpace: 'nowrap'
                               }}
                             >
@@ -2490,7 +2777,7 @@ function Documents() {
                           if (groups.length === 0) {
                             return (
                               <tr>
-                                <td colSpan={7} style={{ padding: '28px', textAlign: 'center', color: '#64748b', fontSize: '13px' }}>No client documents found</td>
+                                <td colSpan={7} style={{ padding: '24px', textAlign: 'center', color: '#64748b', fontSize: '12.5px' }}>No client documents found</td>
                               </tr>
                             );
                           }
@@ -2511,10 +2798,10 @@ function Documents() {
 
                             return (
                               <tr key={clientObj?._id || gIdx} style={{ borderBottom: '1px solid #f1f5f9', background: gIdx % 2 === 0 ? '#fff' : '#fafcfd' }}>
-                                <td style={{ padding: '14px 18px', color: '#64748b', fontSize: '13px', width: '48px' }}>{globalIdx}</td>
+                                <td style={{ padding: '9px 14px', color: '#94a3b8', fontSize: '12px', fontWeight: 600, width: '40px' }}>{globalIdx}</td>
 
                                 {/* Client Name Pill Badge */}
-                                <td style={{ padding: '14px 18px', maxWidth: '240px' }}>
+                                <td style={{ padding: '9px 14px', maxWidth: '220px' }}>
                                   <button
                                     type="button"
                                     onClick={() => handleOpenClientDetails(clientObj)}
@@ -2524,38 +2811,38 @@ function Documents() {
                                       background: 'linear-gradient(135deg, #eef2ff 0%, #e0e7ff 100%)',
                                       color: '#3730a3',
                                       borderRadius: '20px',
-                                      padding: '6px 14px',
-                                      fontSize: '12.5px',
+                                      padding: '4px 11px',
+                                      fontSize: '12px',
                                       fontWeight: 600,
                                       cursor: 'pointer',
                                       display: 'inline-flex',
                                       alignItems: 'center',
-                                      gap: '6px',
+                                      gap: '5px',
                                       transition: 'all 0.2s',
                                       outline: 'none',
-                                      boxShadow: '0 1px 2px rgba(99,102,241,0.08)'
+                                      boxShadow: 'none'
                                     }}
                                     onMouseEnter={e => { e.currentTarget.style.background = '#4f46e5'; e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.borderColor = '#4f46e5'; }}
                                     onMouseLeave={e => { e.currentTarget.style.background = 'linear-gradient(135deg, #eef2ff 0%, #e0e7ff 100%)'; e.currentTarget.style.color = '#3730a3'; e.currentTarget.style.borderColor = '#c7d2fe'; }}
                                   >
-                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                                       <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
                                       <circle cx="12" cy="7" r="4" />
                                     </svg>
                                     {clientName}
                                   </button>
                                   {clientComp && (
-                                    <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px', paddingLeft: '4px' }}>
+                                    <div style={{ fontSize: '10.5px', color: '#64748b', marginTop: '2px', paddingLeft: '4px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                       {clientComp}
                                     </div>
                                   )}
                                 </td>
 
                                 {/* Title & Filename */}
-                                <td style={{ padding: '14px 18px', maxWidth: '300px' }}>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                                      <span style={{ fontWeight: 600, color: '#0f172a', fontSize: '13px' }}>
+                                <td style={{ padding: '9px 14px', maxWidth: '280px' }}>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                      <span style={{ fontWeight: 600, color: '#0f172a', fontSize: '13px', lineHeight: 1.3 }}>
                                         {first.title || first.filename || 'Untitled document'}
                                       </span>
                                       {count > 1 && (
@@ -2564,13 +2851,13 @@ function Documents() {
                                           onClick={() => handleViewClientGroupDocs(grp.client, docs)}
                                           title={`View all ${count} documents for ${clientName}`}
                                           style={{
-                                            fontSize: '11px',
+                                            fontSize: '10.5px',
                                             fontWeight: 700,
                                             color: '#6366f1',
                                             background: '#eef2ff',
                                             border: '1px solid #c7d2fe',
-                                            padding: '2px 8px',
-                                            borderRadius: '12px',
+                                            padding: '1px 7px',
+                                            borderRadius: '10px',
                                             cursor: 'pointer',
                                             display: 'inline-flex',
                                             alignItems: 'center',
@@ -2584,23 +2871,24 @@ function Documents() {
                                         </button>
                                       )}
                                     </div>
-                                    <div style={{ fontSize: '11px', color: '#94a3b8' }}>
+                                    <div style={{ fontSize: '11px', color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                       {first.filename}
                                     </div>
                                   </div>
                                 </td>
 
                                 {/* Category Badge */}
-                                <td style={{ padding: '14px 18px' }}>
+                                <td style={{ padding: '9px 14px' }}>
                                   {categories.length === 1 ? (
                                     <span style={{
                                       display: 'inline-flex',
                                       alignItems: 'center',
-                                      gap: '6px',
-                                      padding: '5px 12px',
+                                      gap: '5px',
+                                      padding: '3px 9px',
                                       borderRadius: '20px',
-                                      fontSize: '12px',
+                                      fontSize: '11.5px',
                                       fontWeight: 600,
+                                      whiteSpace: 'nowrap',
                                       ...getCategoryBadgeStyle(categories[0])
                                     }}>
                                       {getCategoryIconSvg(categories[0])}
@@ -2610,14 +2898,15 @@ function Documents() {
                                     <span style={{
                                       display: 'inline-flex',
                                       alignItems: 'center',
-                                      gap: '6px',
-                                      padding: '5px 12px',
+                                      gap: '5px',
+                                      padding: '3px 9px',
                                       borderRadius: '20px',
                                       background: '#f1f5f9',
                                       color: '#475569',
                                       border: '1px solid #e2e8f0',
-                                      fontSize: '12px',
-                                      fontWeight: 600
+                                      fontSize: '11.5px',
+                                      fontWeight: 600,
+                                      whiteSpace: 'nowrap'
                                     }}>
                                       Multiple Categories
                                     </span>
@@ -2625,9 +2914,9 @@ function Documents() {
                                 </td>
 
                                 {/* Uploaded By */}
-                                <td style={{ padding: '14px 18px', color: '#334155', fontSize: '13px' }}>
-                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '5px 12px', borderRadius: '20px', background: '#f8fafc', border: '1px solid #e2e8f0', color: '#334155', fontSize: '12px', fontWeight: 500 }}>
-                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#64748b" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                <td style={{ padding: '9px 14px', color: '#334155', fontSize: '12px' }}>
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '3px 9px', borderRadius: '20px', background: '#f8fafc', border: '1px solid #e2e8f0', color: '#334155', fontSize: '11.5px', fontWeight: 500, whiteSpace: 'nowrap' }}>
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#64748b" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                                       <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
                                       <circle cx="12" cy="7" r="4" />
                                     </svg>
@@ -2636,134 +2925,144 @@ function Documents() {
                                 </td>
 
                                 {/* Uploaded Date */}
-                                <td style={{ padding: '14px 18px', color: '#64748b', fontSize: '12.5px' }}>
+                                <td style={{ padding: '9px 14px', color: '#64748b', fontSize: '12px', whiteSpace: 'nowrap' }}>
                                   {formatDocumentDate(first.createdAt)}
                                 </td>
 
                                 {/* Actions */}
-                                <td style={{ padding: '14px 18px', textAlign: 'center' }}>
-                                  {count > 1 ? (
+                                <td style={{ padding: '9px 14px', textAlign: 'center' }}>
+                                  <div style={{ display: 'inline-flex', justifyContent: 'center', alignItems: 'center', gap: '8px' }}>
                                     <button
                                       type="button"
-                                      onClick={() => handleViewClientGroupDocs(grp.client, docs)}
-                                      title={`View all ${count} documents for ${clientName}`}
+                                      onClick={() => (count > 1 ? handleViewClientGroupDocs(grp.client, docs) : handleViewClientDoc(first))}
+                                      title={count > 1 ? `View all ${count} documents for ${clientName}` : 'View Document'}
                                       style={{
-                                        width: '36px',
-                                        height: '36px',
-                                        borderRadius: '10px',
-                                        border: '1px solid #dbeafe',
-                                        background: '#eff6ff',
-                                        color: '#1d4ed8',
+                                        width: '28px',
+                                        height: '28px',
+                                        padding: 0,
+                                        borderRadius: '999px',
+                                        border: 'none',
+                                        background: 'transparent',
+                                        color: '#16a34a',
                                         cursor: 'pointer',
                                         display: 'inline-flex',
                                         alignItems: 'center',
                                         justifyContent: 'center',
-                                        position: 'relative',
-                                        transition: 'all 0.2s',
-                                        boxShadow: '0 1px 2px rgba(0,0,0,0.04)'
+                                        boxShadow: 'none',
+                                        transition: 'background-color 0.15s ease'
                                       }}
-                                      onMouseEnter={e => { e.currentTarget.style.background = '#3b82f6'; e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.borderColor = '#3b82f6'; }}
-                                      onMouseLeave={e => { e.currentTarget.style.background = '#eff6ff'; e.currentTarget.style.color = '#1d4ed8'; e.currentTarget.style.borderColor = '#dbeafe'; }}
+                                      onMouseEnter={e => { e.currentTarget.style.background = '#f0fdf4'; }}
+                                      onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                                     >
-                                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                                        <circle cx="12" cy="12" r="3" />
-                                      </svg>
-                                      <span style={{
-                                        position: 'absolute',
-                                        top: '-4px',
-                                        right: '-4px',
-                                        background: '#3b82f6',
-                                        color: '#ffffff',
-                                        fontSize: '10px',
-                                        fontWeight: '700',
-                                        width: '18px',
-                                        height: '18px',
-                                        borderRadius: '50%',
-                                        display: 'flex',
+                                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadClientDoc(first._id, first.filename)}
+                                      title={count > 1 ? 'Download latest document' : 'Download Document'}
+                                      style={{
+                                        width: '28px',
+                                        height: '28px',
+                                        borderRadius: '999px',
+                                        border: 'none',
+                                        background: 'transparent',
+                                        color: '#2563eb',
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
                                         alignItems: 'center',
                                         justifyContent: 'center',
-                                        border: '2px solid #ffffff',
-                                        boxShadow: '0 1px 3px rgba(0,0,0,0.15)'
-                                      }}>
-                                        {count}
-                                      </span>
+                                        boxShadow: 'none',
+                                        transition: 'background-color 0.15s ease'
+                                      }}
+                                      onMouseEnter={e => { e.currentTarget.style.background = '#eff6ff'; }}
+                                      onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
+                                    >
+                                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
                                     </button>
-                                  ) : (
-                                    <div style={{ display: 'flex', justifyContent: 'center', gap: '8px' }}>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleViewClientDoc(first)}
-                                        title="View Document"
-                                        style={{
-                                          width: '34px',
-                                          height: '34px',
-                                          borderRadius: '8px',
-                                          border: '1px solid #dbeafe',
-                                          background: '#eff6ff',
-                                          color: '#1d4ed8',
-                                          cursor: 'pointer',
-                                          display: 'inline-flex',
-                                          alignItems: 'center',
-                                          justifyContent: 'center',
-                                          transition: 'all 0.2s',
-                                          boxShadow: '0 1px 2px rgba(0,0,0,0.04)'
-                                        }}
-                                        onMouseEnter={e => { e.currentTarget.style.background = '#3b82f6'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#3b82f6'; }}
-                                        onMouseLeave={e => { e.currentTarget.style.background = '#eff6ff'; e.currentTarget.style.color = '#1d4ed8'; e.currentTarget.style.borderColor = '#dbeafe'; }}
-                                      >
-                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
-                                      </button>
 
+                                    <div className="doc-action-kebab" style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
                                       <button
                                         type="button"
-                                        onClick={() => handleDownloadClientDoc(first._id, first.filename)}
-                                        title="Download Document"
+                                        onClick={() => setOpenClientActionMenuId(prev => (prev === (clientObj?._id || gIdx) ? null : (clientObj?._id || gIdx)))}
+                                        title="More actions"
                                         style={{
-                                          width: '34px',
-                                          height: '34px',
-                                          borderRadius: '8px',
-                                          border: '1px solid #d1fae5',
-                                          background: '#ecfdf5',
-                                          color: '#047857',
+                                          width: '28px',
+                                          height: '28px',
+                                          borderRadius: '999px',
+                                          border: 'none',
+                                          background: 'transparent',
+                                          color: '#64748b',
                                           cursor: 'pointer',
                                           display: 'inline-flex',
                                           alignItems: 'center',
                                           justifyContent: 'center',
-                                          transition: 'all 0.2s',
-                                          boxShadow: '0 1px 2px rgba(0,0,0,0.04)'
+                                          boxShadow: 'none',
+                                          transition: 'background-color 0.15s ease'
                                         }}
-                                        onMouseEnter={e => { e.currentTarget.style.background = '#10b981'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#10b981'; }}
-                                        onMouseLeave={e => { e.currentTarget.style.background = '#ecfdf5'; e.currentTarget.style.color = '#047857'; e.currentTarget.style.borderColor = '#d1fae5'; }}
+                                        onMouseEnter={e => { e.currentTarget.style.background = '#f1f5f9'; e.currentTarget.style.color = '#0f172a'; }}
+                                        onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = '#64748b'; }}
                                       >
-                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                          <circle cx="12" cy="5" r="1" fill="currentColor" />
+                                          <circle cx="12" cy="12" r="1" fill="currentColor" />
+                                          <circle cx="12" cy="19" r="1" fill="currentColor" />
+                                        </svg>
                                       </button>
-
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeleteClientDoc(first._id)}
-                                        title="Delete Document"
-                                        style={{
-                                          width: '34px',
-                                          height: '34px',
-                                          borderRadius: '8px',
-                                          border: '1px solid rgba(239,68,68,0.25)',
-                                          background: 'rgba(239,68,68,0.08)',
-                                          color: '#b91c1c',
-                                          cursor: 'pointer',
-                                          display: 'inline-flex',
-                                          alignItems: 'center',
-                                          justifyContent: 'center',
-                                          transition: 'all 0.2s',
-                                          boxShadow: '0 1px 2px rgba(0,0,0,0.04)'
-                                        }}
-                                        onMouseEnter={e => { e.currentTarget.style.background = '#dc2626'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#dc2626'; }}
-                                        onMouseLeave={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.08)'; e.currentTarget.style.color = '#b91c1c'; e.currentTarget.style.borderColor = 'rgba(239,68,68,0.25)'; }}
-                                      >
-                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
-                                      </button>
+                                      {openClientActionMenuId === (clientObj?._id || gIdx) && (
+                                        <div style={{
+                                          position: 'absolute',
+                                          top: 'calc(100% + 4px)',
+                                          right: 0,
+                                          minWidth: '140px',
+                                          background: '#ffffff',
+                                          border: '1px solid #e2e8f0',
+                                          borderRadius: '10px',
+                                          padding: '4px',
+                                          zIndex: 40,
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          gap: '2px',
+                                          boxShadow: 'none'
+                                        }}>
+                                          {count > 1 && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setOpenClientActionMenuId(null);
+                                                handleViewClientGroupDocs(grp.client, docs);
+                                              }}
+                                              style={{
+                                                display: 'flex', alignItems: 'center', gap: '8px', width: '100%',
+                                                border: 'none', background: 'transparent', padding: '7px 10px',
+                                                borderRadius: '7px', fontSize: '12px', fontWeight: 500, color: '#334155', cursor: 'pointer', textAlign: 'left'
+                                              }}
+                                              onMouseEnter={e => { e.currentTarget.style.background = '#f8fafc'; }}
+                                              onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
+                                            >
+                                              View All ({count})
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setOpenClientActionMenuId(null);
+                                              handleDeleteClientDoc(first._id);
+                                            }}
+                                            style={{
+                                              display: 'flex', alignItems: 'center', gap: '8px', width: '100%',
+                                              border: 'none', background: 'transparent', padding: '7px 10px',
+                                              borderRadius: '7px', fontSize: '12px', fontWeight: 500, color: '#dc2626', cursor: 'pointer', textAlign: 'left'
+                                            }}
+                                            onMouseEnter={e => { e.currentTarget.style.background = '#fef2f2'; }}
+                                            onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
+                                          >
+                                            {count > 1 ? 'Delete Latest' : 'Delete'}
+                                          </button>
+                                        </div>
+                                      )}
                                     </div>
-                                  )}
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -3254,7 +3553,14 @@ function Documents() {
                     padding: '12px'
                   }}>
                     {viewLoading ? (
-                      <span style={{ color: '#64748b', fontSize: '13px' }}>Loading file preview...</span>
+                      <div style={{ width: '100%', padding: '18px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                        <div className="doc-skel-bar" style={{ width: '48%', height: '14px' }} />
+                        <div className="doc-skel-bar" style={{ width: '100%', height: '250px', borderRadius: '12px' }} />
+                        <div style={{ display: 'flex', gap: '10px' }}>
+                          <div className="doc-skel-bar" style={{ width: '30%', height: '12px' }} />
+                          <div className="doc-skel-bar" style={{ width: '24%', height: '12px' }} />
+                        </div>
+                      </div>
                     ) : viewDocumentUrl && (viewDocumentMime?.includes('pdf') || viewDocument.mimetype?.includes('pdf') || viewDocument.filename?.toLowerCase().endsWith('.pdf') || viewDocument.category?.toLowerCase().includes('pdf') || viewDocument.title?.toLowerCase().endsWith('.pdf')) ? (
                       <iframe
                         title="Document Preview"
@@ -3402,7 +3708,14 @@ function Documents() {
                     padding: '12px'
                   }}>
                     {viewClientDocLoading ? (
-                      <span style={{ color: '#64748b', fontSize: '13px' }}>Loading file preview...</span>
+                      <div style={{ width: '100%', padding: '18px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                        <div className="doc-skel-bar" style={{ width: '48%', height: '14px' }} />
+                        <div className="doc-skel-bar" style={{ width: '100%', height: '250px', borderRadius: '12px' }} />
+                        <div style={{ display: 'flex', gap: '10px' }}>
+                          <div className="doc-skel-bar" style={{ width: '30%', height: '12px' }} />
+                          <div className="doc-skel-bar" style={{ width: '24%', height: '12px' }} />
+                        </div>
+                      </div>
                     ) : viewClientDocUrl && (viewClientDocMime?.includes('pdf') || viewClientDocument.mimetype?.includes('pdf') || viewClientDocument.filename?.toLowerCase().endsWith('.pdf') || viewClientDocument.category?.toLowerCase().includes('pdf') || viewClientDocument.title?.toLowerCase().endsWith('.pdf')) ? (
                       <iframe
                         title="Client Document Preview"
@@ -3545,7 +3858,31 @@ function Documents() {
               </div>
 
               <div style={{ padding: '12px 18px', overflowY: 'auto', flex: 1 }}>
-                {selectedEmployeeDocs.map((doc) => {
+                {employeeModalLoading ? (
+                  <div style={{ display: 'flex', flexDirection: 'column' }}>
+                    {Array.from({ length: 5 }, (_, idx) => (
+                      <div key={`emp-doc-skel-${idx}`} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 8px', borderBottom: '1px solid #f1f5f9' }}>
+                        <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flex: 1 }}>
+                          <div className="doc-skel-bar" style={{ width: 42, height: 42, borderRadius: 8, flexShrink: 0 }} />
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: 1 }}>
+                            <div className="doc-skel-bar" style={{ width: '160px', height: '14px' }} />
+                            <div className="doc-skel-bar" style={{ width: '240px', height: '11px' }} />
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <div className="doc-skel-bar" style={{ width: '32px', height: '32px', borderRadius: '8px' }} />
+                          <div className="doc-skel-bar" style={{ width: '32px', height: '32px', borderRadius: '8px' }} />
+                          <div className="doc-skel-bar" style={{ width: '32px', height: '32px', borderRadius: '8px' }} />
+                          <div className="doc-skel-bar" style={{ width: '32px', height: '32px', borderRadius: '8px' }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : selectedEmployeeDocs.length === 0 ? (
+                  <div style={{ padding: '36px 16px', textAlign: 'center', color: '#64748b', fontSize: '13.5px' }}>
+                    No documents found for this employee.
+                  </div>
+                ) : selectedEmployeeDocs.map((doc) => {
                   const uploaderName = doc.uploadedBy ? `${doc.uploadedBy.firstName || ''} ${doc.uploadedBy.lastName || ''}`.trim() || doc.uploadedBy.email : 'System';
 
                   return (
@@ -3561,28 +3898,29 @@ function Documents() {
                           </div>
                         </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         <button
                           type="button"
                           onClick={() => handleView(doc)}
                           title="View Document"
                           style={{
-                            width: '32px',
-                            height: '32px',
-                            border: '1px solid #dbeafe',
-                            background: '#eff6ff',
-                            color: '#1d4ed8',
-                            borderRadius: '8px',
+                            width: '30px',
+                            height: '30px',
+                            border: 'none',
+                            background: 'transparent',
+                            color: '#16a34a',
+                            borderRadius: '999px',
                             cursor: 'pointer',
                             display: 'inline-flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            transition: 'all 0.2s'
+                            boxShadow: 'none',
+                            transition: 'background-color 0.15s ease'
                           }}
-                          onMouseEnter={e => { e.currentTarget.style.background = '#3b82f6'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#3b82f6'; }}
-                          onMouseLeave={e => { e.currentTarget.style.background = '#eff6ff'; e.currentTarget.style.color = '#1d4ed8'; e.currentTarget.style.borderColor = '#dbeafe'; }}
+                          onMouseEnter={e => { e.currentTarget.style.background = '#f0fdf4'; }}
+                          onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
                         </button>
 
                         <button
@@ -3590,22 +3928,23 @@ function Documents() {
                           onClick={() => handleDownload(doc._id, doc.filename)}
                           title="Download Document"
                           style={{
-                            width: '32px',
-                            height: '32px',
-                            border: '1px solid #d1fae5',
-                            background: '#ecfdf5',
-                            color: '#047857',
-                            borderRadius: '8px',
+                            width: '30px',
+                            height: '30px',
+                            border: 'none',
+                            background: 'transparent',
+                            color: '#2563eb',
+                            borderRadius: '999px',
                             cursor: 'pointer',
                             display: 'inline-flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            transition: 'all 0.2s'
+                            boxShadow: 'none',
+                            transition: 'background-color 0.15s ease'
                           }}
-                          onMouseEnter={e => { e.currentTarget.style.background = '#10b981'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#10b981'; }}
-                          onMouseLeave={e => { e.currentTarget.style.background = '#ecfdf5'; e.currentTarget.style.color = '#047857'; e.currentTarget.style.borderColor = '#d1fae5'; }}
+                          onMouseEnter={e => { e.currentTarget.style.background = '#eff6ff'; }}
+                          onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
                         </button>
 
                         {canApprove && doc.status === 'pending' && (
@@ -3615,44 +3954,46 @@ function Documents() {
                               onClick={() => handleUpdateStatus(doc._id, 'approved')}
                               title="Approve Document"
                               style={{
-                                width: '32px',
-                                height: '32px',
-                                border: '1px solid #a7f3d0',
-                                background: '#d1fae5',
-                                color: '#065f46',
-                                borderRadius: '8px',
+                                width: '30px',
+                                height: '30px',
+                                border: 'none',
+                                background: 'transparent',
+                                color: '#059669',
+                                borderRadius: '999px',
                                 cursor: 'pointer',
                                 display: 'inline-flex',
                                 alignItems: 'center',
                                 justifyContent: 'center',
-                                transition: 'all 0.2s'
+                                boxShadow: 'none',
+                                transition: 'background-color 0.15s ease'
                               }}
-                              onMouseEnter={e => { e.currentTarget.style.background = '#059669'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#059669'; }}
-                              onMouseLeave={e => { e.currentTarget.style.background = '#d1fae5'; e.currentTarget.style.color = '#065f46'; e.currentTarget.style.borderColor = '#a7f3d0'; }}
+                              onMouseEnter={e => { e.currentTarget.style.background = '#ecfdf5'; }}
+                              onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                             >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
+                              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
                             </button>
                             <button
                               type="button"
                               onClick={() => handleUpdateStatus(doc._id, 'rejected')}
                               title="Reject Document"
                               style={{
-                                width: '32px',
-                                height: '32px',
-                                border: '1px solid rgba(239,68,68,0.25)',
-                                background: 'rgba(239,68,68,0.08)',
-                                color: '#b91c1c',
-                                borderRadius: '8px',
+                                width: '30px',
+                                height: '30px',
+                                border: 'none',
+                                background: 'transparent',
+                                color: '#dc2626',
+                                borderRadius: '999px',
                                 cursor: 'pointer',
                                 display: 'inline-flex',
                                 alignItems: 'center',
                                 justifyContent: 'center',
-                                transition: 'all 0.2s'
+                                boxShadow: 'none',
+                                transition: 'background-color 0.15s ease'
                               }}
-                              onMouseEnter={e => { e.currentTarget.style.background = '#ef4444'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#ef4444'; }}
-                              onMouseLeave={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.08)'; e.currentTarget.style.color = '#b91c1c'; e.currentTarget.style.borderColor = 'rgba(239,68,68,0.25)'; }}
+                              onMouseEnter={e => { e.currentTarget.style.background = '#fef2f2'; }}
+                              onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                             >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="15" y1="9" x2="9" y2="15" /><line x1="9" y1="9" x2="15" y2="15" /></svg>
+                              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="15" y1="9" x2="9" y2="15" /><line x1="9" y1="9" x2="15" y2="15" /></svg>
                             </button>
                           </>
                         )}
@@ -3662,22 +4003,23 @@ function Documents() {
                             onClick={() => handleDelete(doc._id)}
                             title="Delete Document"
                             style={{
-                              width: '32px',
-                              height: '32px',
-                              border: '1px solid rgba(239,68,68,0.25)',
-                              background: 'rgba(239,68,68,0.08)',
-                              color: '#b91c1c',
-                              borderRadius: '8px',
+                              width: '30px',
+                              height: '30px',
+                              border: 'none',
+                              background: 'transparent',
+                              color: '#dc2626',
+                              borderRadius: '999px',
                               cursor: 'pointer',
                               display: 'inline-flex',
                               alignItems: 'center',
                               justifyContent: 'center',
-                              transition: 'all 0.2s'
+                              boxShadow: 'none',
+                              transition: 'background-color 0.15s ease'
                             }}
-                            onMouseEnter={e => { e.currentTarget.style.background = '#dc2626'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#dc2626'; }}
-                            onMouseLeave={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.08)'; e.currentTarget.style.color = '#b91c1c'; e.currentTarget.style.borderColor = 'rgba(239,68,68,0.25)'; }}
+                            onMouseEnter={e => { e.currentTarget.style.background = '#fef2f2'; }}
+                            onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                           >
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
                           </button>
                         )}
                       </div>
@@ -3768,28 +4110,29 @@ function Documents() {
                           </div>
                         </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         <button
                           type="button"
                           onClick={() => handleViewClientDoc(doc)}
                           title="View Document"
                           style={{
-                            width: '32px',
-                            height: '32px',
-                            border: '1px solid #dbeafe',
-                            background: '#eff6ff',
-                            color: '#1d4ed8',
-                            borderRadius: '8px',
+                            width: '30px',
+                            height: '30px',
+                            border: 'none',
+                            background: 'transparent',
+                            color: '#16a34a',
+                            borderRadius: '999px',
                             cursor: 'pointer',
                             display: 'inline-flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            transition: 'all 0.2s'
+                            boxShadow: 'none',
+                            transition: 'background-color 0.15s ease'
                           }}
-                          onMouseEnter={e => { e.currentTarget.style.background = '#3b82f6'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#3b82f6'; }}
-                          onMouseLeave={e => { e.currentTarget.style.background = '#eff6ff'; e.currentTarget.style.color = '#1d4ed8'; e.currentTarget.style.borderColor = '#dbeafe'; }}
+                          onMouseEnter={e => { e.currentTarget.style.background = '#f0fdf4'; }}
+                          onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
                         </button>
 
                         <button
@@ -3797,22 +4140,23 @@ function Documents() {
                           onClick={() => handleDownloadClientDoc(doc._id, doc.filename)}
                           title="Download Document"
                           style={{
-                            width: '32px',
-                            height: '32px',
-                            border: '1px solid #d1fae5',
-                            background: '#ecfdf5',
-                            color: '#047857',
-                            borderRadius: '8px',
+                            width: '30px',
+                            height: '30px',
+                            border: 'none',
+                            background: 'transparent',
+                            color: '#2563eb',
+                            borderRadius: '999px',
                             cursor: 'pointer',
                             display: 'inline-flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            transition: 'all 0.2s'
+                            boxShadow: 'none',
+                            transition: 'background-color 0.15s ease'
                           }}
-                          onMouseEnter={e => { e.currentTarget.style.background = '#10b981'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#10b981'; }}
-                          onMouseLeave={e => { e.currentTarget.style.background = '#ecfdf5'; e.currentTarget.style.color = '#047857'; e.currentTarget.style.borderColor = '#d1fae5'; }}
+                          onMouseEnter={e => { e.currentTarget.style.background = '#eff6ff'; }}
+                          onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
                         </button>
 
                         <button
@@ -3820,22 +4164,23 @@ function Documents() {
                           onClick={() => handleDeleteClientDoc(doc._id)}
                           title="Delete Document"
                           style={{
-                            width: '32px',
-                            height: '32px',
-                            border: '1px solid rgba(239,68,68,0.25)',
-                            background: 'rgba(239,68,68,0.08)',
-                            color: '#b91c1c',
-                            borderRadius: '8px',
+                            width: '30px',
+                            height: '30px',
+                            border: 'none',
+                            background: 'transparent',
+                            color: '#dc2626',
+                            borderRadius: '999px',
                             cursor: 'pointer',
                             display: 'inline-flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            transition: 'all 0.2s'
+                            boxShadow: 'none',
+                            transition: 'background-color 0.15s ease'
                           }}
-                          onMouseEnter={e => { e.currentTarget.style.background = '#dc2626'; e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#dc2626'; }}
-                          onMouseLeave={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.08)'; e.currentTarget.style.color = '#b91c1c'; e.currentTarget.style.borderColor = 'rgba(239,68,68,0.25)'; }}
+                          onMouseEnter={e => { e.currentTarget.style.background = '#fef2f2'; }}
+                          onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
                         </button>
                       </div>
                     </div>
@@ -4358,13 +4703,22 @@ function Documents() {
                   <input
                     type="file"
                     className="form-control"
-                    onChange={(e) => setUploadFormData({ ...uploadFormData, file: e.target.files[0] })}
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0];
+                      if (picked && picked.size > MAX_DOCUMENT_FILE_SIZE) {
+                        alert('File size exceeds the 5MB maximum limit. Please choose a file of 5MB or less.');
+                        e.target.value = '';
+                        setUploadFormData({ ...uploadFormData, file: null });
+                        return;
+                      }
+                      setUploadFormData({ ...uploadFormData, file: picked || null });
+                    }}
                     accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.webp,.zip"
                     required
                     style={{ borderRadius: '8px', padding: '8px 10px' }}
                   />
                   <small style={{ color: '#666', fontSize: '12px' }}>
-                    Allowed formats: PDF, DOC, DOCX, XLS, XLSX, JPG, PNG, WEBP, ZIP (Max 10MB)
+                    Allowed formats: PDF, DOC, DOCX, XLS, XLSX, JPG, PNG, WEBP, ZIP (Max 5MB)
                   </small>
                 </div>
 
@@ -4905,7 +5259,7 @@ function Documents() {
                       Click to select or drag & drop files here
                     </div>
                     <div style={{ fontSize: '12px', color: '#64748b', marginTop: '4px' }}>
-                      Upload multiple files: PDF, JPG, PNG, WEBP, DOCX, XLSX, ZIP (Max 25MB each)
+                      Upload multiple files: PDF, JPG, PNG, WEBP, DOCX, XLSX, ZIP (Max 5MB each)
                     </div>
                   </div>
                 </div>

@@ -109,7 +109,7 @@ router.get('/', auth, async (req, res) => {
     let projects;
     if (isDropdown) {
       projects = await Project.find(query)
-        .select('projectId name clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan projectValue paidAmount withGst gstRate gstType hsnSac description status paymentStatus createdAt')
+        .select('projectId name projectTypes clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan projectValue paidAmount withGst gstRate gstType hsnSac description status paymentStatus createdAt')
         .sort({ createdAt: -1 })
         .allowDiskUse(true)
         .lean();

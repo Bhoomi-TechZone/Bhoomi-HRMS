@@ -162,6 +162,7 @@ function Meetings() {
   const submitLockRef = useRef(false);
   const [attendeesModalMeeting, setAttendeesModalMeeting] = useState(null);
   const [joinedMeetingId, setJoinedMeetingId] = useState(null);
+  const [joinedAdmissionStatus, setJoinedAdmissionStatus] = useState('admitted');
   const [attendeeStatusTab, setAttendeeStatusTab] = useState('all'); // all | joined | invited
   const [attendeeModalSearch, setAttendeeModalSearch] = useState('');
 
@@ -259,11 +260,22 @@ function Meetings() {
       setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
       setSelectedMeeting((prev) => (prev && prev.id === updated.id ? updated : prev));
     };
+    const handleLobbyUpdated = ({ meetingId, waitingUsers, meeting: updated }) => {
+      if (!meetingId) return;
+      if (updated?.id) {
+        setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+        setSelectedMeeting((prev) => (prev && prev.id === updated.id ? updated : prev));
+      } else if (Array.isArray(waitingUsers)) {
+        setMeetings((prev) => prev.map((m) => (m.id === meetingId ? { ...m, waitingUsers } : m)));
+      }
+    };
     socket.on('meetings:list-updated', handleListUpdated);
     socket.on('meeting:updated', handleMeetingUpdated);
+    socket.on('meeting:lobby-updated', handleLobbyUpdated);
     return () => {
       socket.off('meetings:list-updated', handleListUpdated);
       socket.off('meeting:updated', handleMeetingUpdated);
+      socket.off('meeting:lobby-updated', handleLobbyUpdated);
     };
   }, [socket]);
 
@@ -646,9 +658,11 @@ function Meetings() {
     try {
       const res = await api.post(`/meetings/${meeting.id}/join`);
       const updated = res?.data?.meeting;
+      const nextStatus = res?.data?.admissionStatus || 'admitted';
       if (updated) {
         setMeetings((prev) => prev.map((m) => (m.id === meeting.id ? updated : m)));
       }
+      setJoinedAdmissionStatus(nextStatus);
       setSelectedMeeting(null);
       setJoinedMeetingId(meeting.id);
     } catch (err) {
@@ -657,14 +671,14 @@ function Meetings() {
         fetchMeetings();
         return;
       }
-      setSelectedMeeting(null);
-      setJoinedMeetingId(meeting.id);
+      setMeetingsError(err?.response?.data?.message || 'Unable to join meeting right now.');
     }
   };
 
   const handleLeaveRoom = useCallback(async (endForAll = false) => {
     const leavingId = joinedMeetingId;
     setJoinedMeetingId(null);
+    setJoinedAdmissionStatus('admitted');
     if (!leavingId) return;
     try {
       const res = await api.post(`/meetings/${leavingId}/leave`, { endForAll: Boolean(endForAll) });
@@ -2137,6 +2151,7 @@ function Meetings() {
         <NexMeetRoom
           meeting={activeRoomMeeting}
           currentUser={user}
+          initialAdmissionStatus={joinedAdmissionStatus}
           branches={branches}
           resolveParticipantProfile={resolveParticipantProfile}
           onAddParticipants={handleAddParticipantInRoom}

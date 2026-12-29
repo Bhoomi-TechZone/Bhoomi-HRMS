@@ -27,6 +27,15 @@ const notificationSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  relatedId: {
+    type: mongoose.Schema.Types.ObjectId,
+    default: null,
+    index: true
+  },
+  relatedModel: {
+    type: String,
+    default: ''
+  },
   createdAt: {
     type: Date,
     default: Date.now,
@@ -35,5 +44,8 @@ const notificationSchema = new mongoose.Schema({
 }, {
   timestamps: true
 });
+
+notificationSchema.index({ user: 1, type: 1, isRead: 1 });
+notificationSchema.index({ relatedModel: 1, relatedId: 1, isRead: 1 });
 
 module.exports = mongoose.model('Notification', notificationSchema);

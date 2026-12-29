@@ -52,4 +52,10 @@ const documentSchema = new mongoose.Schema({
   timestamps: true
 });
 
+documentSchema.index({ createdAt: -1 });
+documentSchema.index({ status: 1, createdAt: -1 });
+documentSchema.index({ user: 1, createdAt: -1 });
+documentSchema.index({ uploadedBy: 1, createdAt: -1 });
+documentSchema.index({ category: 1 });
+
 module.exports = mongoose.model('Document', documentSchema);

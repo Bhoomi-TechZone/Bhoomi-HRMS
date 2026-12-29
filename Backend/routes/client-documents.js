@@ -6,11 +6,14 @@ const fs = require('fs');
 const auth = require('../middleware/auth');
 const ClientDocument = require('../models/ClientDocument');
 const Client = require('../models/Client');
-const { createR2Multer, uploadMultipleR2Middleware, deleteFromR2, streamStoredDocument } = require('../utils/cloudflareStorage');
+const { createR2Multer, uploadMultipleR2Middleware, deleteFromR2, resolveDocumentR2Key, streamStoredDocument, getDocumentPreviewPayload } = require('../utils/cloudflareStorage');
+const dashboardCache = require('../utils/dashboardCache');
+
+const MAX_CLIENT_DOCUMENT_SIZE = 5 * 1024 * 1024; // 5MB max per file
 
 // Configure multer for R2 upload
 const upload = createR2Multer('client-documents', {
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15MB limit
+  limits: { fileSize: MAX_CLIENT_DOCUMENT_SIZE }, // 5MB limit per file
   allowedMimeTypes: [
     'application/pdf',
     'application/msword',
@@ -54,6 +57,9 @@ router.post('/', auth, (req, res, next) => {
   upload.any()(req, res, (err) => {
     if (err) {
       if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(400).json({ message: 'File size exceeds the 5MB maximum limit. Each file must be 5MB or less.' });
+        }
         return res.status(400).json({ message: `Upload error: ${err.message}` });
       }
       return res.status(400).json({ message: err.message || 'File upload error' });
@@ -138,6 +144,8 @@ router.post('/', auth, (req, res, next) => {
       createdDocs.push(document);
     }
 
+    dashboardCache.invalidatePattern('documents:*');
+
     if (createdDocs.length === 1) {
       const singleDocObj = createdDocs[0].toObject ? createdDocs[0].toObject() : createdDocs[0];
       return res.status(201).json({
@@ -156,12 +164,14 @@ router.post('/', auth, (req, res, next) => {
       ...firstDocObj
     });
   } catch (error) {
-    if (files && files.length > 0) {
-      files.forEach(f => {
-        if (f.path && fs.existsSync(f.path)) {
-          try { fs.unlinkSync(f.path); } catch (e) {}
+    if (Array.isArray(req.r2Files) && req.r2Files.length > 0) {
+      for (const r2File of req.r2Files) {
+        try {
+          if (r2File?.key) await deleteFromR2(r2File.key);
+        } catch (delErr) {
+          console.error('Failed to cleanup R2 file:', delErr);
         }
-      });
+      }
     }
     console.error('Upload client document error:', error);
     res.status(500).json({ message: 'Error uploading client document', error: error.message });
@@ -196,6 +206,25 @@ const resolveClientDocPath = (filePath) => {
 
   return null;
 };
+
+// GET fast presigned preview URL for client document
+router.get('/:id/preview-url', auth, async (req, res) => {
+  try {
+    const document = await ClientDocument.findById(req.params.id)
+      .select('filename filepath r2Key mimetype')
+      .lean();
+
+    if (!document) {
+      return res.status(404).json({ message: 'Client document not found' });
+    }
+
+    const payload = await getDocumentPreviewPayload(document, { expiresIn: 900 });
+    return res.json(payload);
+  } catch (error) {
+    console.error('Preview URL client document error:', error);
+    return res.status(500).json({ message: 'Error resolving client document preview URL' });
+  }
+});
 
 // GET preview client document (inline stream)
 router.get('/:id/preview', auth, async (req, res) => {
@@ -244,16 +273,26 @@ router.delete('/:id', auth, async (req, res) => {
       return res.status(404).json({ message: 'Client document not found' });
     }
 
-    const absFilePath = resolveClientDocPath(document.filepath);
-    if (absFilePath && fs.existsSync(absFilePath)) {
+    const r2KeyToDelete = resolveDocumentR2Key(document);
+    if (r2KeyToDelete) {
       try {
-        fs.unlinkSync(absFilePath);
+        await deleteFromR2(r2KeyToDelete);
       } catch (e) {
-        console.warn('Could not remove file on delete:', e.message);
+        console.warn('Could not remove client document from R2:', e.message);
+      }
+    } else {
+      const absFilePath = resolveClientDocPath(document.filepath);
+      if (absFilePath && fs.existsSync(absFilePath)) {
+        try {
+          fs.unlinkSync(absFilePath);
+        } catch (e) {
+          console.warn('Could not remove file on delete:', e.message);
+        }
       }
     }
 
     await ClientDocument.findByIdAndDelete(req.params.id);
+    dashboardCache.invalidatePattern('documents:*');
     res.json({ message: 'Client document deleted successfully' });
   } catch (error) {
     console.error('Delete client document error:', error);

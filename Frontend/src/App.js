@@ -42,7 +42,6 @@ import { AuthProvider, useAuth } from "./context/AuthContext";
 import Devices from "./components/biometric/Devices";
 import BiometricAttendance from "./components/biometric/Attendance";
 import Documents from "./components/Documents";
-import MyDocuments from "./components/MyDocuments";
 import DocumentGenerator from "./components/DocumentGenerator";
 import Proposals from "./components/Proposals";
 import Templates from "./components/Templates";
@@ -123,15 +122,16 @@ function PrivateRoute({ children }) {
   return user ? children : <Navigate to={ROUTES.AUTH.LOGIN} />;
 }
 
-// Redirects to Dashboard if user doesn't have read permission for given module
-function PermissionRoute({ module, adminOnly, children }) {
+// Redirects to Dashboard if user doesn't have read permission for given module (supports array via `modules`)
+function PermissionRoute({ module, modules, adminOnly, children }) {
   const { user, hasPermission } = useAuth();
   if (!user) return <Navigate to={ROUTES.AUTH.LOGIN} />;
   if (adminOnly) {
     if (user?.role?.name !== 'Admin') return <Navigate to={ROUTES.DASHBOARD.OVERVIEW} />;
     return children;
   }
-  const hasRead = hasPermission(module, 'read');
+  const targetModules = Array.isArray(modules) && modules.length > 0 ? modules : [module];
+  const hasRead = targetModules.some((m) => m && hasPermission(m, 'read'));
   if (!hasRead) return <Navigate to={ROUTES.DASHBOARD.OVERVIEW} />;
   return children;
 }
@@ -495,7 +495,7 @@ function AppContent() {
         <Route
           path="/documents/repository/overview"
           element={
-            <PermissionRoute module="documents">
+            <PermissionRoute modules={["documents", "my-documents"]}>
               <Documents />
             </PermissionRoute>
           }
@@ -503,8 +503,8 @@ function AppContent() {
         <Route
           path="/documents/personal/overview"
           element={
-            <PermissionRoute module="my-documents">
-              <MyDocuments />
+            <PermissionRoute modules={["documents", "my-documents"]}>
+              <Navigate to={`${ROUTES.DOCUMENTS.REPOSITORY}?ref=sidebar&tab=my`} replace />
             </PermissionRoute>
           }
         />
@@ -622,7 +622,7 @@ function AppContent() {
         <Route path="/client-payments" element={<Navigate to={ROUTES.FINANCE.PAYMENTS} replace />} />
 
         <Route path="/documents" element={<Navigate to={ROUTES.DOCUMENTS.REPOSITORY} replace />} />
-        <Route path="/my-documents" element={<Navigate to={ROUTES.DOCUMENTS.PERSONAL} replace />} />
+        <Route path="/my-documents" element={<Navigate to={`${ROUTES.DOCUMENTS.REPOSITORY}?ref=sidebar&tab=my`} replace />} />
         <Route path="/document-generator" element={<Navigate to={ROUTES.DOCUMENTS.GENERATOR} replace />} />
         <Route path="/proposals" element={<Navigate to={ROUTES.DOCUMENTS.PROPOSALS} replace />} />
         <Route path="/templates" element={<Navigate to={ROUTES.DOCUMENTS.TEMPLATES} replace />} />

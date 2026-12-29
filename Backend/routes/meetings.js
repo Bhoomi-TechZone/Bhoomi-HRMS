@@ -9,7 +9,7 @@ const Meeting = require('../models/Meeting');
 const User = require('../models/User');
 const { sendNotification } = require('../utils/socketNotifier');
 const { dispatchMeetingEmails, formatDisplayDate, formatTime12h } = require('../utils/meetingNotifier');
-const { finalizeEndedMeeting } = require('../utils/meetingLifecycle');
+const { finalizeEndedMeeting, markMeetingNotificationsRead } = require('../utils/meetingLifecycle');
 
 const generateMeetingCodeLink = () => {
   const seg = () => crypto.randomBytes(2).toString('hex');
@@ -99,6 +99,15 @@ const formatMeetingResponse = (doc) => {
     linkExpired: Boolean(plain.linkExpired || (plain.status && plain.status !== 'upcoming')),
     sessionStarted: Boolean(plain.sessionStarted),
     endedAt: plain.endedAt || null,
+    waitingUsers: (Array.isArray(plain.waitingUsers) ? plain.waitingUsers : []).map((w) => ({
+      user: w.user ? String(w.user._id || w.user) : '',
+      name: w.name || 'Employee',
+      role: w.role || '',
+      email: w.email || '',
+      profileImage: w.profileImage || '',
+      requestedAt: w.requestedAt || null,
+    })),
+    admittedUsers: (Array.isArray(plain.admittedUsers) ? plain.admittedUsers : []).map((u) => String(u._id || u)),
     messages: (Array.isArray(plain.messages) ? plain.messages : []).map((m) => ({
       id: m._id ? String(m._id) : undefined,
       sender: m.sender ? String(m.sender) : null,
@@ -288,6 +297,8 @@ router.post('/', auth, checkPermission('meetings', 'create'), async (req, res) =
       reminderTiming: instantFlag ? 'immediate' : '15_mins_before',
       reminderDispatched: instantFlag && reminderFlag,
       reminderDispatchedAt: instantFlag && reminderFlag ? new Date() : null,
+      startNotified: instantFlag,
+      startNotifiedAt: instantFlag ? new Date() : null,
       status: 'upcoming',
     });
 
@@ -300,6 +311,9 @@ router.post('/', auth, checkPermission('meetings', 'create'), async (req, res) =
     // Background in-app notifications & emails so meeting creation returns immediately
     setImmediate(async () => {
       try {
+        const latest = await Meeting.findById(created._id).select('status linkExpired').lean();
+        if (!latest || latest.status !== 'upcoming' || latest.linkExpired) return;
+
         const internalUsers = formatted.participants.filter(
           (p) => p.user && String(p.user) !== String(req.user._id)
         );
@@ -314,7 +328,8 @@ router.post('/', auth, checkPermission('meetings', 'create'), async (req, res) =
                 ? `${hostFullName} started an instant meeting: ${formatted.title}`
                 : `${hostFullName} invited you to "${formatted.title}" on ${formatDisplayDate(formatted.date)} at ${formatTime12h(formatted.startTime)}`,
               'Meeting',
-              '/operations/meetings/overview'
+              '/operations/meetings/overview',
+              { relatedId: formatted._id, relatedModel: 'Meeting' }
             )
           )
         );
@@ -389,6 +404,10 @@ router.put('/:id', auth, checkPermission('meetings', 'update'), async (req, res)
         ? 'All Branches'
         : (branchSet.size > 0 ? Array.from(branchSet).slice(0, 2).join(', ') : existing.branchName));
 
+    const prevDate = existing.date;
+    const prevStartTime = existing.startTime;
+    const prevIsInstant = existing.isInstant;
+
     existing.title = String(title).trim();
     existing.type = String(type || existing.type).trim();
     existing.date = date ? String(date).trim() : existing.date;
@@ -402,6 +421,17 @@ router.put('/:id', auth, checkPermission('meetings', 'update'), async (req, res)
     if (isInstant !== undefined) {
       existing.isInstant = Boolean(isInstant);
       existing.reminderTiming = existing.isInstant ? 'immediate' : '15_mins_before';
+    }
+
+    if (
+      existing.date !== prevDate
+      || existing.startTime !== prevStartTime
+      || (prevIsInstant && !existing.isInstant)
+    ) {
+      existing.reminderDispatched = false;
+      existing.reminderDispatchedAt = null;
+      existing.startNotified = false;
+      existing.startNotifiedAt = null;
     }
 
     await existing.save();
@@ -477,6 +507,18 @@ router.post('/:id/token', auth, checkPermission('meetings', 'read'), async (req,
         message: 'This meeting link has expired because the meeting has ended.',
         expired: true,
         status: meeting.status,
+      });
+    }
+
+    const callerId = String(req.user._id);
+    const isHostUser = String(meeting.host) === callerId;
+    const isAdmittedUser = isHostUser
+      || (meeting.admittedUsers || []).some((uid) => String(uid) === callerId);
+
+    if (!isAdmittedUser) {
+      return res.status(403).json({
+        waitingForHost: true,
+        message: 'Waiting for host approval to join the meeting.',
       });
     }
 
@@ -563,6 +605,61 @@ router.post('/:id/join', auth, checkPermission('meetings', 'read'), async (req, 
     }
 
     const myId = String(req.user._id);
+    const isHost = String(meeting.host) === myId;
+    const isAlreadyAdmitted = isHost
+      || (meeting.admittedUsers || []).some((uid) => String(uid) === myId);
+
+    const io = req.app.get('socketio');
+
+    // Non-host attendees enter the waiting lobby until the host admits them
+    if (!isAlreadyAdmitted) {
+      const fullName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim()
+        || req.user.email
+        || 'Employee';
+
+      meeting.rejectedUsers = (meeting.rejectedUsers || []).filter((uid) => String(uid) !== myId);
+      const alreadyWaiting = (meeting.waitingUsers || []).some((w) => String(w.user) === myId);
+      if (!alreadyWaiting) {
+        meeting.waitingUsers = [
+          ...(meeting.waitingUsers || []),
+          {
+            user: req.user._id,
+            name: fullName,
+            role: req.user.designation || req.user.department || 'Employee',
+            email: req.user.officialEmail || req.user.email || '',
+            profileImage: req.user.profileImage || '',
+            requestedAt: new Date(),
+          },
+        ];
+        await meeting.save();
+
+    // Clear unread reminders/invites for this user once they actually join the meeting
+    markMeetingNotificationsRead(meeting._id, { io, title: meeting.title, userId: myId }).catch(() => {});
+      }
+
+      const populatedWait = await populateMeetingQuery(Meeting.findById(meeting._id)).lean();
+      const formattedWait = formatMeetingResponse(populatedWait);
+
+      if (io) {
+        io.to(`meeting:${meeting._id}`).emit('meeting:lobby-updated', {
+          meetingId: String(meeting._id),
+          waitingUsers: formattedWait.waitingUsers,
+          meeting: formattedWait,
+        });
+        io.to(`user:${String(meeting.host)}`).emit('meeting:lobby-updated', {
+          meetingId: String(meeting._id),
+          waitingUsers: formattedWait.waitingUsers,
+          meeting: formattedWait,
+        });
+      }
+
+      return res.json({
+        admissionStatus: 'waiting',
+        requiresApproval: true,
+        meeting: formattedWait,
+      });
+    }
+
     const myEmails = new Set(
       [req.user.officialEmail, req.user.email].filter(Boolean).map((e) => String(e).trim().toLowerCase())
     );
@@ -588,17 +685,189 @@ router.post('/:id/join', auth, checkPermission('meetings', 'read'), async (req, 
 
     await meeting.save();
 
+    // Clear unread reminders/invites for this user once they actually join the meeting
+    markMeetingNotificationsRead(meeting._id, { io, title: meeting.title, userId: myId }).catch(() => {});
+
     const populated = await populateMeetingQuery(Meeting.findById(meeting._id)).lean();
     const formatted = formatMeetingResponse(populated);
-    const io = req.app.get('socketio');
     if (io) {
       io.to(`meeting:${meeting._id}`).emit('meeting:updated', { meeting: formatted });
       io.emit('meetings:list-updated', { meetingId: formatted.id, status: formatted.status, linkExpired: formatted.linkExpired });
     }
-    res.json({ meeting: formatted });
+    res.json({
+      admissionStatus: 'admitted',
+      requiresApproval: false,
+      meeting: formatted,
+    });
   } catch (error) {
     console.error('[Meetings API] Error joining meeting:', error);
     res.status(500).json({ message: 'Error joining meeting' });
+  }
+});
+
+// GET /api/meetings/:id/lobby-status — Check caller's waiting/admitted/rejected status
+router.get('/:id/lobby-status', auth, checkPermission('meetings', 'read'), async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid meeting ID' });
+    }
+    const meeting = await populateMeetingQuery(Meeting.findById(req.params.id)).lean();
+    if (!meeting) {
+      return res.status(404).json({ message: 'Meeting not found' });
+    }
+    if (meeting.linkExpired || meeting.status !== 'upcoming') {
+      return res.json({ admissionStatus: 'expired', meeting: formatMeetingResponse(meeting) });
+    }
+    const myId = String(req.user._id);
+    const isHost = String(meeting.host?._id || meeting.host) === myId;
+    if (isHost || (meeting.admittedUsers || []).some((uid) => String(uid) === myId)) {
+      return res.json({ admissionStatus: 'admitted', meeting: formatMeetingResponse(meeting) });
+    }
+    if ((meeting.rejectedUsers || []).some((uid) => String(uid) === myId)) {
+      return res.json({ admissionStatus: 'rejected', meeting: formatMeetingResponse(meeting) });
+    }
+    return res.json({ admissionStatus: 'waiting', meeting: formatMeetingResponse(meeting) });
+  } catch (error) {
+    console.error('[Meetings API] Error checking lobby status:', error);
+    return res.status(500).json({ message: 'Error checking waiting room status' });
+  }
+});
+
+// POST /api/meetings/:id/admit — Host admits one or all waiting participants into the meeting
+router.post('/:id/admit', auth, checkPermission('meetings', 'read'), async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid meeting ID' });
+    }
+    const meeting = await Meeting.findById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ message: 'Meeting not found' });
+    }
+    if (String(meeting.host) !== String(req.user._id)) {
+      return res.status(403).json({ message: 'Only the meeting host can admit participants.' });
+    }
+
+    const admitAll = Boolean(req.body?.admitAll);
+    const targetUserId = String(req.body?.userId || '').trim();
+    const toAdmit = (meeting.waitingUsers || []).filter((w) =>
+      admitAll || (targetUserId && String(w.user) === targetUserId)
+    );
+    const toAdmitIds = new Set(toAdmit.map((w) => String(w.user)));
+    if (targetUserId && mongoose.isValidObjectId(targetUserId)) {
+      toAdmitIds.add(targetUserId);
+    }
+
+    const nowTimeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    const admittedSet = new Set((meeting.admittedUsers || []).map((uid) => String(uid)));
+
+    toAdmitIds.forEach((uid) => {
+      if (!admittedSet.has(uid) && mongoose.isValidObjectId(uid)) {
+        admittedSet.add(uid);
+        meeting.admittedUsers.push(uid);
+      }
+      const waitEntry = toAdmit.find((w) => String(w.user) === uid);
+      const existingPart = (meeting.participants || []).find((p) => String(p.user || p.id || '') === uid);
+      if (existingPart) {
+        existingPart.status = 'joined';
+        if (!existingPart.joinedAt) existingPart.joinedAt = nowTimeStr;
+        if (!existingPart.joinedAtDate) existingPart.joinedAtDate = new Date();
+      } else if (waitEntry) {
+        meeting.participants.push({
+          user: waitEntry.user,
+          id: String(waitEntry.user),
+          name: waitEntry.name || 'Employee',
+          role: waitEntry.role || 'Employee',
+          email: waitEntry.email || '',
+          profileImage: waitEntry.profileImage || '',
+          status: 'joined',
+          joinedAt: nowTimeStr,
+          joinedAtDate: new Date(),
+          isExternalGuest: false,
+        });
+      }
+    });
+
+    meeting.waitingUsers = (meeting.waitingUsers || []).filter((w) => !toAdmitIds.has(String(w.user)));
+    meeting.rejectedUsers = (meeting.rejectedUsers || []).filter((uid) => !toAdmitIds.has(String(uid)));
+    await meeting.save();
+
+    // Clear unread reminders/invites for this user once they actually join the meeting
+    markMeetingNotificationsRead(meeting._id, { io, title: meeting.title, userId: myId }).catch(() => {});
+
+    const populated = await populateMeetingQuery(Meeting.findById(meeting._id)).lean();
+    const formatted = formatMeetingResponse(populated);
+    const io = req.app.get('socketio');
+    if (io) {
+      toAdmitIds.forEach((uid) => {
+        io.to(`user:${uid}`).emit('meeting:admission-granted', {
+          meetingId: formatted.id,
+          userId: uid,
+          meeting: formatted,
+        });
+      });
+      io.to(`meeting:${formatted.id}`).emit('meeting:lobby-updated', {
+        meetingId: formatted.id,
+        waitingUsers: formatted.waitingUsers,
+        meeting: formatted,
+      });
+      io.to(`meeting:${formatted.id}`).emit('meeting:updated', { meeting: formatted });
+    }
+
+    return res.json({ meeting: formatted });
+  } catch (error) {
+    console.error('[Meetings API] Error admitting participant:', error);
+    return res.status(500).json({ message: 'Error admitting participant' });
+  }
+});
+
+// POST /api/meetings/:id/reject — Host declines a waiting user's join request
+router.post('/:id/reject', auth, checkPermission('meetings', 'read'), async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid meeting ID' });
+    }
+    const meeting = await Meeting.findById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ message: 'Meeting not found' });
+    }
+    if (String(meeting.host) !== String(req.user._id)) {
+      return res.status(403).json({ message: 'Only the meeting host can manage waiting participants.' });
+    }
+
+    const targetUserId = String(req.body?.userId || '').trim();
+    if (!targetUserId || !mongoose.isValidObjectId(targetUserId)) {
+      return res.status(400).json({ message: 'Valid userId is required' });
+    }
+
+    meeting.waitingUsers = (meeting.waitingUsers || []).filter((w) => String(w.user) !== targetUserId);
+    meeting.admittedUsers = (meeting.admittedUsers || []).filter((uid) => String(uid) !== targetUserId);
+    if (!(meeting.rejectedUsers || []).some((uid) => String(uid) === targetUserId)) {
+      meeting.rejectedUsers.push(targetUserId);
+    }
+    await meeting.save();
+
+    // Clear unread reminders/invites for this user once they actually join the meeting
+    markMeetingNotificationsRead(meeting._id, { io, title: meeting.title, userId: myId }).catch(() => {});
+
+    const populated = await populateMeetingQuery(Meeting.findById(meeting._id)).lean();
+    const formatted = formatMeetingResponse(populated);
+    const io = req.app.get('socketio');
+    if (io) {
+      io.to(`user:${targetUserId}`).emit('meeting:admission-denied', {
+        meetingId: formatted.id,
+        userId: targetUserId,
+      });
+      io.to(`meeting:${formatted.id}`).emit('meeting:lobby-updated', {
+        meetingId: formatted.id,
+        waitingUsers: formatted.waitingUsers,
+        meeting: formatted,
+      });
+    }
+
+    return res.json({ meeting: formatted });
+  } catch (error) {
+    console.error('[Meetings API] Error rejecting participant:', error);
+    return res.status(500).json({ message: 'Error rejecting participant' });
   }
 });
 
@@ -644,6 +913,8 @@ router.post('/:id/leave', auth, checkPermission('meetings', 'read'), async (req,
       }
     }
 
+    const wasWaiting = (meeting.waitingUsers || []).some((w) => String(w.user) === myId);
+    meeting.waitingUsers = (meeting.waitingUsers || []).filter((w) => String(w.user) !== myId);
     meeting.activeUsers = (meeting.activeUsers || []).filter((uid) => String(uid) !== myId);
     const remainingSocketCount = roomsMap?.get(mid)?.size || 0;
 
@@ -656,9 +927,19 @@ router.post('/:id/leave', auth, checkPermission('meetings', 'read'), async (req,
     }
 
     await meeting.save();
+
+    // Clear unread reminders/invites for this user once they actually join the meeting
+    markMeetingNotificationsRead(meeting._id, { io, title: meeting.title, userId: myId }).catch(() => {});
     const populated = await populateMeetingQuery(Meeting.findById(meeting._id)).lean();
     const formatted = formatMeetingResponse(populated);
     if (io) {
+      if (wasWaiting) {
+        io.to(`meeting:${mid}`).emit('meeting:lobby-updated', {
+          meetingId: mid,
+          waitingUsers: formatted.waitingUsers,
+          meeting: formatted,
+        });
+      }
       io.to(`meeting:${mid}`).emit('meeting:updated', { meeting: formatted });
     }
     return res.json({ meeting: formatted, ended: false });
@@ -697,6 +978,9 @@ router.post('/:id/participants', auth, checkPermission('meetings', ['create', 'u
       meeting.participants.push(candidate);
       await meeting.save();
 
+    // Clear unread reminders/invites for this user once they actually join the meeting
+    markMeetingNotificationsRead(meeting._id, { io, title: meeting.title, userId: myId }).catch(() => {});
+
       const io = req.app.get('socketio');
       const hostFullName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || meeting.hostName;
       if (candidate.user && String(candidate.user) !== String(req.user._id)) {
@@ -706,7 +990,8 @@ router.post('/:id/participants', auth, checkPermission('meetings', ['create', 'u
           'Added to NexMeet Call',
           `${hostFullName} invited you to join "${meeting.title}"`,
           'Meeting',
-          '/operations/meetings/overview'
+          '/operations/meetings/overview',
+          { relatedId: meeting._id, relatedModel: 'Meeting' }
         ).catch(() => {});
       }
       if (candidate.email) {
@@ -805,6 +1090,8 @@ router.delete('/:id', auth, checkPermission('meetings', 'delete'), async (req, r
     if (!deleted) {
       return res.status(404).json({ message: 'Meeting not found' });
     }
+    const io = req.app.get('socketio');
+    markMeetingNotificationsRead(deleted._id, { io, title: deleted.title }).catch(() => {});
     res.json({ message: 'Meeting deleted successfully', id: String(deleted._id) });
   } catch (error) {
     console.error('[Meetings API] Error deleting meeting:', error);

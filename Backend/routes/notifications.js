@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/auth');
 const Notification = require('../models/Notification');
+const Meeting = require('../models/Meeting');
 const User = require('../models/User');
 const { classifyRole } = require('../utils/crmNotifier');
 const { getTeamUserIds } = require('../utils/roleAccess');
@@ -18,6 +19,69 @@ router.get('/', auth, async (req, res) => {
     const rawNotifications = await Notification.find({ user: req.user._id })
       .sort({ createdAt: -1 })
       .limit(100);
+
+    // ── 0. Auto-clear unread notifications for completed/cancelled/deleted meetings ─
+    const unreadMeetingNotifs = rawNotifications.filter(
+      (n) => !n.isRead && n.type === 'Meeting'
+    );
+    if (unreadMeetingNotifs.length > 0) {
+      const allMeetings = await Meeting.find({})
+        .select('_id title status linkExpired')
+        .lean()
+        .catch(() => []);
+
+      const meetingsById = new Map(allMeetings.map((m) => [String(m._id), m]));
+      const activeUpcomingTitles = new Set();
+      const endedTitles = [];
+
+      allMeetings.forEach((m) => {
+        const clean = String(m.title || '').trim();
+        if (!clean) return;
+        const isActive = m.status === 'upcoming' && !m.linkExpired;
+        if (isActive) {
+          activeUpcomingTitles.add(clean.toLowerCase());
+        } else {
+          endedTitles.push(clean);
+        }
+      });
+
+      const staleMeetingNotifIds = [];
+      for (const n of unreadMeetingNotifs) {
+        if (n.relatedId) {
+          const linked = meetingsById.get(String(n.relatedId));
+          if (!linked || linked.status !== 'upcoming' || linked.linkExpired) {
+            n.isRead = true;
+            staleMeetingNotifIds.push(n._id);
+          }
+          continue;
+        }
+
+        // Legacy notifications created without relatedId: extract meeting title & check if still upcoming
+        const msg = String(n.message || '');
+        const msgLower = msg.toLowerCase();
+        const quotedMatch = msg.match(/"([^"]+)"/);
+        const instantMatch = msg.match(/started an instant meeting:\s*(.+)$/i);
+        const extractedTitle = (quotedMatch?.[1] || instantMatch?.[1] || '').trim().toLowerCase();
+
+        const matchesEndedTitle = endedTitles.some((t) => {
+          const tl = t.toLowerCase();
+          return (msgLower.includes(`"${tl}"`) || msgLower.endsWith(`: ${tl}`))
+            && !activeUpcomingTitles.has(tl);
+        }) || (extractedTitle && !activeUpcomingTitles.has(extractedTitle));
+
+        if (matchesEndedTitle) {
+          n.isRead = true;
+          staleMeetingNotifIds.push(n._id);
+        }
+      }
+
+      if (staleMeetingNotifIds.length > 0) {
+        Notification.updateMany(
+          { _id: { $in: staleMeetingNotifIds } },
+          { isRead: true }
+        ).catch((err) => console.warn('Cleanup completed meeting notifications error:', err.message));
+      }
+    }
 
     // ── 1. Deduplicate Existing Notifications ─────────────────────────────────────
     // If multiple duplicate notifications exist in DB (e.g. from prior race conditions or multi-saves),

@@ -60,6 +60,41 @@ const sanitizeAnnouncementHtml = (value) => {
     .replace(/href\s*=\s*(["'])\s*(?:javascript|data|vbscript):[^"']*\1/gi, 'href="#"');
 };
 
+const toLocalISODate = (dateObj) => {
+  if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) return '';
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+const parseLocalISODate = (isoStr) => {
+  if (!isoStr || typeof isoStr !== 'string') return null;
+  const parts = isoStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  const [y, m, d] = parts;
+  return new Date(y, m - 1, d, 0, 0, 0, 0);
+};
+
+const formatDatePillLabel = (startStr, endStr) => {
+  const effectiveStart = startStr || endStr;
+  const effectiveEnd = endStr || startStr;
+  if (!effectiveStart) return 'Date Range';
+  const startDate = parseLocalISODate(effectiveStart);
+  const endDate = parseLocalISODate(effectiveEnd);
+  if (!startDate || !endDate) return 'Date Range';
+  const fmt = (dt, withYear) => dt.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    ...(withYear ? { year: 'numeric' } : {}),
+  });
+  if (effectiveStart === effectiveEnd) {
+    return fmt(startDate, true);
+  }
+  const sameYear = startDate.getFullYear() === endDate.getFullYear();
+  return `${fmt(startDate, !sameYear)} – ${fmt(endDate, true)}`;
+};
+
 const REACTION_OPTIONS = [
   { type: 'like', label: 'Like', color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe' },
   { type: 'heart', label: 'Love', color: '#e11d48', bg: '#fff1f2', border: '#fecdd3' },
@@ -350,7 +385,14 @@ function Broadcasts() {
   const [searchTerm, setSearchTerm] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
   const [departmentFilter, setDepartmentFilter] = useState('');
-  const [dateFilter, setDateFilter] = useState('');
+  const [dateRangeFilter, setDateRangeFilter] = useState({ startDate: '', endDate: '' });
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [pickerMonth, setPickerMonth] = useState(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+  const [selectingEnd, setSelectingEnd] = useState(false);
+  const datePickerRef = useRef(null);
   const [hoveredReactKey, setHoveredReactKey] = useState(null);
   const reactHoverTimeoutRef = useRef(null);
   const [animatingReacts, setAnimatingReacts] = useState({});
@@ -1274,21 +1316,90 @@ function Broadcasts() {
     const matchesPriority = priorityFilter ? b.priority === priorityFilter : true;
 
     let matchesDate = true;
-    if (dateFilter) {
+    if (dateRangeFilter.startDate || dateRangeFilter.endDate) {
       const bDate = new Date(b.createdAt);
-      const now = new Date();
-      if (dateFilter === 'today') {
-        matchesDate = bDate.toDateString() === now.toDateString();
-      } else if (dateFilter === 'week') {
-        const lastWeek = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        matchesDate = bDate >= lastWeek;
-      } else if (dateFilter === 'month') {
-        matchesDate = bDate.getMonth() === now.getMonth() && bDate.getFullYear() === now.getFullYear();
+      const effectiveStart = dateRangeFilter.startDate || dateRangeFilter.endDate;
+      const effectiveEnd = dateRangeFilter.endDate || dateRangeFilter.startDate;
+      const startObj = parseLocalISODate(effectiveStart);
+      const endObj = parseLocalISODate(effectiveEnd);
+      if (startObj && endObj) {
+        startObj.setHours(0, 0, 0, 0);
+        endObj.setHours(23, 59, 59, 999);
+        matchesDate = bDate >= startObj && bDate <= endObj;
       }
     }
 
     return matchesSearch && matchesPriority && matchesDate;
   });
+
+  useEffect(() => {
+    if (!showDatePicker) return undefined;
+    const handleOutside = (e) => {
+      if (datePickerRef.current && !datePickerRef.current.contains(e.target)) {
+        setShowDatePicker(false);
+      }
+    };
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') setShowDatePicker(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [showDatePicker]);
+
+  const handleCalendarDayClick = (dayISO) => {
+    if (!selectingEnd || !dateRangeFilter.startDate) {
+      setDateRangeFilter({ startDate: dayISO, endDate: dayISO });
+      setSelectingEnd(true);
+      return;
+    }
+    if (dayISO < dateRangeFilter.startDate) {
+      setDateRangeFilter({ startDate: dayISO, endDate: dateRangeFilter.startDate });
+    } else {
+      setDateRangeFilter({ startDate: dateRangeFilter.startDate, endDate: dayISO });
+    }
+    setSelectingEnd(false);
+  };
+
+  const applyDatePreset = (preset) => {
+    const now = new Date();
+    const todayISO = toLocalISODate(now);
+    if (preset === 'today') {
+      setDateRangeFilter({ startDate: todayISO, endDate: todayISO });
+      setPickerMonth(new Date(now.getFullYear(), now.getMonth(), 1));
+    } else if (preset === 'week') {
+      const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+      setDateRangeFilter({ startDate: toLocalISODate(weekStart), endDate: todayISO });
+      setPickerMonth(new Date(now.getFullYear(), now.getMonth(), 1));
+    } else if (preset === 'month') {
+      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+      setDateRangeFilter({ startDate: toLocalISODate(monthStart), endDate: toLocalISODate(monthEnd) });
+      setPickerMonth(new Date(now.getFullYear(), now.getMonth(), 1));
+    } else {
+      setDateRangeFilter({ startDate: '', endDate: '' });
+    }
+    setSelectingEnd(false);
+  };
+
+  const calendarDays = (() => {
+    const year = pickerMonth.getFullYear();
+    const month = pickerMonth.getMonth();
+    const firstDayWeekday = new Date(year, month, 1).getDay();
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const cells = [];
+    for (let i = 0; i < firstDayWeekday; i += 1) cells.push(null);
+    for (let d = 1; d <= daysInMonth; d += 1) {
+      cells.push(toLocalISODate(new Date(year, month, d)));
+    }
+    return cells;
+  })();
+
+  const todayISOString = toLocalISODate(new Date());
+  const hasActiveDateFilter = Boolean(dateRangeFilter.startDate || dateRangeFilter.endDate);
 
   const pinnedBroadcasts = filteredBroadcasts.filter(b => b.priority === 'high');
   const announcementsPerPage = 10;
@@ -1314,7 +1425,7 @@ function Broadcasts() {
 
   useEffect(() => {
     setAnnouncementPage(1);
-  }, [dateFilter, searchTerm, priorityFilter]);
+  }, [dateRangeFilter.startDate, dateRangeFilter.endDate, searchTerm, priorityFilter]);
 
   useEffect(() => {
     if (!viewPostBroadcast) return;
@@ -1340,25 +1451,170 @@ function Broadcasts() {
           </div>
           <div className="page-actions" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <NotificationBell filterType="Announcement" />
-            <div className="date-filter-btn">
-              <div className="date-filter-label">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: 'inherit' }}>
-                  <rect x="3" y="4" width="18" height="18" rx="2" ry="2"/>
-                  <line x1="16" y1="2" x2="16" y2="6"/>
-                  <line x1="8" y1="2" x2="8" y2="6"/>
-                  <line x1="3" y1="10" x2="21" y2="10"/>
-                </svg>
-                <span>{dateFilter ? (dateFilter === 'today' ? 'Today' : dateFilter === 'week' ? 'This Week' : 'This Month') : 'Date Range'}</span>
-              </div>
-              <select
-                value={dateFilter}
-                onChange={(e) => setDateFilter(e.target.value)}
+            <div className="date-picker-wrapper" ref={datePickerRef}>
+              <button
+                type="button"
+                className={`date-filter-btn ${hasActiveDateFilter ? 'is-active' : ''}`}
+                onClick={() => setShowDatePicker((prev) => !prev)}
+                aria-expanded={showDatePicker}
+                title="Filter announcements by date or date range"
               >
-                <option value="">Date Range</option>
-                <option value="today">Today</option>
-                <option value="week">This Week</option>
-                <option value="month">This Month</option>
-              </select>
+                <div className="date-filter-label">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: 'inherit', flexShrink: 0 }}>
+                    <rect x="3" y="4" width="18" height="18" rx="2" ry="2"/>
+                    <line x1="16" y1="2" x2="16" y2="6"/>
+                    <line x1="8" y1="2" x2="8" y2="6"/>
+                    <line x1="3" y1="10" x2="21" y2="10"/>
+                  </svg>
+                  <span>{formatDatePillLabel(dateRangeFilter.startDate, dateRangeFilter.endDate)}</span>
+                  {hasActiveDateFilter && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      className="date-filter-clear-x"
+                      title="Clear date filter"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        applyDatePreset('clear');
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          applyDatePreset('clear');
+                        }
+                      }}
+                    >
+                      ×
+                    </span>
+                  )}
+                </div>
+              </button>
+
+              {showDatePicker && (
+                <div className="date-picker-popover" role="dialog" aria-label="Announcement date picker">
+                  <div className="dp-presets">
+                    <button type="button" className="dp-preset-btn" onClick={() => applyDatePreset('today')}>Today</button>
+                    <button type="button" className="dp-preset-btn" onClick={() => applyDatePreset('week')}>Last 7 Days</button>
+                    <button type="button" className="dp-preset-btn" onClick={() => applyDatePreset('month')}>This Month</button>
+                    {hasActiveDateFilter && (
+                      <button type="button" className="dp-preset-btn dp-preset-clear" onClick={() => applyDatePreset('clear')}>Clear</button>
+                    )}
+                  </div>
+
+                  <div className="dp-cal-header">
+                    <button
+                      type="button"
+                      className="dp-nav-btn"
+                      onClick={() => setPickerMonth((prev) => new Date(prev.getFullYear(), prev.getMonth() - 1, 1))}
+                      aria-label="Previous month"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="15 18 9 12 15 6" />
+                      </svg>
+                    </button>
+                    <span className="dp-month-label">
+                      {pickerMonth.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' })}
+                    </span>
+                    <button
+                      type="button"
+                      className="dp-nav-btn"
+                      onClick={() => setPickerMonth((prev) => new Date(prev.getFullYear(), prev.getMonth() + 1, 1))}
+                      aria-label="Next month"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="9 18 15 12 9 6" />
+                      </svg>
+                    </button>
+                  </div>
+
+                  <div className="dp-weekdays">
+                    {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((w) => (
+                      <span key={w}>{w}</span>
+                    ))}
+                  </div>
+
+                  <div className="dp-days-grid">
+                    {calendarDays.map((dayISO, idx) => {
+                      if (!dayISO) return <span key={`empty-${idx}`} className="dp-day-empty" />;
+                      const dayNum = Number(dayISO.split('-')[2]);
+                      const sDate = dateRangeFilter.startDate;
+                      const eDate = dateRangeFilter.endDate || sDate;
+                      const isStart = Boolean(sDate && dayISO === sDate);
+                      const isEnd = Boolean(eDate && dayISO === eDate);
+                      const isInRange = Boolean(sDate && eDate && dayISO > sDate && dayISO < eDate);
+                      const isToday = dayISO === todayISOString;
+                      return (
+                        <button
+                          key={dayISO}
+                          type="button"
+                          onClick={() => handleCalendarDayClick(dayISO)}
+                          className={[
+                            'dp-day-btn',
+                            isToday ? 'is-today' : '',
+                            isInRange ? 'is-in-range' : '',
+                            (isStart || isEnd) ? 'is-selected' : '',
+                          ].filter(Boolean).join(' ')}
+                        >
+                          {dayNum}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="dp-inputs-row">
+                    <label className="dp-date-input-group">
+                      <span>From</span>
+                      <input
+                        type="date"
+                        value={dateRangeFilter.startDate}
+                        max={dateRangeFilter.endDate || undefined}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSelectingEnd(false);
+                          setDateRangeFilter((prev) => ({
+                            startDate: val,
+                            endDate: prev.endDate && val && prev.endDate < val ? val : prev.endDate,
+                          }));
+                          const parsed = parseLocalISODate(val);
+                          if (parsed) setPickerMonth(new Date(parsed.getFullYear(), parsed.getMonth(), 1));
+                        }}
+                      />
+                    </label>
+                    <label className="dp-date-input-group">
+                      <span>To</span>
+                      <input
+                        type="date"
+                        value={dateRangeFilter.endDate}
+                        min={dateRangeFilter.startDate || undefined}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSelectingEnd(false);
+                          setDateRangeFilter((prev) => ({
+                            startDate: prev.startDate || val,
+                            endDate: val,
+                          }));
+                          const parsed = parseLocalISODate(val);
+                          if (parsed) setPickerMonth(new Date(parsed.getFullYear(), parsed.getMonth(), 1));
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="dp-footer">
+                    <span className="dp-hint">
+                      {selectingEnd ? 'Click end date for range' : formatDatePillLabel(dateRangeFilter.startDate, dateRangeFilter.endDate)}
+                    </span>
+                    <button
+                      type="button"
+                      className="dp-done-btn"
+                      onClick={() => setShowDatePicker(false)}
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

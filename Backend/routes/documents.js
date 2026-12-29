@@ -1,17 +1,22 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const Document = require('../models/Document');
+const ClientDocument = require('../models/ClientDocument');
 const User = require('../models/User');
-const { createR2Multer, uploadR2Middleware, deleteFromR2, extractKeyFromUrl, streamStoredDocument } = require('../utils/cloudflareStorage');
+const dashboardCache = require('../utils/dashboardCache');
+const { createR2Multer, uploadR2Middleware, deleteFromR2, extractKeyFromUrl, resolveDocumentR2Key, streamStoredDocument, getDocumentPreviewPayload } = require('../utils/cloudflareStorage');
+
+const MAX_DOCUMENT_FILE_SIZE = 5 * 1024 * 1024; // 5MB max limit
 
 // Configure multer for R2 upload
 const upload = createR2Multer('documents', {
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
+  limits: { fileSize: MAX_DOCUMENT_FILE_SIZE }, // 5MB limit
   allowedExtensions: ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.zip', '.jpg', '.jpeg', '.png', '.webp'],
   allowedMimeTypes: [
     'application/pdf',
@@ -40,7 +45,7 @@ const handleDocumentUpload = (req, res, next) => {
   upload.single('document')(req, res, (err) => {
     if (err) {
       if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-        return res.status(400).json({ message: 'File size must be 10MB or less' });
+        return res.status(400).json({ message: 'File size exceeds the 5MB maximum limit. Please upload a file of 5MB or less.' });
       }
       return res.status(400).json({ message: err.message || 'Invalid document file' });
     }
@@ -52,12 +57,12 @@ const handleDocumentUpload = (req, res, next) => {
 const syncUserDocuments = async (userId) => {
   try {
     const docFieldMap = {
-      aadharCard:  { title: 'Aadhar Card',           category: 'Aadhar Card' },
-      panCard:     { title: 'PAN Card',               category: 'PAN Card' },
-      markSheet10: { title: '10th Marksheet',         category: 'Marksheet' },
-      markSheet12: { title: '12th Marksheet',         category: 'Marksheet' },
-      graduation:  { title: 'Graduation Certificate', category: 'Degree Certificate' },
-      otherDocs:   { title: 'Other Document',         category: 'Other' },
+      aadharCard: { title: 'Aadhar Card', category: 'Aadhar Card' },
+      panCard: { title: 'PAN Card', category: 'PAN Card' },
+      markSheet10: { title: '10th Marksheet', category: 'Marksheet' },
+      markSheet12: { title: '12th Marksheet', category: 'Marksheet' },
+      graduation: { title: 'Graduation Certificate', category: 'Degree Certificate' },
+      otherDocs: { title: 'Other Document', category: 'Other' },
     };
 
     const emp = await User.findById(userId);
@@ -86,7 +91,7 @@ const syncUserDocuments = async (userId) => {
       };
       let filesize = 0;
       if (absPath) {
-        try { filesize = fs.statSync(absPath).size; } catch (_) {}
+        try { filesize = fs.statSync(absPath).size; } catch (_) { }
       }
 
       await Document.findOneAndUpdate(
@@ -120,6 +125,212 @@ const syncUserDocuments = async (userId) => {
   }
 };
 
+// GET /api/documents/grouped — Fast paginated employee document groups + KPI stats + sparklines (never loads all 500+ docs at once)
+router.get('/grouped', auth, checkPermission('documents', 'read'), async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 8));
+    const statusParam = String(req.query.status || 'all').trim().toLowerCase();
+    const employeeIdParam = String(req.query.employeeId || 'all').trim();
+    const searchParam = String(req.query.search || '').trim();
+
+    const cacheKey = `documents:grouped:${page}:${limit}:${statusParam}:${employeeIdParam}:${searchParam.toLowerCase()}`;
+    const payload = await dashboardCache.getOrFetch(cacheKey, async () => {
+      const now = new Date();
+      const monthBuckets = [];
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        monthBuckets.push({ year: d.getFullYear(), month: d.getMonth() + 1 });
+      }
+      const sixMonthsStart = new Date(now.getFullYear(), now.getMonth() - 5, 1);
+
+      const matchFilter = {};
+      if (statusParam !== 'all' && ['pending', 'approved', 'rejected'].includes(statusParam)) {
+        matchFilter.status = statusParam;
+      }
+      if (employeeIdParam !== 'all' && mongoose.isValidObjectId(employeeIdParam)) {
+        const empObjId = new mongoose.Types.ObjectId(employeeIdParam);
+        matchFilter.$or = [{ user: empObjId }, { uploadedBy: empObjId }];
+      }
+      if (searchParam) {
+        const escaped = searchParam.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(escaped, 'i');
+        const searchOr = [
+          { title: regex },
+          { description: regex },
+          { category: regex },
+        ];
+        if (matchFilter.$or) {
+          matchFilter.$and = [{ $or: matchFilter.$or }, { $or: searchOr }];
+          delete matchFilter.$or;
+        } else {
+          matchFilter.$or = searchOr;
+        }
+      }
+
+      const [statusSummary, monthlyTrends, groupedAgg, clientTotal] = await Promise.all([
+        Document.aggregate([
+          { $group: { _id: '$status', count: { $sum: 1 } } },
+        ]),
+        Document.aggregate([
+          { $match: { createdAt: { $gte: sixMonthsStart } } },
+          {
+            $group: {
+              _id: {
+                year: { $year: '$createdAt' },
+                month: { $month: '$createdAt' },
+                status: '$status',
+              },
+              count: { $sum: 1 },
+            },
+          },
+        ]),
+        Document.aggregate([
+          ...(Object.keys(matchFilter).length > 0 ? [{ $match: matchFilter }] : []),
+          { $sort: { createdAt: -1 } },
+          {
+            $group: {
+              _id: { $ifNull: ['$user', '$uploadedBy'] },
+              totalCount: { $sum: 1 },
+              pendingCount: {
+                $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] },
+              },
+              firstTitle: { $first: '$title' },
+              firstDescription: { $first: '$description' },
+              firstUploadedBy: { $first: '$uploadedBy' },
+              categories: { $addToSet: '$category' },
+              latestCreatedAt: { $max: '$createdAt' },
+            },
+          },
+          { $sort: { latestCreatedAt: -1 } },
+          {
+            $facet: {
+              metadata: [{ $count: 'totalGroups' }],
+              items: [{ $skip: (page - 1) * limit }, { $limit: limit }],
+            },
+          },
+        ]),
+        ClientDocument.countDocuments(),
+      ]);
+
+      const statsMap = { pending: 0, approved: 0, rejected: 0 };
+      let total = 0;
+      statusSummary.forEach((s) => {
+        total += s.count;
+        if (s._id && statsMap[s._id] !== undefined) statsMap[s._id] = s.count;
+      });
+
+      const sparklines = {
+        total: monthBuckets.map(({ year, month }) =>
+          monthlyTrends
+            .filter((m) => m._id.year === year && m._id.month === month)
+            .reduce((acc, m) => acc + m.count, 0)
+        ),
+        pending: monthBuckets.map(({ year, month }) =>
+          monthlyTrends.find((m) => m._id.year === year && m._id.month === month && m._id.status === 'pending')?.count || 0
+        ),
+        approved: monthBuckets.map(({ year, month }) =>
+          monthlyTrends.find((m) => m._id.year === year && m._id.month === month && m._id.status === 'approved')?.count || 0
+        ),
+        rejected: monthBuckets.map(({ year, month }) =>
+          monthlyTrends.find((m) => m._id.year === year && m._id.month === month && m._id.status === 'rejected')?.count || 0
+        ),
+      };
+
+      const facetResult = groupedAgg[0] || { metadata: [], items: [] };
+      const totalGroups = facetResult.metadata[0]?.totalGroups || 0;
+      const rawItems = facetResult.items || [];
+
+      const userIdsToFetch = new Set();
+      rawItems.forEach((item) => {
+        if (item._id && mongoose.isValidObjectId(String(item._id))) userIdsToFetch.add(String(item._id));
+        if (item.firstUploadedBy && mongoose.isValidObjectId(String(item.firstUploadedBy))) {
+          userIdsToFetch.add(String(item.firstUploadedBy));
+        }
+      });
+
+      const usersList = userIdsToFetch.size > 0
+        ? await User.find({ _id: { $in: Array.from(userIdsToFetch) } })
+          .select('firstName lastName email employeeId')
+          .lean()
+        : [];
+      const userMap = new Map(usersList.map((u) => [String(u._id), u]));
+
+      const groups = rawItems.map((item) => {
+        const empIdStr = item._id ? String(item._id) : 'unknown';
+        const emp = userMap.get(empIdStr) || null;
+        const uploader = item.firstUploadedBy ? userMap.get(String(item.firstUploadedBy)) : null;
+        const uploaderName = uploader
+          ? (`${uploader.firstName || ''} ${uploader.lastName || ''}`.trim() || uploader.email)
+          : 'System';
+
+        return {
+          employeeId: empIdStr,
+          employee: emp,
+          totalCount: item.totalCount || 0,
+          pendingCount: item.pendingCount || 0,
+          firstTitle: item.firstTitle || 'Untitled document',
+          firstDescription: item.firstDescription || 'No description provided',
+          categories: (item.categories || []).filter(Boolean),
+          uploaderName,
+          latestCreatedAt: item.latestCreatedAt,
+        };
+      });
+
+      return {
+        groups,
+        pagination: {
+          totalGroups,
+          page,
+          limit,
+          totalPages: Math.max(1, Math.ceil(totalGroups / limit)),
+        },
+        stats: {
+          total,
+          pending: statsMap.pending,
+          approved: statsMap.approved,
+          rejected: statsMap.rejected,
+          clientTotal,
+        },
+        sparklines,
+      };
+    }, 30 * 1000);
+
+    return res.json(payload);
+  } catch (error) {
+    console.error('[Documents API] Error fetching grouped summary:', error);
+    return res.status(500).json({ message: 'Error fetching grouped documents' });
+  }
+});
+
+// GET /api/documents/employee/:employeeId — On-demand fetch for a single employee's documents
+router.get('/employee/:employeeId', auth, checkPermission('documents', 'read'), async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    if (!mongoose.isValidObjectId(employeeId)) {
+      return res.status(400).json({ message: 'Invalid employee ID' });
+    }
+    const empObjId = new mongoose.Types.ObjectId(employeeId);
+    const filters = { $or: [{ user: empObjId }, { uploadedBy: empObjId }] };
+
+    if (req.query.status && ['pending', 'approved', 'rejected'].includes(String(req.query.status).toLowerCase())) {
+      filters.status = String(req.query.status).toLowerCase();
+    }
+
+    const docs = await Document.find(filters)
+      .select('title description category subCategory filename mimetype filesize status rejectionReason uploadedBy user createdAt')
+      .populate('uploadedBy', 'firstName lastName email')
+      .populate('user', 'firstName lastName email')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return res.json({ documents: docs });
+  } catch (error) {
+    console.error('[Documents API] Error fetching employee documents:', error);
+    return res.status(500).json({ message: 'Error fetching employee documents' });
+  }
+});
+
 // Get all documents (Optimized with pagination - Backward Compatible)
 router.get('/', auth, checkPermission('documents', 'read'), async (req, res) => {
   try {
@@ -127,11 +338,11 @@ router.get('/', auth, checkPermission('documents', 'read'), async (req, res) => 
     const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
 
     // LOG: Debug pagination detection
-    console.log('[Documents API] Query params:', { 
-      page: req.query.page, 
-      limit: req.query.limit, 
+    console.log('[Documents API] Query params:', {
+      page: req.query.page,
+      limit: req.query.limit,
       usePagination,
-      allParams: req.query 
+      allParams: req.query
     });
 
     // Parse filters
@@ -156,7 +367,7 @@ router.get('/', auth, checkPermission('documents', 'read'), async (req, res) => 
         .populate('approvedBy', 'firstName lastName')
         .sort({ createdAt: -1 })
         .lean();
-      
+
       console.log(`[Documents API] Returned ${documents.length} documents (legacy array format)`);
       return res.json(documents);
     }
@@ -181,9 +392,9 @@ router.get('/', auth, checkPermission('documents', 'read'), async (req, res) => 
       .skip(skip)
       .limit(limit)
       .lean();
-    
+
     console.log(`[Documents API] Fetched ${documents.length} documents in ${Date.now() - fetchStart}ms`);
-    
+
     res.json({
       documents,
       pagination: {
@@ -209,10 +420,10 @@ router.get('/my-documents', auth, checkPermission(['my-documents', 'documents'],
     // Check if pagination is requested
     const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
 
-    console.log('[My-Documents API] Query params:', { 
-      page: req.query.page, 
-      limit: req.query.limit, 
-      usePagination 
+    console.log('[My-Documents API] Query params:', {
+      page: req.query.page,
+      limit: req.query.limit,
+      usePagination
     });
 
     // Parse filters
@@ -229,7 +440,7 @@ router.get('/my-documents', auth, checkPermission(['my-documents', 'documents'],
         .populate('approvedBy', 'firstName lastName')
         .sort({ createdAt: -1 })
         .lean();
-      
+
       console.log(`[My-Documents API] Returned ${documents.length} documents (legacy array)`);
       return res.json(documents);
     }
@@ -252,9 +463,9 @@ router.get('/my-documents', auth, checkPermission(['my-documents', 'documents'],
       .skip(skip)
       .limit(limit)
       .lean();
-    
+
     console.log(`[My-Documents API] Fetched ${documents.length} documents`);
-    
+
     res.json({
       documents,
       pagination: {
@@ -295,6 +506,7 @@ router.post('/', auth, checkPermission(['my-documents', 'documents'], ['create',
 
     await document.populate('uploadedBy', 'firstName lastName email');
     await document.populate('user', 'firstName lastName email');
+    dashboardCache.invalidatePattern('documents:*');
     res.status(201).json(document);
   } catch (error) {
     // Delete from R2 if database save fails
@@ -314,17 +526,17 @@ router.post('/', auth, checkPermission(['my-documents', 'documents'], ['create',
 router.put('/:id/status', auth, checkPermission('documents', 'update'), async (req, res) => {
   try {
     const { status, rejectionReason } = req.body;
-    
+
     const updateData = {
       status,
       approvedBy: req.user._id,
       approvedAt: new Date()
     };
-    
+
     if (status === 'rejected' && rejectionReason) {
       updateData.rejectionReason = rejectionReason;
     }
-    
+
     const document = await Document.findByIdAndUpdate(
       req.params.id,
       updateData,
@@ -332,11 +544,11 @@ router.put('/:id/status', auth, checkPermission('documents', 'update'), async (r
     )
       .populate('uploadedBy', 'firstName lastName email')
       .populate('approvedBy', 'firstName lastName');
-    
+
     if (!document) {
       return res.status(404).json({ message: 'Document not found' });
     }
-    
+    dashboardCache.invalidatePattern('documents:*');
     res.json(document);
   } catch (error) {
     res.status(500).json({ message: 'Error updating document status' });
@@ -347,12 +559,12 @@ router.put('/:id/status', auth, checkPermission('documents', 'update'), async (r
 router.post('/sync-employee-docs', auth, checkPermission('documents', 'read'), async (req, res) => {
   try {
     const docFieldMap = {
-      aadharCard:  { title: 'Aadhar Card',           category: 'Aadhar Card' },
-      panCard:     { title: 'PAN Card',               category: 'PAN Card' },
-      markSheet10: { title: '10th Marksheet',         category: 'Marksheet' },
-      markSheet12: { title: '12th Marksheet',         category: 'Marksheet' },
-      graduation:  { title: 'Graduation Certificate', category: 'Degree Certificate' },
-      otherDocs:   { title: 'Other Document',         category: 'Other' },
+      aadharCard: { title: 'Aadhar Card', category: 'Aadhar Card' },
+      panCard: { title: 'PAN Card', category: 'PAN Card' },
+      markSheet10: { title: '10th Marksheet', category: 'Marksheet' },
+      markSheet12: { title: '12th Marksheet', category: 'Marksheet' },
+      graduation: { title: 'Graduation Certificate', category: 'Degree Certificate' },
+      otherDocs: { title: 'Other Document', category: 'Other' },
     };
 
     // Step 1: Normalize ALL existing filepaths — backslash → forward slash
@@ -403,7 +615,7 @@ router.post('/sync-employee-docs', auth, checkPermission('documents', 'read'), a
         const ext = path.extname(filePath).toLowerCase();
         const mimeMap = { '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png' };
         let filesize = 0;
-        try { filesize = fs.statSync(absPath).size; } catch (_) {}
+        try { filesize = fs.statSync(absPath).size; } catch (_) { }
 
         // Atomic upsert keyed on (uploadedBy, filepath) — safe against concurrent calls
         const result = await Document.findOneAndUpdate(
@@ -426,6 +638,7 @@ router.post('/sync-employee-docs', auth, checkPermission('documents', 'read'), a
       }
     }
 
+    dashboardCache.invalidatePattern('documents:*');
     res.json({ message: `Sync complete. ${created} document(s) added.`, created });
   } catch (error) {
     console.error('Sync error:', error);
@@ -474,6 +687,36 @@ const resolveDocumentPath = (filePath) => {
   return null;
 };
 
+// Fast presigned R2 preview URL (zero server buffering when stored in R2)
+router.get('/:id/preview-url', auth, async (req, res) => {
+  try {
+    const document = await Document.findById(req.params.id)
+      .select('filename filepath r2Key mimetype uploadedBy user')
+      .lean();
+
+    if (!document) {
+      return res.status(404).json({ message: 'Document not found' });
+    }
+
+    const isAdmin = req.user.role && (req.user.role.name === 'Admin' || req.user.role === 'Admin');
+    const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
+      (document.user && document.user.toString() === req.user._id.toString());
+    const hasPermission = req.user.role?.permissions?.some(
+      p => (p.module === 'documents' || p.module === 'my-documents') && p.actions.includes('read')
+    );
+
+    if (!isAdmin && !isOwner && !hasPermission) {
+      return res.status(403).json({ message: 'You do not have permission to view this document' });
+    }
+
+    const payload = await getDocumentPreviewPayload(document, { expiresIn: 900 });
+    return res.json(payload);
+  } catch (error) {
+    console.error('Preview URL error:', error);
+    return res.status(500).json({ message: 'Error resolving preview URL' });
+  }
+});
+
 // Preview document (inline, for browser rendering — PDF/image)
 router.get('/:id/preview', auth, async (req, res) => {
   try {
@@ -486,7 +729,7 @@ router.get('/:id/preview', auth, async (req, res) => {
     // Permission check
     const isAdmin = req.user.role && (req.user.role.name === 'Admin' || req.user.role === 'Admin');
     const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
-                    (document.user && document.user.toString() === req.user._id.toString());
+      (document.user && document.user.toString() === req.user._id.toString());
     const hasPermission = req.user.role?.permissions?.some(
       p => (p.module === 'documents' || p.module === 'my-documents') && p.actions.includes('read')
     );
@@ -509,19 +752,19 @@ router.get('/:id/preview', auth, async (req, res) => {
 router.get('/:id/download', auth, async (req, res) => {
   try {
     const document = await Document.findById(req.params.id);
-    
+
     if (!document) {
       return res.status(404).json({ message: 'Document not found' });
     }
-    
+
     // Permission check
     const isAdmin = req.user.role && (req.user.role.name === 'Admin' || req.user.role === 'Admin');
     const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
-                    (document.user && document.user.toString() === req.user._id.toString());
+      (document.user && document.user.toString() === req.user._id.toString());
     const hasDocumentsPermission = req.user.role?.permissions?.some(
       p => (p.module === 'documents' || p.module === 'my-documents') && p.actions.includes('read')
     );
-    
+
     if (!isAdmin && !isOwner && !hasDocumentsPermission) {
       return res.status(403).json({ message: 'You do not have permission to download this document' });
     }
@@ -540,7 +783,7 @@ router.get('/:id/download', auth, async (req, res) => {
 router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'documents'], ['update', 'create', 'read']), handleDocumentUpload, uploadR2Middleware('documents'), async (req, res) => {
   try {
     const document = await Document.findById(req.params.id);
-    
+
     if (!document) {
       if (req.r2File && req.r2File.key) {
         try {
@@ -551,11 +794,11 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
       }
       return res.status(404).json({ message: 'Document not found' });
     }
-    
+
     // Verify ownership or Admin
     const isAdmin = req.user.role && (req.user.role.name === 'Admin' || req.user.role === 'Admin');
     const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
-                    (document.user && document.user.toString() === req.user._id.toString());
+      (document.user && document.user.toString() === req.user._id.toString());
     if (!isAdmin && !isOwner) {
       if (req.r2File && req.r2File.key) {
         try {
@@ -566,7 +809,7 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
       }
       return res.status(403).json({ message: 'Not authorized to edit this document' });
     }
-    
+
     // Only allow editing if document is pending or rejected
     if (document.status === 'approved' && !isAdmin) {
       if (req.r2File && req.r2File.key) {
@@ -578,9 +821,9 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
       }
       return res.status(400).json({ message: 'Cannot edit approved documents' });
     }
-    
+
     const { title, description, category, subCategory } = req.body;
-    
+
     document.title = title || document.title;
     document.description = description !== undefined ? description : document.description;
     document.category = category || document.category;
@@ -589,9 +832,10 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
     // If new file was uploaded, replace the old file and reset status to pending
     if (req.r2File) {
       // Delete old file from R2 or filesystem
-      if (document.r2Key) {
+      const oldR2Key = resolveDocumentR2Key(document);
+      if (oldR2Key) {
         try {
-          await deleteFromR2(document.r2Key);
+          await deleteFromR2(oldR2Key);
         } catch (e) {
           console.warn('Could not remove old document from R2:', e.message);
         }
@@ -618,11 +862,11 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
       document.approvedBy = undefined;
       document.approvedAt = undefined;
     }
-    
+
     await document.save();
     await document.populate('uploadedBy', 'firstName lastName email');
     await document.populate('user', 'firstName lastName email');
-    
+    dashboardCache.invalidatePattern('documents:*');
     res.json(document);
   } catch (error) {
     if (req.r2File && req.r2File.key) {
@@ -641,27 +885,28 @@ router.put('/my-documents/:id', auth, checkPermission(['my-documents', 'document
 router.delete('/my-documents/:id', auth, checkPermission(['my-documents', 'documents'], ['delete', 'create', 'read']), async (req, res) => {
   try {
     const document = await Document.findById(req.params.id);
-    
+
     if (!document) {
       return res.status(404).json({ message: 'Document not found' });
     }
-    
+
     // Verify ownership
     const isOwner = (document.uploadedBy && document.uploadedBy.toString() === req.user._id.toString()) ||
-                    (document.user && document.user.toString() === req.user._id.toString());
+      (document.user && document.user.toString() === req.user._id.toString());
     if (!isOwner) {
       return res.status(403).json({ message: 'Not authorized to delete this document' });
     }
-    
+
     // Only allow deleting if document is pending or rejected
     if (document.status === 'approved') {
       return res.status(400).json({ message: 'Cannot delete approved documents' });
     }
-    
-    // Delete file from R2 or filesystem
-    if (document.r2Key) {
+
+    // Delete file from Cloudflare R2 or filesystem
+    const r2KeyToDelete = resolveDocumentR2Key(document);
+    if (r2KeyToDelete) {
       try {
-        await deleteFromR2(document.r2Key);
+        await deleteFromR2(r2KeyToDelete);
       } catch (e) {
         console.warn('Could not remove file from R2:', e.message);
       }
@@ -675,10 +920,10 @@ router.delete('/my-documents/:id', auth, checkPermission(['my-documents', 'docum
         }
       }
     }
-    
+
     // Delete document from database
     await Document.findByIdAndDelete(req.params.id);
-    
+    dashboardCache.invalidatePattern('documents:*');
     res.json({ message: 'Document deleted successfully' });
   } catch (error) {
     console.error('Delete error:', error);
@@ -690,15 +935,16 @@ router.delete('/my-documents/:id', auth, checkPermission(['my-documents', 'docum
 router.delete('/:id', auth, checkPermission('documents', 'delete'), async (req, res) => {
   try {
     const document = await Document.findById(req.params.id);
-    
+
     if (!document) {
       return res.status(404).json({ message: 'Document not found' });
     }
-    
-    // Delete file from R2 or filesystem
-    if (document.r2Key) {
+
+    // Delete file from Cloudflare R2 or filesystem
+    const r2KeyToDelete = resolveDocumentR2Key(document);
+    if (r2KeyToDelete) {
       try {
-        await deleteFromR2(document.r2Key);
+        await deleteFromR2(r2KeyToDelete);
       } catch (e) {
         console.warn('Could not remove file from R2:', e.message);
       }
@@ -712,10 +958,10 @@ router.delete('/:id', auth, checkPermission('documents', 'delete'), async (req, 
         }
       }
     }
-    
+
     // Delete document from database
     await Document.findByIdAndDelete(req.params.id);
-    
+    dashboardCache.invalidatePattern('documents:*');
     res.json({ message: 'Document deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Error deleting document' });
@@ -738,7 +984,7 @@ router.post('/upload-for-employee', auth, handleDocumentUpload, uploadR2Middlewa
       p => p.module === 'documents' && Array.isArray(p.actions) && p.actions.includes('create')
     );
     const isAuthorized = ['Admin', 'Super Admin', 'Director', 'HR', 'Manager', 'HR Manager'].includes(roleName) || hasDocCreatePerm;
-    
+
     if (!isAuthorized) {
       // Clean up uploaded file if not authorized
       if (req.r2File && req.r2File.key) {
@@ -805,6 +1051,7 @@ router.post('/upload-for-employee', auth, handleDocumentUpload, uploadR2Middlewa
 
     await document.populate('uploadedBy', 'firstName lastName email');
     await document.populate('user', 'firstName lastName email');
+    dashboardCache.invalidatePattern('documents:*');
     res.status(201).json(document);
   } catch (error) {
     // Delete from R2 if database save fails

@@ -135,38 +135,93 @@ async function deletePaymentAttachment(record) {
   }
 }
 
-// Robust helper to sync Project paidAmount and paymentStatus from PaymentRecord collection
-async function syncProjectPaymentStatusAndPaidAmount(projectId, fallbackProjectName, fallbackClientName) {
+const escapeRegex = (str = '') => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const normalizeProjectTypesList = (types) => (
+  Array.isArray(types) ? types.map((t) => String(t || '').trim()).filter(Boolean) : []
+);
+
+const haveMatchingProjectTypes = (a, b) => {
+  const listA = normalizeProjectTypesList(a).map((t) => t.toLowerCase()).sort();
+  const listB = normalizeProjectTypesList(b).map((t) => t.toLowerCase()).sort();
+  if (listA.length === 0 || listB.length === 0) return false;
+  return listA.join('|') === listB.join('|');
+};
+
+async function findExactProject({ projectId, projectName, clientName, projectTypes } = {}) {
+  if (projectId) {
+    let found = null;
+    if (mongoose.isValidObjectId(projectId)) {
+      found = await Project.findById(projectId);
+    }
+    if (!found) {
+      found = await Project.findOne({ projectId: String(projectId) });
+    }
+    if (found) return found;
+  }
+
+  if (projectName) {
+    const cQuery = { name: new RegExp(`^${escapeRegex(projectName.trim())}$`, 'i') };
+    if (clientName) {
+      cQuery.clientName = new RegExp(`^${escapeRegex(clientName.trim())}$`, 'i');
+    }
+    const candidates = await Project.find(cQuery);
+    if (candidates.length === 1) return candidates[0];
+    if (candidates.length > 1) {
+      const normalizedTypes = normalizeProjectTypesList(projectTypes);
+      if (normalizedTypes.length > 0) {
+        const typeMatch = candidates.find((c) => haveMatchingProjectTypes(c.projectTypes, normalizedTypes));
+        if (typeMatch) return typeMatch;
+      }
+    }
+  }
+  return null;
+}
+
+// Strict helper to sync Project paidAmount and paymentStatus from PaymentRecord collection
+async function syncProjectPaymentStatusAndPaidAmount(projectId, fallbackProjectName, fallbackClientName, projectTypes = []) {
   try {
-    let targetProject = null;
-    if (projectId) {
-      if (mongoose.isValidObjectId(projectId)) {
-        targetProject = await Project.findById(projectId);
-      }
-      if (!targetProject) {
-        targetProject = await Project.findOne({ projectId: String(projectId) });
-      }
-    }
-    if (!targetProject && fallbackProjectName) {
-      const pNameRegex = new RegExp('^' + fallbackProjectName.trim() + '$', 'i');
-      const cQuery = { name: pNameRegex };
-      if (fallbackClientName) {
-        cQuery.clientName = new RegExp('^' + fallbackClientName.trim() + '$', 'i');
-      }
-      targetProject = await Project.findOne(cQuery);
-    }
+    const targetProject = await findExactProject({
+      projectId,
+      projectName: fallbackProjectName,
+      clientName: fallbackClientName,
+      projectTypes,
+    });
 
     if (!targetProject) return null;
 
-    // Find all payment records for this project
-    const matchConditions = [];
-    if (targetProject._id) matchConditions.push({ projectId: targetProject._id });
-    if (targetProject.projectId) matchConditions.push({ projectId: targetProject.projectId });
+    // Count how many projects share the exact same (name, clientName) so legacy un-ID'd fallback never leaks across duplicate names
+    let isUniqueNameClient = false;
     if (targetProject.name) {
-      matchConditions.push({
-        projectName: targetProject.name,
-        ...(targetProject.clientName ? { clientName: targetProject.clientName } : {})
-      });
+      const nameQuery = { name: new RegExp(`^${escapeRegex(targetProject.name.trim())}$`, 'i') };
+      if (targetProject.clientName) {
+        nameQuery.clientName = new RegExp(`^${escapeRegex(targetProject.clientName.trim())}$`, 'i');
+      }
+      const sameNameCount = await Project.countDocuments(nameQuery);
+      isUniqueNameClient = sameNameCount === 1;
+    }
+
+    const idCandidates = [String(targetProject._id)];
+    if (targetProject.projectId) idCandidates.push(String(targetProject.projectId));
+
+    const matchConditions = [{ projectId: { $in: idCandidates } }];
+
+    // Only match legacy records that have NO projectId attached
+    if (targetProject.name) {
+      if (isUniqueNameClient) {
+        matchConditions.push({
+          projectId: { $in: [null, ''] },
+          projectName: targetProject.name,
+          ...(targetProject.clientName ? { clientName: targetProject.clientName } : {}),
+        });
+      } else if (Array.isArray(targetProject.projectTypes) && targetProject.projectTypes.length > 0) {
+        matchConditions.push({
+          projectId: { $in: [null, ''] },
+          projectName: targetProject.name,
+          ...(targetProject.clientName ? { clientName: targetProject.clientName } : {}),
+          projectTypes: { $all: targetProject.projectTypes, $size: targetProject.projectTypes.length },
+        });
+      }
     }
 
     const allRecords = await PaymentRecord.find({ $or: matchConditions }).select('paidAmount paymentStatus').lean();
@@ -175,12 +230,16 @@ async function syncProjectPaymentStatusAndPaidAmount(projectId, fallbackProjectN
       .reduce((sum, r) => sum + (parseFloat(String(r.paidAmount).replace(/[^0-9.-]/g, '')) || 0), 0);
 
     const baseVal = targetProject.projectValue || targetProject.budget || targetProject.totalAmount || 0;
+    const withGst = targetProject.withGst === true || targetProject.withGst === 'true';
+    const gstRate = parseFloat(targetProject.gstRate !== undefined ? targetProject.gstRate : 18) || 18;
+    const effectiveTotal = withGst && baseVal > 0 ? Math.round(baseVal + (baseVal * gstRate) / 100) : baseVal;
+
     let newStatus = 'Unpaid';
-    if (baseVal > 0 && totalPaid >= baseVal) {
+    if (effectiveTotal > 0 && totalPaid >= effectiveTotal) {
       newStatus = 'Paid';
     } else if (totalPaid > 0) {
       newStatus = 'Partially Paid';
-    } else if (baseVal <= 0 && totalPaid > 0) {
+    } else if (effectiveTotal <= 0 && totalPaid > 0) {
       newStatus = 'Paid';
     }
 
@@ -195,10 +254,26 @@ async function syncProjectPaymentStatusAndPaidAmount(projectId, fallbackProjectN
       }
     );
 
-    return { totalPaid, newStatus };
+    return { totalPaid, newStatus, targetProject };
   } catch (err) {
     console.error('Error in syncProjectPaymentStatusAndPaidAmount:', err);
     return null;
+  }
+}
+
+// Re-sync sibling projects sharing the same name so any earlier cross-project paidAmount leakage heals automatically
+async function resyncSiblingProjectsByName(projectName, excludeProjectId = null) {
+  if (!projectName) return;
+  try {
+    const siblings = await Project.find({
+      name: new RegExp(`^${escapeRegex(String(projectName).trim())}$`, 'i'),
+      ...(excludeProjectId && mongoose.isValidObjectId(excludeProjectId) ? { _id: { $ne: excludeProjectId } } : {}),
+    }).select('_id').lean();
+    for (const sib of siblings) {
+      await syncProjectPaymentStatusAndPaidAmount(String(sib._id));
+    }
+  } catch (err) {
+    console.warn('Error resyncing sibling projects:', err.message);
   }
 }
 
@@ -218,30 +293,49 @@ function formatUserDisplayName(userObj) {
 function buildPaymentLookupMaps(paymentRecords) {
   const byProjObjId = new Map();
   const byProjCode = new Map();
-  const byNameClient = new Map();
+  const byUnlinkedNameClient = new Map();
+  const nameClientHasLinkedRecords = new Set();
 
   for (const r of paymentRecords) {
+    const rPName = (r.projectName || '').trim().toLowerCase();
+    const rCName = (r.clientName || '').trim().toLowerCase();
+
     if (r.projectId) {
       const key = String(r.projectId);
       if (!byProjObjId.has(key)) byProjObjId.set(key, []);
       byProjObjId.get(key).push(r);
       if (!byProjCode.has(key)) byProjCode.set(key, []);
       byProjCode.get(key).push(r);
+      if (rPName) {
+        nameClientHasLinkedRecords.add(`${rPName}::${rCName}`);
+        nameClientHasLinkedRecords.add(`${rPName}::*`);
+      }
+      continue; // Strict isolation: records linked to a projectId NEVER spill into name-based maps
     }
-    const rPName = (r.projectName || '').trim().toLowerCase();
+
+    if (r.projectCode) {
+      const codeKey = String(r.projectCode);
+      if (!byProjCode.has(codeKey)) byProjCode.set(codeKey, []);
+      byProjCode.get(codeKey).push(r);
+      if (rPName) {
+        nameClientHasLinkedRecords.add(`${rPName}::${rCName}`);
+        nameClientHasLinkedRecords.add(`${rPName}::*`);
+      }
+      continue;
+    }
+
+    // Legacy unlinked records only (no projectId and no projectCode)
     if (rPName) {
-      const rCName = (r.clientName || '').trim().toLowerCase();
       const nameKey = `${rPName}::${rCName}`;
-      if (!byNameClient.has(nameKey)) byNameClient.set(nameKey, []);
-      byNameClient.get(nameKey).push(r);
-      // Fallback wildcard client key when projectName matches
+      if (!byUnlinkedNameClient.has(nameKey)) byUnlinkedNameClient.set(nameKey, []);
+      byUnlinkedNameClient.get(nameKey).push(r);
       const wildcardKey = `${rPName}::*`;
-      if (!byNameClient.has(wildcardKey)) byNameClient.set(wildcardKey, []);
-      byNameClient.get(wildcardKey).push(r);
+      if (!byUnlinkedNameClient.has(wildcardKey)) byUnlinkedNameClient.set(wildcardKey, []);
+      byUnlinkedNameClient.get(wildcardKey).push(r);
     }
   }
 
-  return { byProjObjId, byProjCode, byNameClient };
+  return { byProjObjId, byProjCode, byUnlinkedNameClient, nameClientHasLinkedRecords };
 }
 
 // Get payment records (respecting accounts viewScope: public vs private vs team)
@@ -252,7 +346,18 @@ router.get('/', auth, async (req, res) => {
     if (dealId) query.dealId = dealId;
     if (contactId) query.contactId = contactId;
     if (projectId) {
-      query.$or = [{ projectId: projectId }, { dealId: projectId }];
+      const exactProj = await findExactProject({ projectId });
+      if (exactProj) {
+        const idMatches = [String(exactProj._id)];
+        if (exactProj.projectId) idMatches.push(String(exactProj.projectId));
+        query.$or = [
+          { projectId: { $in: idMatches } },
+          { projectCode: { $in: idMatches } },
+          { dealId: projectId },
+        ];
+      } else {
+        query.$or = [{ projectId: projectId }, { projectCode: projectId }, { dealId: projectId }];
+      }
     }
 
     const { isAdmin, viewScope } = getAccountsRoleContext(req.user);
@@ -348,21 +453,31 @@ router.get('/accounts-overview', auth, async (req, res) => {
 
     const [projects, paymentRecords] = await Promise.all([
       Project.find(projectQuery)
-        .select('projectId name clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan client projectValue budget totalAmount paidAmount paymentStatus withGst gstRate gstType hsnSac description status paymentHistory createdBy addedBy createdAt')
+        .select('projectId name projectTypes clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan client projectValue budget totalAmount paidAmount paymentStatus withGst gstRate gstType hsnSac description status paymentHistory createdBy addedBy createdAt')
         .populate('createdBy', 'firstName lastName email')
         .populate('paymentHistory.recordedBy', 'firstName lastName email')
         .sort({ createdAt: -1 })
         .allowDiskUse(true)
         .lean(),
       PaymentRecord.find(recordQuery)
-        .select('projectId projectName clientName paidAmount paymentStatus addedBy createdBy createdAt paymentDate')
+        .select('projectId projectCode projectTypes projectName clientName paidAmount paymentStatus addedBy createdBy createdAt paymentDate')
         .populate('createdBy', 'firstName lastName email')
         .sort({ createdAt: -1 })
         .allowDiskUse(true)
         .lean()
     ]);
 
-    const { byProjObjId, byProjCode, byNameClient } = buildPaymentLookupMaps(paymentRecords);
+    const { byProjObjId, byProjCode, byUnlinkedNameClient, nameClientHasLinkedRecords } = buildPaymentLookupMaps(paymentRecords);
+
+    // Count duplicate (projectName, clientName) pairs so same-name projects of different types never mix payments
+    const nameClientProjectCounts = new Map();
+    for (const p of projects) {
+      const pName = (p.projectName || p.name || '').trim().toLowerCase();
+      const cName = (p.clientName || '').trim().toLowerCase();
+      if (!pName) continue;
+      const k = `${pName}::${cName}`;
+      nameClientProjectCounts.set(k, (nameClientProjectCounts.get(k) || 0) + 1);
+    }
 
     const paymentsWithData = projects.map((project, index) => {
       const baseAmount = project.projectValue || project.budget || project.totalAmount || 0;
@@ -388,13 +503,18 @@ router.get('/accounts-overview', auth, async (req, res) => {
       if (project.projectId) appendUnique(byProjCode.get(String(project.projectId)));
 
       const pName = (project.projectName || project.name || '').trim().toLowerCase();
+      const cName = (project.clientName || '').trim().toLowerCase();
+      const nameClientKey = `${pName}::${cName}`;
+      const isUniqueNameClient = pName && (nameClientProjectCounts.get(nameClientKey) || 0) === 1;
+
       if (pName) {
-        const cName = (project.clientName || '').trim().toLowerCase();
-        if (cName) {
-          appendUnique(byNameClient.get(`${pName}::${cName}`));
-          appendUnique(byNameClient.get(`${pName}::`));
-        } else {
-          appendUnique(byNameClient.get(`${pName}::*`));
+        const unlinkedCandidates = cName
+          ? [...(byUnlinkedNameClient.get(nameClientKey) || []), ...(byUnlinkedNameClient.get(`${pName}::`) || [])]
+          : (byUnlinkedNameClient.get(`${pName}::*`) || []);
+        if (isUniqueNameClient) {
+          appendUnique(unlinkedCandidates);
+        } else if (Array.isArray(project.projectTypes) && project.projectTypes.length > 0) {
+          appendUnique(unlinkedCandidates.filter((r) => haveMatchingProjectTypes(r.projectTypes, project.projectTypes)));
         }
       }
 
@@ -402,13 +522,24 @@ router.get('/accounts-overview', auth, async (req, res) => {
         .filter(r => (r.paymentStatus || 'Paid').toLowerCase() === 'paid')
         .reduce((sum, r) => sum + (parseFloat(String(r.paidAmount).replace(/[^0-9.-]/g, '')) || 0), 0);
 
-      let paidAmount = recordsPaid > 0 ? recordsPaid : (project.paidAmount || 0);
-      if (project.paymentStatus === 'Paid' && recordsPaid === 0 && paidAmount >= baseAmount) {
+      // If another sibling project with the same name owns PaymentRecords and this project has none of its own, do not echo stale corrupted paidAmount
+      const hasDuplicateSiblingWithRecords = Boolean(
+        !isUniqueNameClient
+        && linkedRecords.length === 0
+        && !(Array.isArray(project.paymentHistory) && project.paymentHistory.length > 0)
+        && pName
+        && (nameClientHasLinkedRecords.has(nameClientKey) || nameClientHasLinkedRecords.has(`${pName}::*`))
+      );
+
+      let paidAmount = recordsPaid > 0
+        ? recordsPaid
+        : (hasDuplicateSiblingWithRecords ? 0 : (project.paidAmount || 0));
+      if (project.paymentStatus === 'Paid' && recordsPaid === 0 && !hasDuplicateSiblingWithRecords && paidAmount >= baseAmount) {
         paidAmount = totalAmount;
       }
 
-      let derivedPaymentStatus = project.paymentStatus;
-      if (project.paymentStatus === 'Paid' && paidAmount >= baseAmount) {
+      let derivedPaymentStatus = hasDuplicateSiblingWithRecords ? 'Unpaid' : project.paymentStatus;
+      if (!hasDuplicateSiblingWithRecords && project.paymentStatus === 'Paid' && paidAmount >= baseAmount && totalAmount > 0 && paidAmount >= totalAmount) {
         derivedPaymentStatus = 'Paid';
       } else if (totalAmount <= 0) {
         derivedPaymentStatus = paidAmount > 0 ? 'Paid' : 'Unpaid';
@@ -477,6 +608,7 @@ router.get('/accounts-overview', auth, async (req, res) => {
         clientGstin: project.clientGstin || project.client?.gstNo || '',
         clientPan: project.clientPan || project.client?.registrationNo || '',
         projectName: project.projectName || project.name || 'Untitled Project',
+        projectTypes: normalizeProjectTypesList(project.projectTypes),
         projectStatus: project.status === 'active' ? 'Active' :
           project.status === 'completed' ? 'Completed' :
             project.status === 'on-hold' ? 'On Hold' :
@@ -601,6 +733,8 @@ router.post('/', auth, handlePaymentAttachmentUpload, async (req, res) => {
   try {
     const {
       projectId,
+      projectCode,
+      projectTypes: rawProjectTypes,
       dealId,
       contactId,
       srNo,
@@ -619,6 +753,33 @@ router.post('/', auth, handlePaymentAttachmentUpload, async (req, res) => {
       notes,
       addedBy
     } = req.body;
+
+    let parsedProjectTypes = [];
+    if (Array.isArray(rawProjectTypes)) {
+      parsedProjectTypes = normalizeProjectTypesList(rawProjectTypes);
+    } else if (typeof rawProjectTypes === 'string' && rawProjectTypes.trim()) {
+      try {
+        const parsed = JSON.parse(rawProjectTypes);
+        parsedProjectTypes = Array.isArray(parsed) ? normalizeProjectTypesList(parsed) : [rawProjectTypes.trim()];
+      } catch (_) {
+        parsedProjectTypes = rawProjectTypes.split(',').map((t) => t.trim()).filter(Boolean);
+      }
+    }
+
+    const matchedProject = await findExactProject({
+      projectId,
+      projectName,
+      clientName,
+      projectTypes: parsedProjectTypes,
+    });
+
+    const canonicalProjectId = matchedProject ? String(matchedProject._id) : (projectId || null);
+    const canonicalProjectCode = matchedProject?.projectId || projectCode || '';
+    const canonicalProjectTypes = matchedProject
+      ? normalizeProjectTypesList(matchedProject.projectTypes)
+      : parsedProjectTypes;
+    const canonicalProjectName = matchedProject?.name || projectName;
+    const canonicalClientName = matchedProject?.clientName || clientName;
 
     const now = new Date();
     const defaultRecordedDate = now.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-');
@@ -642,13 +803,15 @@ router.post('/', auth, handlePaymentAttachmentUpload, async (req, res) => {
     }
 
     const newRecord = new PaymentRecord({
-      projectId: projectId || null,
+      projectId: canonicalProjectId,
+      projectCode: canonicalProjectCode,
+      projectTypes: canonicalProjectTypes,
       dealId: dealId || null,
       contactId: contactId || null,
       srNo: srNo || 1,
-      clientName,
-      clientEmail: clientEmail || '',
-      projectName,
+      clientName: canonicalClientName,
+      clientEmail: clientEmail || matchedProject?.clientEmail || '',
+      projectName: canonicalProjectName,
       paidAmount,
       paymentMode: paymentMode || 'Bank Transfer',
       paymentStatus: paymentStatus || 'Paid',
@@ -664,9 +827,10 @@ router.post('/', auth, handlePaymentAttachmentUpload, async (req, res) => {
 
     await newRecord.save();
 
-    // 0. Sync paid amount to Project if associated with a project
-    if (projectId || projectName) {
-      await syncProjectPaymentStatusAndPaidAmount(projectId, projectName, clientName);
+    // 0. Sync paid amount strictly to the associated Project (and heal any same-name siblings)
+    if (canonicalProjectId || canonicalProjectName) {
+      const synced = await syncProjectPaymentStatusAndPaidAmount(canonicalProjectId, canonicalProjectName, canonicalClientName, canonicalProjectTypes);
+      await resyncSiblingProjectsByName(canonicalProjectName, synced?.targetProject?._id);
     }
 
     // 1. Sync activity to Deal if associated with a deal
@@ -849,9 +1013,10 @@ router.put('/:id', auth, handlePaymentAttachmentUpload, async (req, res) => {
 
     await record.save();
 
-    // Sync project paidAmount & paymentStatus if associated with a project
+    // Sync project paidAmount & paymentStatus strictly if associated with a project
     if (record.projectId || record.projectName) {
-      await syncProjectPaymentStatusAndPaidAmount(record.projectId, record.projectName, record.clientName);
+      const synced = await syncProjectPaymentStatusAndPaidAmount(record.projectId, record.projectName, record.clientName, record.projectTypes);
+      await resyncSiblingProjectsByName(record.projectName, synced?.targetProject?._id);
     }
 
     // Trigger CRM notification on update
@@ -900,9 +1065,10 @@ router.delete('/:id', auth, async (req, res) => {
     );
     await PaymentRecord.findByIdAndDelete(req.params.id);
 
-    // Sync paid amount on Project if associated with a project
+    // Sync paid amount strictly on Project if associated with a project
     if (record.projectId || record.projectName) {
-      await syncProjectPaymentStatusAndPaidAmount(record.projectId, record.projectName, record.clientName);
+      const synced = await syncProjectPaymentStatusAndPaidAmount(record.projectId, record.projectName, record.clientName, record.projectTypes);
+      await resyncSiblingProjectsByName(record.projectName, synced?.targetProject?._id);
     }
 
     // Trigger CRM notification on delete

@@ -1,5 +1,27 @@
 import PizZip from 'pizzip';
 
+const SALUTATION_PREFIX_RE = /^(?:(?:mr|mrs|ms|miss|dr|shri|smt|late)\.?\s+)+/i;
+
+const stripLeadingSalutations = (name = '') =>
+  String(name || '').trim().replace(SALUTATION_PREFIX_RE, '').trim();
+
+const extractFirstSalutation = (name = '') => {
+  const m = String(name || '').trim().match(/^(mr\.?|mrs\.?|ms\.?|miss|dr\.?|shri|smt\.?|late)\s+/i);
+  return m ? m[1] : '';
+};
+
+const formatFatherName = (rawName = '') => {
+  const raw = String(rawName || '').trim();
+  const clean = stripLeadingSalutations(raw);
+  if (!clean) return raw;
+  const existingSal = extractFirstSalutation(raw);
+  const sal = existingSal || 'Mr.';
+  return `${sal} ${clean}`.trim();
+};
+
+const collapseDuplicateSalutations = (text = '') =>
+  String(text || '').replace(/\b(Mr\.?|Ms\.?|Mrs\.?|Miss|Dr\.?|Shri|Smt\.?|Late)(?:\s+\1\b)+/gi, '$1');
+
 /**
  * Master NDA Template Generator
  * Formatted precisely according to D:\BhoomiHrms\Frontend\public\NDA Formate.docx
@@ -36,10 +58,13 @@ export const generateNDADocx = async (ndaForm = {}) => {
   };
 
   const joiningDateFmt = fmt(ndaForm.joiningDate);
-  const employeeName = (ndaForm.employeeName || ndaForm.candidateName || ndaForm.name || ndaForm.clientName || '').trim();
-  const sal = (ndaForm.salutation || 'Mr.').trim();
-  const fullName = (sal && !employeeName.startsWith(sal)) ? `${sal} ${employeeName}`.trim() : employeeName;
-  const fathersName = (ndaForm.fathersName || ndaForm.fatherName || '').trim();
+  const rawEmployeeName = (ndaForm.employeeName || ndaForm.candidateName || ndaForm.name || ndaForm.clientName || '').trim();
+  const cleanEmployeeName = stripLeadingSalutations(rawEmployeeName);
+  const sal = (ndaForm.salutation || extractFirstSalutation(rawEmployeeName) || 'Mr.').trim();
+  const fullName = cleanEmployeeName ? `${sal} ${cleanEmployeeName}`.trim() : rawEmployeeName;
+  const rawFathersName = (ndaForm.fathersName || ndaForm.fatherName || '').trim();
+  const fathersName = rawFathersName ? formatFatherName(rawFathersName) : '';
+  const cleanFathersName = stripLeadingSalutations(rawFathersName) || fathersName;
   const fullAddress = (ndaForm.fullAddress || ndaForm.address || ndaForm.currentAddress || ndaForm.permanentAddress || '').trim();
   const designation = (ndaForm.designation || ndaForm.position || '').trim();
   const mobileNo = (ndaForm.mobileNo || ndaForm.phone || ndaForm.mobile || ndaForm.contactNo || '').trim();
@@ -65,18 +90,28 @@ export const generateNDADocx = async (ndaForm = {}) => {
     return new RegExp(`(?:\\(|\\{|\\[)${xmlTag}\\s*${pattern}\\s*${xmlTag}(?:\\)|\\}|\\])`, 'gi');
   };
 
+  // Replace combined "(SAL) (Employee Name)" and "(SAL) (Father's Name)" first so salutation is never doubled
+  const combinedSalEmpRegex = new RegExp(
+    `(?:\\(|\\{|\\[)${xmlTag}\\s*(?:SAL|Salutation)\\s*${xmlTag}(?:\\)|\\}|\\])${xmlTag}\\s*${xmlTag}(?:\\(|\\{|\\[)${xmlTag}\\s*(?:Employee|Candidate)${xmlTag}\\s*${xmlTag}Name\\s*${xmlTag}(?:\\)|\\}|\\])`,
+    'gi'
+  );
+  const combinedSalFatherRegex = new RegExp(
+    `(?:\\(|\\{|\\[)${xmlTag}\\s*(?:SAL|Salutation)\\s*${xmlTag}(?:\\)|\\}|\\])${xmlTag}\\s*${xmlTag}(?:\\(|\\{|\\[)${xmlTag}\\s*Father[’']?s?${xmlTag}\\s*${xmlTag}Name\\s*${xmlTag}(?:\\)|\\}|\\])`,
+    'gi'
+  );
+
   const regexMap = [
     { regex: makeRegex(['Joining', 'date']), val: joiningDateFmt },
     { regex: makeRegex(['DOJ']), val: joiningDateFmt },
     { regex: makeRegex(['Date', 'of', 'Joining']), val: joiningDateFmt },
     { regex: makeRegex(['SAL']), val: sal },
     { regex: makeRegex(['Salutation']), val: sal },
-    { regex: makeRegex(['Employee', 'Name']), val: fullName || employeeName },
-    { regex: makeRegex(['Candidate', 'Name']), val: fullName || employeeName },
-    { regex: makeRegex(['Father’s', 'Name']), val: fathersName },
-    { regex: makeRegex(['Father\'s', 'Name']), val: fathersName },
-    { regex: makeRegex(['Fathers', 'Name']), val: fathersName },
-    { regex: makeRegex(['Father', 'Name']), val: fathersName },
+    { regex: makeRegex(['Employee', 'Name']), val: fullName || cleanEmployeeName },
+    { regex: makeRegex(['Candidate', 'Name']), val: fullName || cleanEmployeeName },
+    { regex: makeRegex(['Father’s', 'Name']), val: cleanFathersName },
+    { regex: makeRegex(['Father\'s', 'Name']), val: cleanFathersName },
+    { regex: makeRegex(['Fathers', 'Name']), val: cleanFathersName },
+    { regex: makeRegex(['Father', 'Name']), val: cleanFathersName },
     { regex: makeRegex(['Full', 'Address']), val: fullAddress },
     { regex: makeRegex(['Address']), val: fullAddress },
     { regex: makeRegex(['Designation']), val: designation },
@@ -98,6 +133,13 @@ export const generateNDADocx = async (ndaForm = {}) => {
   for (const file of xmlFiles) {
     let content = zip.file(file).asText();
 
+    // 0. Combined salutation + name placeholders first
+    content = content
+      .replace(combinedSalEmpRegex, escapeXml(fullName || cleanEmployeeName))
+      .replace(combinedSalFatherRegex, escapeXml(fathersName || cleanFathersName))
+      .replace(/\(SAL\)\s*\(Employee Name\)/gi, escapeXml(fullName || cleanEmployeeName))
+      .replace(/\(SAL\)\s*\(Father[’']?s Name\)/gi, escapeXml(fathersName || cleanFathersName));
+
     // 1. Bracketed placeholders
     for (const { regex, val } of regexMap) {
       content = content.replace(regex, escapeXml(val));
@@ -108,15 +150,15 @@ export const generateNDADocx = async (ndaForm = {}) => {
       .replace(/\(Joining date\)/gi, escapeXml(joiningDateFmt))
       .replace(/\(DOJ\)/gi, escapeXml(joiningDateFmt))
       .replace(/\(SAL\)/gi, escapeXml(sal))
-      .replace(/\(Employee Name\)/gi, escapeXml(fullName || employeeName))
-      .replace(/\(Father’s Name\)/gi, escapeXml(fathersName))
-      .replace(/\(Father's Name\)/gi, escapeXml(fathersName))
+      .replace(/\(Employee Name\)/gi, escapeXml(fullName || cleanEmployeeName))
+      .replace(/\(Father’s Name\)/gi, escapeXml(cleanFathersName))
+      .replace(/\(Father's Name\)/gi, escapeXml(cleanFathersName))
       .replace(/\(Full Address\)/gi, escapeXml(fullAddress))
       .replace(/\(Designation\)/gi, escapeXml(designation))
       .replace(/\(Mobile No\.\)/gi, escapeXml(mobileNo))
       .replace(/\(Mobile No\)/gi, escapeXml(mobileNo))
       .replace(/\(Mail id\)/gi, escapeXml(emailId))
-      .replace(/{{employee_name}}/gi, escapeXml(fullName || employeeName))
+      .replace(/{{employee_name}}/gi, escapeXml(fullName || cleanEmployeeName))
       .replace(/{{joining_date}}/gi, escapeXml(joiningDateFmt))
       .replace(/{{designation}}/gi, escapeXml(designation))
       .replace(/{{full_address}}/gi, escapeXml(fullAddress))
@@ -124,12 +166,12 @@ export const generateNDADocx = async (ndaForm = {}) => {
       .replace(/{{email_id}}/gi, escapeXml(emailId))
       .replace(/{{fathers_name}}/gi, escapeXml(fathersName));
 
-    // 3. Safely update text inside <w:t> tags for signature block labels
+    // 3. Safely update text inside <w:t> tags for signature block labels & collapse any duplicate salutations
     content = content.replace(/(<w:t[^>]*>)([\s\S]*?)(<\/w:t>)/gi, (m, openTag, text, closeTag) => {
       let t = text;
       // "Name of Employee:" (or "Name of Employee: ")
       if (/Name\s+of\s+Employee\s*:\s*$/i.test(t)) {
-        t = t.replace(/Name\s+of\s+Employee\s*:\s*$/i, `Name of Employee: ${escapeXml(fullName || employeeName)}`);
+        t = t.replace(/Name\s+of\s+Employee\s*:\s*$/i, `Name of Employee: ${escapeXml(fullName || cleanEmployeeName)}`);
       }
       // "Designation:"
       if (/Designation\s*:\s*$/i.test(t)) {
@@ -143,6 +185,10 @@ export const generateNDADocx = async (ndaForm = {}) => {
       if (/Date\s*&\s*Place\s*:\s*$/i.test(t)) {
         t = t.replace(/Date\s*&\s*Place\s*:\s*$/i, `Date & Place: ${escapeXml(joiningDateFmt)}, Noida`);
       }
+      if (relation === 'daughter of') {
+        t = t.replace(/\bson of\b/g, 'daughter of');
+      }
+      t = collapseDuplicateSalutations(t);
       return `${openTag}${t}${closeTag}`;
     });
 
@@ -167,10 +213,13 @@ export const generateNDAHtml = ({ ndaForm = {}, logoSrc = '', bgSrc = '', signSr
 
   const joiningDateFmt = fmt(ndaForm.joiningDate);
   const effectiveDateFmt = fmt(ndaForm.joiningDate || new Date());
-  const sal = ndaForm.salutation || 'Mr.';
-  const employeeName = (ndaForm.employeeName || '___________').trim();
-  const fullName = `${sal} ${employeeName}`.trim();
-  const fathersName = ndaForm.fathersName || '___________';
+  const rawEmployeeName = (ndaForm.employeeName || '').trim();
+  const cleanEmployeeName = stripLeadingSalutations(rawEmployeeName);
+  const sal = (ndaForm.salutation || extractFirstSalutation(rawEmployeeName) || 'Mr.').trim();
+  const fullName = cleanEmployeeName ? `${sal} ${cleanEmployeeName}`.trim() : '___________';
+  const fathersName = (ndaForm.fathersName || ndaForm.fatherName || '').trim()
+    ? formatFatherName(ndaForm.fathersName || ndaForm.fatherName)
+    : '___________';
   const fullAddress = ndaForm.fullAddress || '___________';
   const designation = ndaForm.designation || '___________';
   const mobileNo = ndaForm.mobileNo || '___________';

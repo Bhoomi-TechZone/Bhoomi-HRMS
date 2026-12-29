@@ -221,6 +221,7 @@ function ClientPayments() {
       clientGstin: project.clientGstin || '',
       clientPan: project.clientPan || '',
       projectName: project.projectName || project.name || 'Untitled Project',
+      projectTypes: Array.isArray(project.projectTypes) ? project.projectTypes.filter(Boolean) : [],
       projectStatus: project.status === 'active' ? 'Active' :
         project.status === 'completed' ? 'Completed' :
           project.status === 'on-hold' ? 'On Hold' :
@@ -1991,8 +1992,6 @@ ${isDownload ? '' : `
     setAddingPayment(true);
     try {
       const addedAmount = parseFloat(paymentForm.amount);
-      const currentPaid = selectedProj.paidAmount || 0;
-      const newPaidAmount = currentPaid + addedAmount;
 
       const now = new Date();
       const defaultRecordedDate = now.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-');
@@ -2002,9 +2001,11 @@ ${isDownload ? '' : `
         ? new Date(paymentForm.paymentDate).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-')
         : defaultRecordedDate;
 
-      // 1. Save to payment-records API (same backend as Pipeline)
+      // Save to payment-records API (backend syncs the exact project's paidAmount & status by project _id)
       await api.post('/payment-records', {
         projectId: selectedProj._id,
+        projectCode: selectedProj.id || '',
+        projectTypes: Array.isArray(selectedProj.projectTypes) ? selectedProj.projectTypes : [],
         clientName: selectedProj.clientName || 'Client',
         clientEmail: selectedProj.email || '',
         projectName: selectedProj.projectName,
@@ -2019,11 +2020,6 @@ ${isDownload ? '' : `
         addedBy: `${user?.firstName || ''} ${user?.lastName || ''}`.trim() || user?.name || user?.email || 'Admin System'
       });
 
-      // 2. Update Project paidAmount
-      await api.put(`/projects/${selectedProj._id}`, {
-        paidAmount: newPaidAmount,
-      });
-
       alert('Payment added successfully!');
       setIsPaymentModalOpen(false);
       setPaymentForm({
@@ -2033,7 +2029,8 @@ ${isDownload ? '' : `
         paymentMethod: 'Bank Transfer',
         notes: ''
       });
-      fetchData();
+      await fetchData();
+      await ensureProjectOptions(true);
     } catch (error) {
       console.error('Error adding payment:', error);
       alert('Failed to add payment. Please try again.');
@@ -2699,7 +2696,7 @@ ${isDownload ? '' : `
           {activeTab === 'payments' && canCreate && (
             <button
               onClick={() => {
-                ensureProjectOptions();
+                ensureProjectOptions(true);
                 setIsPaymentModalOpen(true);
               }}
               style={{
@@ -2966,7 +2963,30 @@ ${isDownload ? '' : `
                         <td style={{ padding: '11px 14px', color: '#0f172a', fontWeight: 500, fontSize: '12px' }}>{payment.clientName}</td>
                         <td style={{ padding: '11px 14px', color: '#64748b', fontSize: '12px' }}>{payment.email}</td>
                         <td style={{ padding: '11px 14px', color: '#64748b', fontSize: '12px' }}>{payment.phone}</td>
-                        <td style={{ padding: '11px 14px', color: '#0f172a', fontWeight: 500, fontSize: '12px' }}>{payment.projectName}</td>
+                        <td style={{ padding: '11px 14px', color: '#0f172a', fontWeight: 500, fontSize: '12px' }}>
+                          <div>{payment.projectName}</div>
+                          {Array.isArray(payment.projectTypes) && payment.projectTypes.length > 0 && (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '3px' }}>
+                              {payment.projectTypes.map((pt, ptIdx) => (
+                                <span
+                                  key={`${payment._id}-pt-${ptIdx}`}
+                                  style={{
+                                    fontSize: '10px',
+                                    fontWeight: 600,
+                                    color: '#475569',
+                                    background: '#f1f5f9',
+                                    border: '1px solid #e2e8f0',
+                                    padding: '1px 6px',
+                                    borderRadius: '999px',
+                                    whiteSpace: 'nowrap'
+                                  }}
+                                >
+                                  {pt}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
                         <td style={{ padding: '11px 14px' }}>
                           {(() => {
                             const pill = getPaymentPillStyles(payment.paymentStatus);
@@ -5311,11 +5331,16 @@ ${isDownload ? '' : `
                       required
                     >
                       <option value="">Select a project...</option>
-                      {(projectOptions.length > 0 ? projectOptions : paymentData).map(proj => (
-                        <option key={proj._id} value={proj._id}>
-                          {proj.id} - {proj.projectName} ({proj.clientName})
-                        </option>
-                      ))}
+                      {(projectOptions.length > 0 ? projectOptions : paymentData).map(proj => {
+                        const typeLabel = Array.isArray(proj.projectTypes) && proj.projectTypes.length > 0
+                          ? ` [${proj.projectTypes.join(', ')}]`
+                          : '';
+                        return (
+                          <option key={proj._id} value={proj._id}>
+                            {proj.id} - {proj.projectName}{typeLabel} ({proj.clientName}) — ₹{(proj.totalAmount || 0).toLocaleString('en-IN')}
+                          </option>
+                        );
+                      })}
                     </select>
                     {paymentForm.projectId && (() => {
                       const selectedProj = projectOptions.find(p => p._id === paymentForm.projectId) || paymentData.find(p => p._id === paymentForm.projectId);
@@ -5325,8 +5350,26 @@ ${isDownload ? '' : `
                       return (
                         <div style={{ marginTop: '10px', borderRadius: '10px', border: '1.5px solid #e8f3ee', background: '#f7fdf9', overflow: 'hidden' }}>
                           {/* Header row */}
-                          <div style={{ padding: '9px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #e8f3ee' }}>
-                            <span style={{ fontSize: '10.5px', fontWeight: 700, color: '#16a34a', textTransform: 'uppercase', letterSpacing: '0.07em' }}>Payment Breakdown</span>
+                          <div style={{ padding: '9px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', borderBottom: '1px solid #e8f3ee' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '10.5px', fontWeight: 700, color: '#16a34a', textTransform: 'uppercase', letterSpacing: '0.07em' }}>Payment Breakdown</span>
+                              {Array.isArray(selectedProj.projectTypes) && selectedProj.projectTypes.map((pt, idx) => (
+                                <span
+                                  key={`sel-pt-${idx}`}
+                                  style={{
+                                    fontSize: '10px',
+                                    fontWeight: 600,
+                                    color: '#1e40af',
+                                    background: '#eff6ff',
+                                    border: '1px solid #bfdbfe',
+                                    padding: '1px 7px',
+                                    borderRadius: '999px'
+                                  }}
+                                >
+                                  {pt}
+                                </span>
+                              ))}
+                            </div>
                             <span style={{
                               fontSize: '10px', fontWeight: 700, padding: '2px 8px', borderRadius: '20px',
                               background: paidPct >= 100 ? '#dcfce7' : paidPct > 0 ? '#fef9c3' : '#fee2e2',

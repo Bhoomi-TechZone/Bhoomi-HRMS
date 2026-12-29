@@ -242,7 +242,7 @@ io.on('connection', (socket) => {
     await handleMeetingRoomExit(meetingId, socket);
   });
 
-  socket.on('meeting:state-update', ({ meetingId, micOn, camOn, handRaised, screenSharing } = {}) => {
+  socket.on('meeting:state-update', ({ meetingId, micOn, camOn, handRaised, screenSharing, screenStreamId } = {}) => {
     if (!meetingId) return;
     const mid = String(meetingId);
     const peersMap = activeMeetingRooms.get(mid);
@@ -254,6 +254,7 @@ io.on('connection', (socket) => {
         ...(camOn !== undefined ? { camOn: Boolean(camOn) } : {}),
         ...(handRaised !== undefined ? { handRaised: Boolean(handRaised) } : {}),
         ...(screenSharing !== undefined ? { screenSharing: Boolean(screenSharing) } : {}),
+        ...(screenStreamId !== undefined ? { screenStreamId: String(screenStreamId || '') } : {}),
       };
       peersMap.set(socket.id, updated);
       io.to(`meeting:${mid}`).emit('meeting:peer-state', { meetingId: mid, peer: updated });

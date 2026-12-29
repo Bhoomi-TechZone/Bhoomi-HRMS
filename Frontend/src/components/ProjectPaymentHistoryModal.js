@@ -358,6 +358,8 @@ export default function ProjectPaymentHistoryModal({
 
       const formData = new FormData();
       formData.append('projectId', projId || '');
+      formData.append('projectCode', project?.projectId || project?.id || '');
+      formData.append('projectTypes', JSON.stringify(Array.isArray(project?.projectTypes) ? project.projectTypes : []));
       formData.append('clientName', clientName || '');
       formData.append('clientEmail', clientEmail || '');
       formData.append('projectName', projectName || '');
@@ -378,23 +380,6 @@ export default function ProjectPaymentHistoryModal({
       }
 
       await api.post('/payment-records', formData);
-
-      // Proactively update project paidAmount & paymentStatus in DB
-      const targetProjId = project?._id || project?.id;
-      if (targetProjId) {
-        try {
-          const newEffectivePaid = paidFromRecords + numAmount;
-          let newStatus = 'Unpaid';
-          if (totalAmount > 0 && newEffectivePaid >= totalAmount) newStatus = 'Paid';
-          else if (newEffectivePaid > 0) newStatus = 'Partially Paid';
-          await api.put(`/projects/${targetProjId}`, {
-            paidAmount: newEffectivePaid,
-            paymentStatus: newStatus
-          });
-        } catch (projPutErr) {
-          console.warn('Update project paidAmount directly:', projPutErr.message);
-        }
-      }
 
       // Reset form
       setAmount('');
@@ -459,6 +444,8 @@ export default function ProjectPaymentHistoryModal({
 
       await api.post('/payment-records', {
         projectId: projId,
+        projectCode: project?.projectId || project?.id || '',
+        projectTypes: Array.isArray(project?.projectTypes) ? project.projectTypes : [],
         clientName,
         clientEmail,
         projectName,
@@ -505,6 +492,22 @@ export default function ProjectPaymentHistoryModal({
               <h2 className="pipeline-milestone-modal-title">Payment History & Records</h2>
               <p className="pipeline-milestone-modal-subtitle" style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                 <span>Project: <strong>{projectName}</strong> • Client: {clientName}</span>
+                {Array.isArray(project?.projectTypes) && project.projectTypes.map((pt, idx) => (
+                  <span
+                    key={`pmh-pt-${idx}`}
+                    style={{
+                      fontSize: '10px',
+                      color: '#1e40af',
+                      background: '#eff6ff',
+                      border: '1px solid #bfdbfe',
+                      padding: '1.5px 7px',
+                      borderRadius: '999px',
+                      fontWeight: 600
+                    }}
+                  >
+                    {pt}
+                  </span>
+                ))}
                 {withGst && (
                   <span style={{
                     fontSize: '10px',

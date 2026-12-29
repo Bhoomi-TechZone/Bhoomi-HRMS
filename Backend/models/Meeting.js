@@ -162,6 +162,14 @@ const meetingSchema = new mongoose.Schema({
     type: Date,
     default: null,
   },
+  startNotified: {
+    type: Boolean,
+    default: false,
+  },
+  startNotifiedAt: {
+    type: Date,
+    default: null,
+  },
   status: {
     type: String,
     enum: ['upcoming', 'completed', 'cancelled'],
@@ -184,6 +192,22 @@ const meetingSchema = new mongoose.Schema({
     default: null,
   },
   activeUsers: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+  }],
+  waitingUsers: [{
+    user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    name: { type: String, default: '' },
+    role: { type: String, default: '' },
+    email: { type: String, default: '' },
+    profileImage: { type: String, default: '' },
+    requestedAt: { type: Date, default: Date.now },
+  }],
+  admittedUsers: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+  }],
+  rejectedUsers: [{
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
   }],

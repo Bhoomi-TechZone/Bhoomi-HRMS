@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
 
 // Allowed enum types from Notification model
@@ -17,12 +18,17 @@ const VALID_TYPES = new Set([
  * @param {String} message - Notification message body
  * @param {String} type - Notification type (e.g., 'Task', 'Leave', 'Announcement', 'Project', 'Payment', 'Birthday')
  * @param {String} link - URL to navigate to when the notification is clicked
+ * @param {Object} options - Optional metadata ({ relatedId, relatedModel })
  */
-const sendNotification = async (io, userId, title, message, type = 'General', link = '') => {
+const sendNotification = async (io, userId, title, message, type = 'General', link = '', options = {}) => {
   try {
     if (!userId) return null;
     const safeType = VALID_TYPES.has(type) ? type : 'General';
     const userIdStr = userId.toString();
+    const relatedId = options?.relatedId && mongoose.isValidObjectId(String(options.relatedId))
+      ? new mongoose.Types.ObjectId(String(options.relatedId))
+      : null;
+    const relatedModel = options?.relatedModel ? String(options.relatedModel).trim() : '';
 
     // ── Deduplication Guard 1: Birthday Notifications ─────────────────────────────
     // Strictly max 1 birthday wish or alert per recipient per day for the same title
@@ -60,7 +66,9 @@ const sendNotification = async (io, userId, title, message, type = 'General', li
       title: title.trim(),
       message: message.trim(),
       type: safeType,
-      link
+      link,
+      ...(relatedId ? { relatedId } : {}),
+      ...(relatedModel ? { relatedModel } : {}),
     });
 
     // 2. Emit to the specific user's socket room

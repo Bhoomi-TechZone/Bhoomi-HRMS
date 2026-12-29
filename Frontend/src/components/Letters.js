@@ -1575,7 +1575,8 @@ function Letters() {
       const possessive = form.salutation === 'Mr.' ? 'his' : 'her';
       const objective = form.salutation === 'Mr.' ? 'him' : 'her';
       const subjective = form.salutation === 'Mr.' ? 'he' : 'she';
-      const fullName = `${form.salutation} ${form.candidateName}`.trim();
+      const cleanCandName = String(form.candidateName || '').trim().replace(/^(?:(?:mr|mrs|ms|miss|dr)\.?\s+)+/i, '').trim();
+      const fullName = `${form.salutation} ${cleanCandName || form.candidateName || ''}`.trim();
 
       const responsibilitiesHtml = (form.responsibilities || '')
         .split('\n')
@@ -1762,7 +1763,8 @@ function Letters() {
       const relievingDateFmt = fmt(form.dateOfRelieving);
       const pronoun = form.salutation === 'Mr.' ? 'his' : 'her';
       const objective = form.salutation === 'Mr.' ? 'him' : 'her';
-      const fullName = `${form.salutation} ${form.candidateName}`.trim();
+      const cleanCandName = String(form.candidateName || '').trim().replace(/^(?:(?:mr|mrs|ms|miss|dr)\.?\s+)+/i, '').trim();
+      const fullName = `${form.salutation} ${cleanCandName || form.candidateName || ''}`.trim();
 
       const [logoSrc, signSrc] = await Promise.all([
         imgToBase64('/exp_logo.png'),
@@ -3959,15 +3961,19 @@ function Letters() {
                         className="letters-emp-item"
                         style={{ padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid #f1f5f9' }}
                         onMouseDown={() => {
-                          const fullName = `${emp.firstName} ${emp.lastName}`.trim();
+                          const rawFullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim();
+                          const cleanName = rawFullName.replace(/^(?:(?:mr|mrs|ms|miss|dr|shri|smt)\.?\s+)+/i, '').trim();
                           const honorific = emp.gender === 'female' ? 'Ms.' : emp.gender === 'male' ? 'Mr.' : 'Mr.';
                           const doj = emp.joiningDate ? new Date(emp.joiningDate).toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
                           const addr = emp.address || emp.currentAddress || emp.permanentAddress || '';
-                          const father = emp.fatherName || emp.emergencyContactName || '';
+                          const rawFather = emp.fatherName || emp.emergencyContactName || '';
+                          const cleanFather = String(rawFather).trim().replace(/^(?:(?:mr|mrs|ms|miss|dr|shri|smt|late)\.?\s+)+/i, '').trim();
+                          const fatherSalMatch = String(rawFather).trim().match(/^(mr\.?|mrs\.?|ms\.?|miss|dr\.?|shri|smt\.?|late)\s+/i);
+                          const father = cleanFather ? `${fatherSalMatch ? fatherSalMatch[1] + ' ' : ''}${cleanFather}` : '';
                           setNdaForm(f => ({
                             ...f,
                             salutation: honorific,
-                            employeeName: fullName,
+                            employeeName: cleanName || rawFullName,
                             fathersName: father,
                             fullAddress: addr,
                             mobileNo: emp.phone || emp.mobile || f.mobileNo,
@@ -3976,7 +3982,7 @@ function Letters() {
                             joiningDate: doj,
                             employeeId: emp._id,
                           }));
-                          setNdaEmpSearch(fullName);
+                          setNdaEmpSearch(cleanName || rawFullName);
                           setNdaEmpDropdownOpen(false);
                         }}
                       >

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AudioLines,
   Calendar,
@@ -17,44 +17,11 @@ import './IridescentChatWidget.css';
 const ORB_FALLBACK_SRC = `${process.env.PUBLIC_URL || ''}/widget/Iridescent%20Glass%20Orb%20Animation.gif`;
 const ORB_SRC = orbGif || ORB_FALLBACK_SRC;
 const IC_BG_SRC = icBg || `${process.env.PUBLIC_URL || ''}/widget/ic.jpg`;
-const ORB_POS_STORAGE_KEY = 'bhoomi_ai_orb_position';
-const EDGE_MARGIN = 14;
 const HERO_TYPE_PHRASES = [
   'AI Powered HRMS',
   'Resolve Your Confusions',
   'Ask It Professionally',
 ];
-
-function getOrbSize() {
-  if (typeof window !== 'undefined' && window.innerWidth <= 520) return 58;
-  return 68;
-}
-
-function clampOrbPosition(x, y) {
-  if (typeof window === 'undefined') return { x: 24, y: 24 };
-  const size = getOrbSize();
-  const maxX = Math.max(EDGE_MARGIN, window.innerWidth - size - EDGE_MARGIN);
-  const maxY = Math.max(EDGE_MARGIN, window.innerHeight - size - EDGE_MARGIN);
-  return {
-    x: Math.min(Math.max(EDGE_MARGIN, x), maxX),
-    y: Math.min(Math.max(EDGE_MARGIN, y), maxY),
-  };
-}
-
-function getInitialOrbPosition() {
-  if (typeof window === 'undefined') return { x: 24, y: 24 };
-  try {
-    const saved = localStorage.getItem(ORB_POS_STORAGE_KEY);
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (typeof parsed?.x === 'number' && typeof parsed?.y === 'number') {
-        return clampOrbPosition(parsed.x, parsed.y);
-      }
-    }
-  } catch {}
-  const size = getOrbSize();
-  return clampOrbPosition(window.innerWidth - size - 24, window.innerHeight - size - 24);
-}
 
 const DEFAULT_SUGGESTIONS = [
   { label: 'My Attendance', prompt: 'Show my attendance for today and this month' },
@@ -75,14 +42,16 @@ function getSuggestionIcon(label) {
 }
 
 const IridescentChatWidget = () => {
-  const [orbPos, setOrbPos] = useState(getInitialOrbPosition);
-  const [isDragging, setIsDragging] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
   const [phraseIndex, setPhraseIndex] = useState(0);
   const [typedText, setTypedText] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
 
-  const didDragRef = useRef(false);
+  useEffect(() => {
+    try {
+      localStorage.removeItem('bhoomi_ai_orb_position');
+    } catch {}
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -112,82 +81,6 @@ const IridescentChatWidget = () => {
   }, [isOpen, phraseIndex, typedText, isDeleting]);
 
   useEffect(() => {
-    const onResize = () => {
-      setOrbPos((prev) => clampOrbPosition(prev.x, prev.y));
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
-
-  const handleLauncherPointerDown = useCallback(
-    (e) => {
-      if (e.button !== undefined && e.button !== 0) return;
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const origX = orbPos.x;
-      const origY = orbPos.y;
-      let moved = false;
-      didDragRef.current = false;
-
-      const onPointerMove = (moveEvt) => {
-        const dx = moveEvt.clientX - startX;
-        const dy = moveEvt.clientY - startY;
-        if (!moved && Math.hypot(dx, dy) > 5) {
-          moved = true;
-          didDragRef.current = true;
-          setIsDragging(true);
-        }
-        if (moved) {
-          setOrbPos(clampOrbPosition(origX + dx, origY + dy));
-        }
-      };
-
-      const onPointerUp = (upEvt) => {
-        window.removeEventListener('pointermove', onPointerMove);
-        window.removeEventListener('pointerup', onPointerUp);
-        window.removeEventListener('pointercancel', onPointerUp);
-        setIsDragging(false);
-
-        if (moved) {
-          const finalPos = clampOrbPosition(
-            origX + (upEvt.clientX - startX),
-            origY + (upEvt.clientY - startY)
-          );
-          setOrbPos(finalPos);
-          try {
-            localStorage.setItem(ORB_POS_STORAGE_KEY, JSON.stringify(finalPos));
-          } catch {}
-          setTimeout(() => {
-            didDragRef.current = false;
-          }, 0);
-        }
-      };
-
-      window.addEventListener('pointermove', onPointerMove);
-      window.addEventListener('pointerup', onPointerUp);
-      window.addEventListener('pointercancel', onPointerUp);
-    },
-    [orbPos]
-  );
-
-  const cardPositionStyle = useMemo(() => {
-    if (typeof window === 'undefined') return undefined;
-    const size = getOrbSize();
-    const cardW = Math.min(420, window.innerWidth - 28);
-    const cardH = Math.min(520, window.innerHeight - 122);
-    const gap = 12;
-
-    const rawLeft = orbPos.x + size - cardW;
-    const left = Math.min(Math.max(12, rawLeft), window.innerWidth - cardW - 12);
-
-    const preferAbove = orbPos.y - cardH - gap >= 12 || orbPos.y > window.innerHeight / 2;
-    const rawTop = preferAbove ? orbPos.y - cardH - gap : orbPos.y + size + gap;
-    const top = Math.min(Math.max(12, rawTop), window.innerHeight - cardH - 12);
-
-    return { left: `${left}px`, top: `${top}px`, right: 'auto', bottom: 'auto' };
-  }, [orbPos]);
-
-  useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
@@ -205,7 +98,6 @@ const IridescentChatWidget = () => {
           className="bhoomi-orb-card"
           role="dialog"
           aria-label="HRMS Bot"
-          style={cardPositionStyle}
         >
           <div className="bhoomi-orb-header">
             <div className="bhoomi-orb-header-actions">
@@ -300,15 +192,10 @@ const IridescentChatWidget = () => {
 
       <button
         type="button"
-        className={`bhoomi-orb-launcher ${isDragging ? 'dragging' : ''}`}
-        style={{ left: `${orbPos.x}px`, top: `${orbPos.y}px` }}
+        className="bhoomi-orb-launcher"
         aria-label={isOpen ? 'Close HRMS Bot' : 'Open HRMS Bot'}
         title="HRMS Bot"
-        onPointerDown={handleLauncherPointerDown}
-        onClick={() => {
-          if (didDragRef.current) return;
-          setIsOpen((prev) => !prev);
-        }}
+        onClick={() => setIsOpen((prev) => !prev)}
       >
         <img
           src={ORB_SRC}

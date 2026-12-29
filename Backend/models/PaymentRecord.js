@@ -6,6 +6,14 @@ const paymentRecordSchema = new mongoose.Schema({
     index: true,
     default: null
   },
+  projectCode: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  projectTypes: [{
+    type: String
+  }],
   dealId: {
     type: String,
     index: true,

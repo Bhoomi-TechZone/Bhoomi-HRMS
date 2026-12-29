@@ -169,6 +169,33 @@ export const AuthProvider = ({ children }) => {
       };
 
       newSocket.on('new-notification', handleNewNotification);
+
+      const handleMeetingNotificationsCleared = ({ meetingId, title } = {}) => {
+        const targetId = meetingId ? String(meetingId) : '';
+        const cleanTitle = String(title || '').trim().toLowerCase();
+        const matchesMeetingNotif = (n) => {
+          if (!n || n.type !== 'Meeting') return false;
+          if (targetId && n.relatedId && String(n.relatedId) === targetId) return true;
+          if (cleanTitle) {
+            const msgLower = String(n.message || '').toLowerCase();
+            if (msgLower.includes(`"${cleanTitle}"`) || msgLower.endsWith(`: ${cleanTitle}`)) return true;
+          }
+          return false;
+        };
+
+        setNotifications((prev) => {
+          if (!Array.isArray(prev) || prev.length === 0) return prev;
+          return prev.map((n) => (matchesMeetingNotif(n) && !n.isRead ? { ...n, isRead: true } : n));
+        });
+
+        setActiveToast((curr) => {
+          if (!curr) return curr;
+          if (matchesMeetingNotif(curr)) return null;
+          return curr;
+        });
+      };
+
+      newSocket.on('notifications:meeting-completed', handleMeetingNotificationsCleared);
     }
 
     return () => {
@@ -211,7 +238,7 @@ export const AuthProvider = ({ children }) => {
 
           if (!initialLoadRef.current) {
             initialLoadRef.current = true;
-            const unread = fetchedNotifications.filter(n => !n.isRead);
+            const unread = uniqueFetched.filter(n => !n.isRead);
             if (unread.length > 0) {
               if (unread.length === 1) {
                 setActiveToast(unread[0]);
@@ -228,6 +255,14 @@ export const AuthProvider = ({ children }) => {
               const audio = new Audio(soundUrl);
               audio.play().catch(err => console.log('Browser blocked audio on load:', err));
             }
+          } else {
+            const byId = new Map(uniqueFetched.map((item) => [item._id, item]));
+            setActiveToast((curr) => {
+              if (!curr || !curr._id) return curr;
+              const updated = byId.get(curr._id);
+              if (updated && updated.isRead) return null;
+              return curr;
+            });
           }
         })
         .catch(err => {
