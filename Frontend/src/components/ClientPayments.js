@@ -1782,17 +1782,18 @@ ${isDownload ? '' : `
 
   // Handle delete payment
   const handleDelete = async (payment) => {
-    if (!window.confirm(`Are you sure you want to delete the payment record for project "${payment.projectName}"? This will clear the payment record (paid amount set to ₹0) without deleting the project.`)) {
+    if (!canDelete) {
+      alert('You do not have permission to delete payment records.');
+      return;
+    }
+    if (!window.confirm(`Are you sure you want to delete all payment records for project "${payment.projectName}"? This will clear the payment records (paid amount set to ₹0) without deleting the project or its invoices.`)) {
       return;
     }
 
     try {
-      await api.put(`/projects/${payment._id}`, {
-        paidAmount: 0,
-        paymentHistory: []
-      });
+      await api.delete(`/payment-records/by-project/${payment._id}`);
       alert('Payment record deleted successfully!');
-      fetchData(); // Refresh the data
+      await fetchData(); // Refresh the data & project dropdown cache
     } catch (error) {
       console.error('Error deleting payment record:', error);
       alert(error.response?.data?.message || 'Failed to delete payment record. Please try again.');
@@ -1853,6 +1854,8 @@ ${isDownload ? '' : `
 
           await api.post('/payment-records', {
             projectId: payment._id,
+            projectCode: payment.id || '',
+            projectTypes: Array.isArray(payment.projectTypes) ? payment.projectTypes : [],
             srNo: 1,
             clientName: payment.clientName,
             clientEmail: payment.email,
@@ -1910,6 +1913,8 @@ ${isDownload ? '' : `
 
           await api.post('/payment-records', {
             projectId: payment._id,
+            projectCode: payment.id || '',
+            projectTypes: Array.isArray(payment.projectTypes) ? payment.projectTypes : [],
             srNo: 1,
             clientName: payment.clientName,
             clientEmail: payment.email,
@@ -5343,7 +5348,7 @@ ${isDownload ? '' : `
                       })}
                     </select>
                     {paymentForm.projectId && (() => {
-                      const selectedProj = projectOptions.find(p => p._id === paymentForm.projectId) || paymentData.find(p => p._id === paymentForm.projectId);
+                      const selectedProj = paymentData.find(p => p._id === paymentForm.projectId) || projectOptions.find(p => p._id === paymentForm.projectId);
                       if (!selectedProj) return null;
                       const dueAmount = Math.max(0, selectedProj.totalAmount - selectedProj.paidAmount);
                       const paidPct = selectedProj.totalAmount > 0 ? Math.round((selectedProj.paidAmount / selectedProj.totalAmount) * 100) : 0;

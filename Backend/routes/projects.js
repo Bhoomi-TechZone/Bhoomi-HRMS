@@ -8,9 +8,16 @@ const Role = require('../models/Role');
 const User = require('../models/User');
 const { sendNotification } = require('../utils/socketNotifier');
 const Project = require('../models/Project');
+const PaymentRecord = require('../models/PaymentRecord');
 const auth = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
 const { getModuleViewScope, getTeamUserIds } = require('../utils/roleAccess');
+const {
+  buildPaymentLookupMaps,
+  buildNameClientProjectCounts,
+  resolveProjectPaymentSummary,
+  scheduleProjectSelfHeal,
+} = require('./payment-records');
 
 // Configure multer for file uploads
 const uploadDir = path.join(__dirname, '../uploads/projects');
@@ -108,11 +115,45 @@ router.get('/', auth, async (req, res) => {
 
     let projects;
     if (isDropdown) {
-      projects = await Project.find(query)
-        .select('projectId name projectTypes clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan projectValue paidAmount withGst gstRate gstType hsnSac description status paymentStatus createdAt')
-        .sort({ createdAt: -1 })
-        .allowDiskUse(true)
-        .lean();
+      const [projectDocs, paymentRecords] = await Promise.all([
+        Project.find(query)
+          .select('projectId name projectTypes clientName clientEmail clientPhone clientAddress clientCity clientPostalCode clientState clientGstin clientPan projectValue paidAmount withGst gstRate gstType hsnSac description status paymentStatus paymentHistory createdAt')
+          .sort({ createdAt: -1 })
+          .allowDiskUse(true)
+          .lean(),
+        PaymentRecord.find({})
+          .select('projectId projectCode projectTypes projectName clientName paidAmount paymentStatus')
+          .allowDiskUse(true)
+          .lean()
+      ]);
+
+      const lookupMaps = buildPaymentLookupMaps(paymentRecords);
+      const nameClientCounts = buildNameClientProjectCounts(projectDocs);
+      const selfHealOps = [];
+
+      projects = projectDocs.map((project) => {
+        const { paidAmount, derivedPaymentStatus, shouldSelfHeal } = resolveProjectPaymentSummary(
+          project,
+          lookupMaps,
+          nameClientCounts
+        );
+        if (shouldSelfHeal) {
+          selfHealOps.push({
+            updateOne: {
+              filter: { _id: project._id },
+              update: { $set: { paidAmount, paymentStatus: derivedPaymentStatus } },
+            },
+          });
+        }
+        const { paymentHistory: _omitHistory, ...rest } = project;
+        return {
+          ...rest,
+          paidAmount,
+          paymentStatus: derivedPaymentStatus,
+        };
+      });
+
+      scheduleProjectSelfHeal(selfHealOps);
     } else if (isAccountsSummary) {
       projects = await Project.find(query)
         .select('-documents -activities')
