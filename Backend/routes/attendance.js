@@ -153,17 +153,35 @@ const parseTimeString = (timeStr) => {
   }
 };
 
-// Reusable helper to get the active shift date window for an employee at a given time
-const getCurrentShiftInfo = (employee, now = new Date()) => {
-  // Use IST timezone for correct shift boundaries
-  const options = { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false };
-  const formatter = new Intl.DateTimeFormat('en-US', options);
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+const getIstDayInfo = (now = new Date()) => {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  });
   const parts = formatter.formatToParts(now);
   const getPart = (type) => parseInt(parts.find(p => p.type === type).value, 10);
 
   const istYear = getPart('year');
-  const istMonth = getPart('month') - 1; // 0-indexed
+  const istMonth = getPart('month') - 1;
   const istDay = getPart('day');
+  const utcMidnight = new Date(Date.UTC(istYear, istMonth, istDay, 0, 0, 0, 0));
+  const istMidnightUtc = new Date(utcMidnight.getTime() - IST_OFFSET_MS);
+  const dayRangeEnd = new Date(utcMidnight.getTime() + 24 * 60 * 60 * 1000 - 1);
+
+  return { istYear, istMonth, istDay, utcMidnight, istMidnightUtc, dayRangeEnd };
+};
+
+// Reusable helper to get the active shift date window for an employee at a given time (timezone-safe IST)
+const getCurrentShiftInfo = (employee = {}, now = new Date()) => {
+  const { istYear, istMonth, istDay, utcMidnight: todayUtcMidnight, istMidnightUtc: todayIstStart, dayRangeEnd: todayRangeEnd } = getIstDayInfo(now);
 
   const shiftStartParts = parseTimeString(employee.shiftStartTime || '09:00 AM');
   const shiftEndParts = parseTimeString(employee.shiftEndTime || '06:00 PM');
@@ -178,9 +196,11 @@ const getCurrentShiftInfo = (employee, now = new Date()) => {
 
   const yesterday = new Date(Date.UTC(istYear, istMonth, istDay));
   yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+  const yYear = yesterday.getUTCFullYear();
+  const yMonth = yesterday.getUTCMonth();
+  const yDay = yesterday.getUTCDate();
 
-  const yesterdayStart = createIstDate(yesterday.getUTCFullYear(), yesterday.getUTCMonth(), yesterday.getUTCDate(), shiftStartParts.hours, shiftStartParts.minutes);
-
+  const yesterdayStart = createIstDate(yYear, yMonth, yDay, shiftStartParts.hours, shiftStartParts.minutes);
   const yesterdayEndDay = new Date(yesterday);
   if (isOvernight) yesterdayEndDay.setUTCDate(yesterdayEndDay.getUTCDate() + 1);
   const yesterdayEnd = createIstDate(yesterdayEndDay.getUTCFullYear(), yesterdayEndDay.getUTCMonth(), yesterdayEndDay.getUTCDate(), shiftEndParts.hours, shiftEndParts.minutes);
@@ -188,39 +208,67 @@ const getCurrentShiftInfo = (employee, now = new Date()) => {
   const bufferMs = 3 * 60 * 60 * 1000;
   const yesterdayEndWithBuffer = new Date(yesterdayEnd.getTime() + bufferMs);
 
-  // shiftDate is represented as a Date at UTC midnight for consistency with the rest of the database
-  if (now >= yesterdayStart && now < yesterdayEndWithBuffer) {
-    const sDate = new Date(Date.UTC(yesterday.getUTCFullYear(), yesterday.getUTCMonth(), yesterday.getUTCDate()));
-    // Adjust logic to prevent creating a date that doesn't match legacy `today.setHours(0,0,0,0)` timezone.
-    // Actually, `new Date().setHours(0,0,0,0)` creates midnight in server local time. 
-    // To be perfectly backwards compatible with `date` stored in DB, we should keep the same behavior:
-    const legacyShiftDate = new Date(now);
-    legacyShiftDate.setDate(legacyShiftDate.getDate() - 1);
-    legacyShiftDate.setHours(0, 0, 0, 0);
+  const todayStart = createIstDate(istYear, istMonth, istDay, shiftStartParts.hours, shiftStartParts.minutes);
+  const todayEndDay = new Date(Date.UTC(istYear, istMonth, istDay));
+  if (isOvernight) todayEndDay.setUTCDate(todayEndDay.getUTCDate() + 1);
+  const todayEnd = createIstDate(todayEndDay.getUTCFullYear(), todayEndDay.getUTCMonth(), todayEndDay.getUTCDate(), shiftEndParts.hours, shiftEndParts.minutes);
 
+  if (now >= yesterdayStart && now < yesterdayEndWithBuffer) {
+    const yUtcMidnight = new Date(Date.UTC(yYear, yMonth, yDay, 0, 0, 0, 0));
     return {
-      shiftDate: legacyShiftDate,
+      shiftDate: yUtcMidnight,
+      dayRangeStart: new Date(yUtcMidnight.getTime() - IST_OFFSET_MS),
+      dayRangeEnd: new Date(yUtcMidnight.getTime() + 24 * 60 * 60 * 1000 - 1),
+      todayShiftDate: todayUtcMidnight,
+      todayRangeStart: todayIstStart,
+      todayRangeEnd,
+      isYesterdayWindow: true,
       isOvernight,
       shiftStart: yesterdayStart,
       shiftEnd: yesterdayEnd
     };
   }
 
-  const todayStart = createIstDate(istYear, istMonth, istDay, shiftStartParts.hours, shiftStartParts.minutes);
-
-  const todayEndDay = new Date(Date.UTC(istYear, istMonth, istDay));
-  if (isOvernight) todayEndDay.setUTCDate(todayEndDay.getUTCDate() + 1);
-  const todayEnd = createIstDate(todayEndDay.getUTCFullYear(), todayEndDay.getUTCMonth(), todayEndDay.getUTCDate(), shiftEndParts.hours, shiftEndParts.minutes);
-
-  const legacyShiftDateToday = new Date(now);
-  legacyShiftDateToday.setHours(0, 0, 0, 0);
-
   return {
-    shiftDate: legacyShiftDateToday,
+    shiftDate: todayUtcMidnight,
+    dayRangeStart: todayIstStart,
+    dayRangeEnd: todayRangeEnd,
+    todayShiftDate: todayUtcMidnight,
+    todayRangeStart: todayIstStart,
+    todayRangeEnd,
+    isYesterdayWindow: false,
     isOvernight,
     shiftStart: todayStart,
     shiftEnd: todayEnd
   };
+};
+
+// Timezone-safe lookup for the employee's active shift attendance (always prioritizes today's IST calendar date)
+const findShiftAttendance = async (employeeId, shiftInfo, { populate = null, onlyOpenYesterday = false } = {}) => {
+  const queryToday = Attendance.findOne({
+    employee: employeeId,
+    date: { $gte: shiftInfo.todayRangeStart, $lte: shiftInfo.todayRangeEnd }
+  }).sort({ date: -1, loginTime: -1 });
+  if (populate) queryToday.populate(populate);
+  const todayRec = await queryToday;
+  if (todayRec) return todayRec;
+
+  if (shiftInfo.isYesterdayWindow) {
+    const queryYesterday = Attendance.findOne({
+      employee: employeeId,
+      date: { $gte: shiftInfo.dayRangeStart, $lte: shiftInfo.dayRangeEnd }
+    }).sort({ date: -1, loginTime: -1 });
+    if (populate) queryYesterday.populate(populate);
+    const yesterdayRec = await queryYesterday;
+    if (yesterdayRec) {
+      if (onlyOpenYesterday && yesterdayRec.logoutTime && !shiftInfo.isOvernight) {
+        return null;
+      }
+      return yesterdayRec;
+    }
+  }
+
+  return null;
 };
 
 // NEW ATTENDANCE STATUS LOGIC
@@ -488,12 +536,9 @@ router.get('/break-limits', auth, async (req, res) => {
 // Get current check-in status (for tracking agents recovery)
 router.get('/current-status', auth, async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const shiftInfo = getCurrentShiftInfo(req.user);
-    const today = shiftInfo.shiftDate;
-    const attendance = await Attendance.findOne({
-      employee: req.user._id,
-      date: today
-    });
+    const attendance = await findShiftAttendance(req.user._id, shiftInfo, { onlyOpenYesterday: true });
 
     if (attendance && !attendance.logoutTime) {
       return res.json({
@@ -530,12 +575,7 @@ router.post('/break/start', auth, async (req, res) => {
     }
 
     const shiftInfo = getCurrentShiftInfo(req.user);
-    const today = shiftInfo.shiftDate;
-
-    const attendance = await Attendance.findOne({
-      employee: req.user._id,
-      date: today
-    });
+    const attendance = await findShiftAttendance(req.user._id, shiftInfo, { onlyOpenYesterday: true });
 
     if (!attendance) {
       return res.status(400).json({ message: 'No active attendance record found for today' });
@@ -825,12 +865,7 @@ router.post('/break/end', auth, async (req, res) => {
 
   try {
     const shiftInfo = getCurrentShiftInfo(req.user);
-    const today = shiftInfo.shiftDate;
-
-    const attendance = await Attendance.findOne({
-      employee: req.user._id,
-      date: today
-    });
+    const attendance = await findShiftAttendance(req.user._id, shiftInfo, { onlyOpenYesterday: true });
 
     if (!attendance) {
       return res.status(400).json({ message: 'No active attendance record found for today' });
@@ -2154,13 +2189,12 @@ router.get('/export/word', auth, async (req, res) => {
 // Get today's attendance for current user
 router.get('/today', auth, async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const shiftInfo = getCurrentShiftInfo(req.user);
-    const today = shiftInfo.shiftDate;
-
-    const attendance = await Attendance.findOne({
-      employee: req.user._id,
-      date: today
-    }).populate('updatedBy', 'firstName lastName');
+    const attendance = await findShiftAttendance(req.user._id, shiftInfo, {
+      populate: { path: 'updatedBy', select: 'firstName lastName' },
+      onlyOpenYesterday: true
+    });
 
     res.json(attendance || null);
   } catch (error) {
@@ -2904,10 +2938,7 @@ router.post('/mark', auth, async (req, res) => {
       });
     }
 
-    let attendance = await Attendance.findOne({
-      employee: req.user._id,
-      date: today
-    });
+    let attendance = await findShiftAttendance(req.user._id, shiftInfo, { onlyOpenYesterday: true });
 
     if (attendance) {
       return res.status(400).json({
@@ -2965,8 +2996,7 @@ router.post('/mark', auth, async (req, res) => {
 
     try {
       const Selfie = require('../models/Selfie');
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
+      const startOfDay = getIstDayInfo(checkInTime).istMidnightUtc;
 
       let existingSelfie = await Selfie.findOne({
         employee: req.user._id,
@@ -3151,12 +3181,10 @@ router.post('/checkout', auth, async (req, res) => {
       });
     }
     const shiftInfo = getCurrentShiftInfo(req.user);
-    const today = shiftInfo.shiftDate;
-
-    const attendance = await Attendance.findOne({
-      employee: req.user._id,
-      date: today
-    }).populate('employee');
+    const attendance = await findShiftAttendance(req.user._id, shiftInfo, {
+      populate: 'employee',
+      onlyOpenYesterday: true
+    });
 
     if (!attendance) {
       return res.status(404).json({ message: 'No check-in record found for active shift' });
@@ -3168,8 +3196,7 @@ router.post('/checkout', auth, async (req, res) => {
 
     // Verify checkout selfie
     const Selfie = require('../models/Selfie');
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
+    const startOfDay = getIstDayInfo().istMidnightUtc;
     const existingSelfie = await Selfie.findOne({
       employee: req.user._id,
       createdAt: { $gte: startOfDay }
@@ -4702,8 +4729,7 @@ router.post('/upload-selfie', auth, async (req, res) => {
 
     const Selfie = require('../models/Selfie');
 
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
+    const startOfDay = getIstDayInfo().istMidnightUtc;
 
     // Select only _id so large legacy base64 strings are not pulled back from MongoDB
     const existingSelfie = await Selfie.findOne({
@@ -4771,10 +4797,10 @@ router.post('/upload-selfie', auth, async (req, res) => {
 // @access  Private
 router.get('/my-selfie', auth, async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const Selfie = require('../models/Selfie');
 
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
+    const startOfDay = getIstDayInfo().istMidnightUtc;
 
     const existingSelfie = await Selfie.findOne({
       employee: req.user._id,

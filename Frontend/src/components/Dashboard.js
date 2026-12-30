@@ -441,24 +441,37 @@ function Dashboard() {
   const [lateReasonInput, setLateReasonInput] = useState('');
   const [savedLateReason, setSavedLateReason] = useState('');
 
-  useEffect(() => {
-    // Check database for existing selfie
-    api.get('/attendance/my-selfie')
-      .then(response => {
-        if (response.data?.uploaded) {
-          setCheckInSelfie(response.data.image);
-          setIsCheckInSelfieUploaded(true);
-          setIsSelfieUploaded(true); // for backwards compat logic
-          setCheckInTime(response.data.checkInTime);
-        }
-        if (response.data?.checkOutUploaded) {
-          setCheckOutSelfie(response.data.checkOutImage);
-          setIsCheckOutSelfieUploaded(true);
-          setCheckOutTime(response.data.checkOutTime);
-        }
-      })
-      .catch(err => console.error('Error fetching selfie:', err));
+  const fetchMySelfie = useCallback(async () => {
+    try {
+      const response = await api.get('/attendance/my-selfie', { params: { _t: Date.now() } });
+      if (response.data?.uploaded) {
+        setCheckInSelfie(response.data.image);
+        setIsCheckInSelfieUploaded(true);
+        setIsSelfieUploaded(true);
+        setCheckInTime(response.data.checkInTime);
+      } else {
+        setCheckInSelfie(null);
+        setIsCheckInSelfieUploaded(false);
+        setIsSelfieUploaded(false);
+        setCheckInTime(null);
+      }
+      if (response.data?.checkOutUploaded) {
+        setCheckOutSelfie(response.data.checkOutImage);
+        setIsCheckOutSelfieUploaded(true);
+        setCheckOutTime(response.data.checkOutTime);
+      } else {
+        setCheckOutSelfie(null);
+        setIsCheckOutSelfieUploaded(false);
+        setCheckOutTime(null);
+      }
+    } catch (err) {
+      console.error('Error fetching selfie:', err);
+    }
   }, []);
+
+  useEffect(() => {
+    fetchMySelfie();
+  }, [fetchMySelfie]);
 
   useEffect(() => {
     if (successToast) {
@@ -547,6 +560,29 @@ function Dashboard() {
   const weeklyChartInstance = useRef(null);
   const personalAttendanceChartRef = useRef(null);
   const personalAttendanceChartInstance = useRef(null);
+
+  // Re-sync live today attendance & selfie when user returns to tab (prevents stale yesterday state)
+  useEffect(() => {
+    let lastSyncAt = Date.now();
+    const syncLiveAttendance = () => {
+      const nowMs = Date.now();
+      if (nowMs - lastSyncAt < 20000) return;
+      lastSyncAt = nowMs;
+      fetchTodayAttendance();
+      fetchMySelfie();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncLiveAttendance();
+      }
+    };
+    window.addEventListener('focus', syncLiveAttendance);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', syncLiveAttendance);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [fetchMySelfie]);
 
   useEffect(() => {
     fetchAllData();
@@ -777,6 +813,7 @@ function Dashboard() {
         await Promise.all([
           fetchStats(),
           fetchTodayAttendance(),
+          fetchMySelfie(),
           fetchDepartmentDistribution(),
           fetchWeeklyAnalytics(),
           fetchRecentActivities()
@@ -785,6 +822,7 @@ function Dashboard() {
         await Promise.all([
           fetchStats(),
           fetchTodayAttendance(),
+          fetchMySelfie(),
           fetchPersonalAttendance(),
           fetchMonthlyStats(),
           fetchWeeklyAnalytics(),
@@ -861,17 +899,24 @@ function Dashboard() {
 
   const fetchTodayAttendance = async () => {
     try {
-      const response = await api.get('/attendance/today');
+      const response = await api.get('/attendance/today', { params: { _t: Date.now() } });
       if (response.data) {
         setTodayAttendance(response.data);
         if (response.data.breaks && Array.isArray(response.data.breaks)) {
           const ongoing = response.data.breaks.find(b => !b.endTime);
           setActiveBreak(ongoing || null);
+        } else {
+          setActiveBreak(null);
         }
+      } else {
+        setTodayAttendance(null);
+        setActiveBreak(null);
+        setCheckInTimer(0);
       }
     } catch (error) {
       console.error('Error fetching attendance:', error);
       setTodayAttendance(null);
+      setActiveBreak(null);
     }
   };
 
